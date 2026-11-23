@@ -253,14 +253,72 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             SourceKind::Silent => "no audio at all: the show keeps drawing",
         });
 
-    let area = group(&mut x, TEMPO, "BPM");
+    let area = group(&mut x, TEMPO, if status.manual_bpm { "MAN" } else { "BPM" });
+    // Compact TAP button tucked beside the BPM caption so it adds 0 px to the top bar plan.
+    let tap_rect = Rect::from_min_size(Pos2::new(area.right() - 28.0, top - 2.0), Vec2::new(28.0, 14.0));
+    let tap_resp = ui
+        .interact(tap_rect, ui.scope_id().with("tap_tempo"), egui::Sense::click())
+        .on_hover_text("Tap tempo (T) — sets manual BPM and resyncs beat phase.\nDouble-click BPM to return to Auto.");
+    painter.rect_filled(
+        tap_rect,
+        3.0,
+        if status.manual_bpm {
+            theme::AMBER_DIM
+        } else if tap_resp.hovered() {
+            theme::HOVER
+        } else {
+            theme::RAISED
+        },
+    );
+    painter.text(
+        tap_rect.center(),
+        Align2::CENTER_CENTER,
+        "TAP",
+        egui::FontId::proportional(8.5),
+        if status.manual_bpm {
+            theme::AMBER
+        } else {
+            theme::TEXT
+        },
+    );
+    if tap_resp.clicked() {
+        state.actions.push(UiAction::TapTempo);
+    }
+
+    let bpm_resp = ui
+        .interact(area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
+        .on_hover_text(if status.manual_bpm {
+            "Manual BPM override active.\nDrag up/down to adjust (40..240 BPM), double-click for Auto."
+        } else {
+            "Live/loopback tempo.\nDrag up/down to override manually, or press T / click TAP."
+        });
     painter.text(
         area.left_center(),
         Align2::LEFT_CENTER,
         format!("{:.1}", status.tempo_bpm),
         theme::big(),
-        theme::TEXT,
+        if status.manual_bpm {
+            theme::AMBER
+        } else if bpm_resp.hovered() {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        },
     );
+    if bpm_resp.double_clicked() {
+        state.actions.push(UiAction::SetManualBpm(None));
+    } else if bpm_resp.dragged() {
+        let dy = -bpm_resp.drag_delta().y;
+        if dy.abs() > 0.1 {
+            let base = if status.tempo_bpm >= 40.0 {
+                status.tempo_bpm
+            } else {
+                120.0
+            };
+            let next = (base + dy * 0.25).clamp(40.0, 240.0);
+            state.actions.push(UiAction::SetManualBpm(Some(next)));
+        }
+    }
 
     // Position, with the bar's progress under it.
     let area = group(&mut x, POSITION, "BAR . BEAT");
@@ -494,6 +552,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                                 state.actions.push(UiAction::SetOutputMode(target));
                             }
                         }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("CAPTURE & VIRTUAL STREAM")
+                            .font(theme::small())
+                            .color(theme::FAINT),
+                    );
+                    let rec_label = if state.recording {
+                        format!("Stop Recording MP4 ({:.0}s)", state.record_elapsed_s)
+                    } else {
+                        "Record MP4 (H.264 720p)".to_string()
+                    };
+                    if ui.selectable_label(state.recording, rec_label).clicked() {
+                        state.actions.push(UiAction::ToggleRecording);
+                    }
+                    let shm_label = if state.virtual_out {
+                        "Virtual Out SHM: ON (Local\\ilanaVisual_Output)"
+                    } else {
+                        "Virtual Out SHM (OBS / Bridge Stream)"
+                    };
+                    if ui.selectable_label(state.virtual_out, shm_label).clicked() {
+                        state.actions.push(UiAction::ToggleVirtualOut);
                     }
                 })
                 .response

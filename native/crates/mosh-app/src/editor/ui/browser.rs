@@ -98,6 +98,52 @@ fn draw_visuals(
     matches: &impl Fn(&str) -> bool,
     out: &mut Vec<Command>,
 ) {
+    if !state.custom_shaders.is_empty() {
+        let matching_custom: Vec<String> = state
+            .custom_shaders
+            .iter()
+            .filter(|name| matches(name) || matches("custom"))
+            .cloned()
+            .collect();
+        if !matching_custom.is_empty() {
+            let group = "Custom WGSL";
+            let folded = filter.is_empty() && state.folded.iter().any(|n| n == group);
+            if group_heading(ui, group, matching_custom.len(), !folded) {
+                if folded {
+                    state.folded.retain(|n| n != group);
+                } else if filter.is_empty() {
+                    state.folded.push(group.to_string());
+                }
+            }
+            if !folded {
+                for name in &matching_custom {
+                    let vis_id = format!("custom:{name}");
+                    let used = model
+                        .selected_clip()
+                        .is_some_and(|clip| clip.visualizer == vis_id);
+                    let response = row(ui, &vis_id, name, Some("WGSL"), None, used);
+                    if response.drag_started() {
+                        response.dnd_set_drag_payload(DragPayload::Source(
+                            ClipSource::Visualizer(vis_id.clone()),
+                            name.clone(),
+                        ));
+                    }
+                    if response.double_clicked()
+                        && let Some(clip) = model.selected()
+                    {
+                        out.push(Command::SetVisualizer {
+                            clip,
+                            visualizer: vis_id,
+                        });
+                    }
+                    response.on_hover_text(
+                        "custom WGSL shader (hot-reloads automatically on save)\ndrag to a slot or double-click to assign",
+                    );
+                }
+            }
+        }
+    }
+
     let mut group = "";
     for (index, entry) in catalog().iter().enumerate() {
         if !matches(entry.name) && !matches(entry.group) {
@@ -173,8 +219,13 @@ fn draw_fx(
         }
         let active_idx = selected.and_then(|clip| clip.effects.iter().position(|s| s.kind == kind));
         let active = active_idx.is_some();
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 34.0),
+            Sense::click_and_drag(),
+        );
+        if response.drag_started() {
+            response.dnd_set_drag_payload(DragPayload::Effect(kind));
+        }
         let painter = ui.painter();
         let fill = if active {
             theme::PURPLE_DIM

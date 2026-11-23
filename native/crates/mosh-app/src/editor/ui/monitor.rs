@@ -7,12 +7,12 @@
 //! all four default layers visible without horizontal scroll.
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use mosh_core::TransitionKind;
+use mosh_core::{ControlEvent, TransitionKind};
 
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
-use crate::editor::ui::{EditorUi, UiAction};
+use crate::editor::ui::{EditorUi, UiAction, midi_learn_overlay};
 use crate::monitor::{MonitorSource, OutputMode};
 use crate::preview::fit;
 
@@ -54,7 +54,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     // Compute total natural height: if the dock has room, the audio spectrum absorbs spare space;
     // if the window is short or detail was dragged tall, the scroll area prevents any clipping.
-    let fixed_h = 8.0 + 24.0 + (vp_h + 6.0) + 28.0 + 26.0 + 64.0 + 54.0 + 8.0;
+    let fixed_h = 8.0 + 24.0 + (vp_h + 6.0) + 28.0 + 26.0 + 28.0 + 64.0 + 76.0 + 8.0;
     let audio_h = (avail_h - fixed_h).clamp(84.0, 140.0);
     let total_h = (fixed_h + audio_h).max(avail_h);
 
@@ -241,7 +241,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(src_rect.right() + gap, y),
                 Vec2::new(bo_w, ctrl_h),
             );
-            if pill_toggle(
+            if !midi_learn_overlay(
+                ui,
+                bo_rect,
+                state,
+                model,
+                "mon_bo",
+                ControlEvent::ToggleBlackout,
+                out,
+            ) && pill_toggle(
                 ui,
                 bo_rect,
                 "master_bo",
@@ -259,7 +267,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(bo_rect.right() + gap, y),
                 Vec2::new(hold_w, ctrl_h),
             );
-            if pill_toggle(
+            if !midi_learn_overlay(
+                ui,
+                hold_rect,
+                state,
+                model,
+                "mon_hold",
+                ControlEvent::ToggleHold,
+                out,
+            ) && pill_toggle(
                 ui,
                 hold_rect,
                 "master_hold",
@@ -278,16 +294,43 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let fader_h = 20.0;
             let fader_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, fader_h));
-            if let Some(opacity) =
+            if !midi_learn_overlay(
+                ui,
+                fader_rect,
+                state,
+                model,
+                "mon_master_op",
+                ControlEvent::SetMasterOpacity(1.0),
+                out,
+            ) && let Some(opacity) =
                 master_fader(ui, fader_rect, state.master.opacity, state.master.blackout)
             {
                 state.master.opacity = opacity;
                 master_changed = true;
             }
+            y += fader_h + 6.0;
+
+            // 4b. Resolume A/B Crossfader bar.
+            let xfade_h = 20.0;
+            let xfade_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, xfade_h));
+            if !midi_learn_overlay(
+                ui,
+                xfade_rect,
+                state,
+                model,
+                "mon_xfade",
+                ControlEvent::SetCrossfader(0.5),
+                out,
+            ) && let Some(x) = crossfader_bar(ui, xfade_rect, "monitor_xfade", state.master.crossfader)
+            {
+                state.master.crossfader = x;
+                master_changed = true;
+            }
             if master_changed {
                 state.actions.push(UiAction::SetMasterMix(state.master));
             }
-            y += fader_h + 8.0;
+            y += xfade_h + 8.0;
 
             // 5. Resolume-style Auto Scene Transition (default transition type + beat timing).
             let session = &model.project().session;
@@ -346,7 +389,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
             let time_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 18.0));
-            if let Some(beats) = transition_time_fader(
+            if !midi_learn_overlay(
+                ui,
+                time_rect,
+                state,
+                model,
+                "mon_tr_time",
+                ControlEvent::SetDefaultTransitionBeats(2.0),
+                out,
+            ) && let Some(beats) = transition_time_fader(
                 ui,
                 time_rect,
                 "monitor_default_transition_time",
@@ -362,8 +413,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             y += 26.0;
 
-            // 6. Stage Routing status card.
-            let route_h = 46.0;
+            // 6. Stage Routing + Live Capture / Virtual Out card.
+            let route_h = 70.0;
             let route_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, route_h));
             painter.rect_filled(route_rect, 4.0, theme::SLOT);
@@ -399,7 +450,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 }
             };
             painter.circle_filled(
-                Pos2::new(route_rect.left() + 12.0, route_rect.top() + 15.0),
+                Pos2::new(route_rect.left() + 12.0, route_rect.top() + 14.0),
                 4.0,
                 dot,
             );
@@ -408,7 +459,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 &painter,
                 Rect::from_min_max(
                     Pos2::new(route_rect.left() + 22.0, route_rect.top() + 4.0),
-                    Pos2::new(text_right, route_rect.top() + 24.0),
+                    Pos2::new(text_right, route_rect.top() + 22.0),
                 ),
                 Align2::LEFT_CENTER,
                 &title,
@@ -418,8 +469,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             clipped_text(
                 &painter,
                 Rect::from_min_max(
-                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 24.0),
-                    Pos2::new(text_right, route_rect.bottom() - 4.0),
+                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 22.0),
+                    Pos2::new(text_right, route_rect.top() + 38.0),
                 ),
                 Align2::LEFT_CENTER,
                 &subtitle,
@@ -428,7 +479,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             );
 
             let btn_rect = Rect::from_min_size(
-                Pos2::new(route_rect.right() - 66.0, route_rect.center().y - 11.0),
+                Pos2::new(route_rect.right() - 66.0, route_rect.top() + 9.0),
                 Vec2::new(58.0, 22.0),
             );
             let (btn_label, btn_action, btn_tip) = if mode.is_active() {
@@ -466,6 +517,47 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             .clicked()
             {
                 state.actions.push(UiAction::SetOutputMode(btn_action));
+            }
+
+            // Capture & Virtual Output bar along the bottom of the routing card.
+            let cap_y = route_rect.bottom() - 25.0;
+            let cap_w = ((route_rect.width() - 20.0) * 0.5).max(60.0);
+            let rec_rect = Rect::from_min_size(
+                Pos2::new(route_rect.left() + 8.0, cap_y),
+                Vec2::new(cap_w, 19.0),
+            );
+            let rec_label = if state.recording {
+                format!("REC {:.0}s", state.record_elapsed_s)
+            } else {
+                "REC MP4".to_string()
+            };
+            if pill_toggle(
+                ui,
+                rec_rect,
+                "monitor_rec_mp4",
+                &rec_label,
+                state.recording,
+                theme::DANGER,
+                theme::ON_ACCENT,
+                "Record live GPU output to H.264 MP4 in Videos\\ilanaVisual",
+            ) {
+                state.actions.push(UiAction::ToggleRecording);
+            }
+            let shm_rect = Rect::from_min_size(
+                Pos2::new(rec_rect.right() + 4.0, cap_y),
+                Vec2::new(cap_w, 19.0),
+            );
+            if pill_toggle(
+                ui,
+                shm_rect,
+                "monitor_shm_out",
+                if state.virtual_out { "SHM LIVE" } else { "SHM OUT" },
+                state.virtual_out,
+                theme::ACCENT,
+                theme::ON_ACCENT,
+                "Publish live RGBA frames to Local\\ilanaVisual_Output shared memory",
+            ) {
+                state.actions.push(UiAction::ToggleVirtualOut);
             }
             y += route_h + 8.0;
 
@@ -537,6 +629,91 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 );
             }
         });
+}
+
+/// Resolume-style A/B Crossfader bar (`0.0` = full A, `0.5` = center, `1.0` = full B).
+pub fn crossfader_bar(ui: &mut egui::Ui, rect: Rect, salt: &str, value: f32) -> Option<f32> {
+    let response = ui
+        .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
+        .on_hover_text(
+            "A/B Crossfader — assign layers to A or B in the mixer footer or Layer tab.\nDrag left/right, double-click to center (50/50).",
+        );
+    let painter = ui.painter();
+    let v = value.clamp(0.0, 1.0);
+    painter.rect_filled(
+        rect,
+        theme::RADIUS,
+        if response.hovered() || response.dragged() {
+            theme::HOVER
+        } else {
+            theme::SLOT
+        },
+    );
+    let track_left = rect.left() + 20.0;
+    let track_right = rect.right() - 20.0;
+    let track_w = (track_right - track_left).max(16.0);
+    let mid_x = track_left + track_w * 0.5;
+    let thumb_x = track_left + track_w * v;
+    // Highlight A side (teal) or B side (amber) relative to center.
+    if thumb_x < mid_x {
+        let fill = Rect::from_min_max(
+            Pos2::new(thumb_x, rect.top() + 2.0),
+            Pos2::new(mid_x, rect.bottom() - 2.0),
+        );
+        painter.rect_filled(fill, 2.0, theme::ACCENT_DIM);
+    } else if thumb_x > mid_x {
+        let fill = Rect::from_min_max(
+            Pos2::new(mid_x, rect.top() + 2.0),
+            Pos2::new(thumb_x, rect.bottom() - 2.0),
+        );
+        painter.rect_filled(fill, 2.0, theme::AMBER_DIM);
+    }
+    painter.vline(mid_x, (rect.top() + 3.0)..=(rect.bottom() - 3.0), theme::line());
+    let thumb = Rect::from_center_size(Pos2::new(thumb_x, rect.center().y), Vec2::new(8.0, rect.height() - 4.0));
+    painter.rect_filled(
+        thumb,
+        2.0,
+        if v < 0.45 {
+            theme::ACCENT
+        } else if v > 0.55 {
+            theme::AMBER
+        } else {
+            theme::TEXT
+        },
+    );
+    painter.rect_stroke(rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
+    painter.text(
+        Pos2::new(rect.left() + 9.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        "A",
+        theme::small(),
+        if v < 0.5 { theme::ACCENT } else { theme::DIM },
+    );
+    painter.text(
+        Pos2::new(rect.right() - 9.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        "B",
+        theme::small(),
+        if v > 0.5 { theme::AMBER } else { theme::DIM },
+    );
+    if response.double_clicked() {
+        return Some(0.5);
+    }
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let next = if pos.x <= track_left {
+            0.0
+        } else if pos.x >= track_right {
+            1.0
+        } else {
+            ((pos.x - track_left) / track_w).clamp(0.0, 1.0)
+        };
+        if (next - v).abs() > 0.002 {
+            return Some(next);
+        }
+    }
+    None
 }
 
 /// Resolume-style horizontal transition duration slider (`0.0..=16.0` beats, quarter-beat steps).

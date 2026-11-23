@@ -117,6 +117,36 @@ impl Controller {
         })
     }
 
+    /// Opens the first available MIDI input port (preferring an APC mini when present) so MIDI
+    /// Learn works with any connected MIDI controller, not only the APC mini.
+    pub fn open_any() -> Result<Controller, MidiError> {
+        if let Ok(apc) = Controller::open_apc_mini() {
+            return Ok(apc);
+        }
+        let mut midi_in = MidiInput::new(CLIENT_NAME).map_err(|e| MidiError::Init(e.to_string()))?;
+        midi_in.ignore(Ignore::All);
+        let ports = midi_in.ports();
+        let port = ports.first().ok_or(MidiError::NoApcMini)?;
+        let (tx, rx) = sync_channel(QUEUE);
+        let input = midi_in
+            .connect(
+                port,
+                CLIENT_NAME,
+                move |_timestamp, message, tx: &mut SyncSender<Vec<u8>>| {
+                    if let Err(TrySendError::Full(_)) = tx.try_send(message.to_vec()) {}
+                },
+                tx,
+            )
+            .map_err(|e| MidiError::Connect(e.kind().to_string()))?;
+        Ok(Controller {
+            model: ApcModel::Mk1,
+            learn: MidiLearn::default(),
+            _input: Some(input),
+            output: None,
+            rx,
+        })
+    }
+
     /// Which APC model was found.
     pub fn model(&self) -> ApcModel {
         self.model
@@ -131,6 +161,35 @@ impl Controller {
             }
         }
         events
+    }
+
+    /// Poll incoming MIDI messages; if `arm_target` is `Some(template)`, the first Note-On
+    /// (velocity > 0), CC, or Program Change binds to `template`, updates `self.learn`, clears
+    /// `*arm_target`, and returns the new [`mosh_core::MidiBinding`].
+    pub fn poll_with_learn(
+        &mut self,
+        arm_target: &mut Option<ControlEvent>,
+    ) -> (Vec<ControlEvent>, Option<mosh_core::MidiBinding>) {
+        let mut events = Vec::new();
+        let mut learned = None;
+        while let Ok(message) = self.rx.try_recv() {
+            if let Some(template) = *arm_target
+                && let Some((status, data1)) = learnable_message(&message)
+            {
+                self.learn.learn(status, data1, template);
+                *arm_target = None;
+                learned = Some(mosh_core::MidiBinding {
+                    status,
+                    data1,
+                    event: template,
+                });
+                continue;
+            }
+            if let Some(event) = self.decode(&message) {
+                events.push(event);
+            }
+        }
+        (events, learned)
     }
 
     /// Lights the pad at `(x, y)`, with `y` counted from the top row.
@@ -171,6 +230,22 @@ impl Controller {
             }
         }
         decode_apc_mini_model(self.model, message)
+    }
+}
+
+/// Extract `(status, data1)` from a raw MIDI message eligible for MIDI Learn (Note On with
+/// velocity > 0, Control Change, or Program Change). Note Off is ignored so releasing a pad
+/// never hijacks a fresh learn arm.
+pub fn learnable_message(message: &[u8]) -> Option<(u8, u8)> {
+    let status = *message.first()?;
+    let data1 = *message.get(1)?;
+    match status & 0xF0 {
+        0x90 => {
+            let vel = message.get(2).copied().unwrap_or(0);
+            (vel > 0).then_some((status, data1))
+        }
+        0xB0 | 0xC0 => Some((status, data1)),
+        _ => None,
     }
 }
 

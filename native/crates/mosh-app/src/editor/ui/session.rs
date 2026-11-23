@@ -15,12 +15,15 @@
 //! red. The same states light the APC mini's pads (`crate::leds`).
 
 use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
-use mosh_core::{BlendMode, Layer, LayerKind};
+use mosh_core::{BlendMode, ControlEvent, Layer, LayerKind};
 
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
-use crate::editor::ui::{DragPayload, EditorUi, UiAction, clip_slot, thumb_params};
+use crate::editor::ui::{
+    DragPayload, EditorUi, UiAction, clip_slot, midi_learn_overlay, thumb_params,
+};
+use crate::monitor::CrossfaderBus;
 
 const CELL: f32 = 46.0;
 const MIXER_H: f32 = 30.0;
@@ -531,7 +534,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             theme::DIM
                         },
                     );
-                    if response.clicked() {
+                    if midi_learn_overlay(
+                        ui,
+                        button,
+                        state,
+                        model,
+                        ("scene_launch", scene),
+                        ControlEvent::LaunchScene(scene),
+                        out,
+                    ) {
+                        // Consumed by MIDI Learn overlay.
+                    } else if response.clicked() {
                         out.push(Command::LaunchScene(scene));
                         out.push(Command::SelectScene(scene));
                     }
@@ -606,7 +619,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let pad = 3.0;
             let gap = 3.0;
             let btn_h = strip.height() - pad * 2.0;
-            let btn_w = ((strip.width() - pad * 2.0 - gap * 2.0) / 3.0).max(22.0);
+            let btn_w = ((strip.width() - pad * 2.0 - gap * 3.0) / 4.0).max(18.0);
             let b_rect = Rect::from_min_size(
                 Pos2::new(strip.left() + pad, strip.top() + pad),
                 Vec2::new(btn_w, btn_h),
@@ -615,15 +628,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(b_rect.right() + gap, strip.top() + pad),
                 Vec2::new(btn_w, btn_h),
             );
-            let x_rect = Rect::from_min_size(
+            let bus_rect = Rect::from_min_size(
                 Pos2::new(s_rect.right() + gap, strip.top() + pad),
+                Vec2::new(btn_w, btn_h),
+            );
+            let x_rect = Rect::from_min_size(
+                Pos2::new(bus_rect.right() + gap, strip.top() + pad),
                 Vec2::new(
-                    (strip.right() - pad - (s_rect.right() + gap)).max(20.0),
+                    (strip.right() - pad - (bus_rect.right() + gap)).max(16.0),
                     btn_h,
                 ),
             );
             let bypassed = state.layer_mix.bypass[idx];
-            if mix_pill(
+            if !midi_learn_overlay(
+                ui,
+                b_rect,
+                state,
+                model,
+                ("bypass", layer),
+                ControlEvent::ToggleBypass(layer),
+                out,
+            ) && mix_pill(
                 ui,
                 b_rect,
                 ("layer_bypass", layer),
@@ -637,7 +662,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 mix_changed = true;
             }
             let soloed = state.layer_mix.solo[idx];
-            if mix_pill(
+            if !midi_learn_overlay(
+                ui,
+                s_rect,
+                state,
+                model,
+                ("solo", layer),
+                ControlEvent::ToggleSolo(layer),
+                out,
+            ) && mix_pill(
                 ui,
                 s_rect,
                 ("layer_solo", layer),
@@ -647,6 +680,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 "Solo this layer immediately",
             ) {
                 state.layer_mix.solo[idx] = !soloed;
+                state.selected_layer = layer;
+                mix_changed = true;
+            }
+            let bus = state.layer_mix.bus_of(idx);
+            let bus_color = match bus {
+                CrossfaderBus::Thru => theme::RAISED,
+                CrossfaderBus::A => theme::ACCENT,
+                CrossfaderBus::B => theme::AMBER,
+            };
+            if mix_pill(
+                ui,
+                bus_rect,
+                ("layer_bus", layer),
+                bus.label(),
+                bus != CrossfaderBus::Thru,
+                bus_color,
+                "Crossfader deck routing (click to cycle: Thru / A / B)",
+            ) {
+                state.layer_mix.cycle_bus(idx);
                 state.selected_layer = layer;
                 mix_changed = true;
             }
@@ -756,7 +808,7 @@ fn slot(
                 StrokeKind::Inside,
             );
         }
-        drop_on(&response, layer, scene, out);
+        drop_on(&response, layer, scene, None, out);
         return;
     };
 
@@ -899,34 +951,44 @@ fn slot(
     }
 
     // Click the triangle to launch; click the rest to select; double-click launches too.
-    let on_launch = response
-        .interact_pointer_pos()
-        .is_some_and(|pos| launch.contains(pos));
-    if response.clicked() {
-        state.selected_layer = layer;
-        out.push(Command::SelectClip(Some(clip.id)));
-        out.push(Command::SelectScene(scene));
-        if on_launch {
+    if !midi_learn_overlay(
+        ui,
+        rect,
+        state,
+        model,
+        ("clip_slot", layer, scene),
+        ControlEvent::LaunchClip { layer, scene },
+        out,
+    ) {
+        let on_launch = response
+            .interact_pointer_pos()
+            .is_some_and(|pos| launch.contains(pos));
+        if response.clicked() {
+            state.selected_layer = layer;
+            out.push(Command::SelectClip(Some(clip.id)));
+            out.push(Command::SelectScene(scene));
+            if on_launch {
+                out.push(Command::Launch { layer, scene });
+            }
+        }
+        if response.double_clicked() && !on_launch {
             out.push(Command::Launch { layer, scene });
         }
-    }
-    if response.double_clicked() && !on_launch {
-        out.push(Command::Launch { layer, scene });
-    }
-    if response.drag_started() {
-        response.dnd_set_drag_payload(DragPayload::Cell { layer, scene });
-    }
-    drop_on(&response, layer, scene, out);
-    response.context_menu(|ui| {
-        if ui.button("Launch").clicked() {
-            out.push(Command::Launch { layer, scene });
-            ui.close();
+        if response.drag_started() {
+            response.dnd_set_drag_payload(DragPayload::Cell { layer, scene });
         }
-        if ui.button("Empty this slot").clicked() {
-            out.push(Command::ClearCell { layer, scene });
-            ui.close();
-        }
-    });
+        drop_on(&response, layer, scene, Some(clip.id), out);
+        response.context_menu(|ui| {
+            if ui.button("Launch").clicked() {
+                out.push(Command::Launch { layer, scene });
+                ui.close();
+            }
+            if ui.button("Empty this slot").clicked() {
+                out.push(Command::ClearCell { layer, scene });
+                ui.close();
+            }
+        });
+    }
 }
 
 fn mix_pill(
@@ -960,7 +1022,13 @@ fn mix_pill(
 }
 
 /// Something dragged was released on this slot.
-fn drop_on(response: &egui::Response, layer: usize, scene: usize, out: &mut Vec<Command>) {
+fn drop_on(
+    response: &egui::Response,
+    layer: usize,
+    scene: usize,
+    clip_id: Option<mosh_core::ClipId>,
+    out: &mut Vec<Command>,
+) {
     let Some(payload) = response.dnd_release_payload::<DragPayload>() else {
         return;
     };
@@ -979,6 +1047,12 @@ fn drop_on(response: &egui::Response, layer: usize, scene: usize, out: &mut Vec<
                     from: (*from_layer, *from_scene),
                     to: (layer, scene),
                 });
+            }
+        }
+        DragPayload::Effect(kind) => {
+            if let Some(clip) = clip_id {
+                out.push(Command::SelectClip(Some(clip)));
+                out.push(Command::AddEffect { clip, kind: *kind });
             }
         }
     }

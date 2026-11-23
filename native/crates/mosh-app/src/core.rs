@@ -17,14 +17,16 @@
 //! - Crossing a song marker restarts the intensity history and puts `SONG_START` on that frame's
 //!   events, so a quiet intro is judged against itself and not the previous song's drop.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use mosh_analysis::{AnalysisConfig, Analyzer};
 use mosh_capture::Loopback;
 use mosh_core::{
     ArrClip, AudioBlock, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind, EffectSlot,
-    EventFlags, FollowAction, LaunchQuantize, Layer, MidiEvent, ParamRange, Project, RenderPlan,
-    SceneRow, SessionGrid, ShowMode, ShowRole, SongMarker, Transition, TransitionKind,
+    EventFlags, FollowAction, LaunchQuantize, Layer, MidiBinding, MidiEvent, ParamRange, Project,
+    RenderPlan, SceneRow, SessionGrid, ShowMode, ShowRole, SongMarker, Transition, TransitionKind,
+    TransportSource,
 };
 use mosh_ipc::IpcReader;
 use mosh_show::Show;
@@ -79,10 +81,22 @@ pub trait AudioSource: Send {
     fn label(&self) -> &'static str;
 }
 
-/// One control input: the Moshloom Control plugin's MIDI ring, or an APC mini.
+/// One control input: the Moshloom Control plugin's MIDI ring, or an APC mini / MIDI controller.
 pub trait ControlSource: Send {
     /// Append the events that arrived since the last poll. Never blocks.
     fn poll(&mut self, out: &mut Vec<ControlEvent>);
+    /// Poll while optionally capturing one raw MIDI message for MIDI Learn.
+    fn poll_learn(
+        &mut self,
+        out: &mut Vec<ControlEvent>,
+        arm_target: &mut Option<ControlEvent>,
+    ) -> Option<MidiBinding> {
+        let _ = arm_target;
+        self.poll(out);
+        None
+    }
+    /// Replace the source's learned MIDI bindings (if this source supports MIDI Learn).
+    fn set_midi_learn(&mut self, _bindings: &[MidiBinding]) {}
     fn label(&self) -> &'static str;
     /// Light a pad at `(x, y)`, `y` from the top row. Only a pad controller does anything here.
     fn set_pad(&mut self, _x: u8, _y: u8, _colour: mosh_midi::PadColor) {}
@@ -188,18 +202,16 @@ impl ControlSource for ControlPlugin {
     }
 }
 
-/// An APC mini, for building and rehearsing a show.
+/// An APC mini (or any connected MIDI controller for MIDI Learn).
 pub struct ApcInput {
     controller: mosh_midi::Controller,
 }
 
 impl ApcInput {
     pub fn open() -> Option<ApcInput> {
-        mosh_midi::Controller::open_apc_mini()
+        mosh_midi::Controller::open_any()
             .ok()
-            .map(|controller| ApcInput {
-                controller,
-            })
+            .map(|controller| ApcInput { controller })
     }
 
     /// Light a pad, if a controller with an output port is attached.
@@ -211,6 +223,21 @@ impl ApcInput {
 impl ControlSource for ApcInput {
     fn poll(&mut self, out: &mut Vec<ControlEvent>) {
         out.extend(self.controller.poll());
+    }
+
+    fn poll_learn(
+        &mut self,
+        out: &mut Vec<ControlEvent>,
+        arm_target: &mut Option<ControlEvent>,
+    ) -> Option<MidiBinding> {
+        let (events, learned) = self.controller.poll_with_learn(arm_target);
+        out.extend(events);
+        learned
+    }
+
+    fn set_midi_learn(&mut self, bindings: &[MidiBinding]) {
+        self.controller
+            .set_midi_learn(mosh_midi::MidiLearn::from_core(bindings));
     }
 
     fn label(&self) -> &'static str {
@@ -509,11 +536,12 @@ fn retry_due(stamp: &mut Option<Instant>, now: Instant) -> bool {
     }
 }
 
-/// The control inputs: the Control plugin's MIDI ring and an APC mini, both optional.
+/// The control inputs: the Control plugin's MIDI ring and an APC mini / generic MIDI controller.
 pub struct Controls {
     sources: Vec<Box<dyn ControlSource>>,
     auto_open: bool,
     retry_at: Option<Instant>,
+    bindings: Vec<MidiBinding>,
 }
 
 impl Controls {
@@ -523,6 +551,7 @@ impl Controls {
             sources,
             auto_open: false,
             retry_at: None,
+            bindings: Vec::new(),
         }
     }
 
@@ -535,17 +564,43 @@ impl Controls {
         controls
     }
 
+    /// Replace the learned MIDI bindings across every connected MIDI source.
+    pub fn set_midi_learn(&mut self, bindings: &[MidiBinding]) {
+        self.bindings = bindings.to_vec();
+        for source in &mut self.sources {
+            source.set_midi_learn(&self.bindings);
+        }
+    }
+
     /// Append every control event that arrived since the last call.
     pub fn poll(&mut self, out: &mut Vec<ControlEvent>, now: Instant) {
+        let mut none = None;
+        let _ = self.poll_learn(out, now, &mut none);
+    }
+
+    /// Poll all sources while optionally capturing one raw MIDI message for MIDI Learn.
+    pub fn poll_learn(
+        &mut self,
+        out: &mut Vec<ControlEvent>,
+        now: Instant,
+        arm_target: &mut Option<ControlEvent>,
+    ) -> Option<MidiBinding> {
         if self.auto_open
             && retry_due(&mut self.retry_at, now)
             && (self.sources.len() < 2 || self.missing("apc") || self.missing("control"))
         {
             self.try_open_controls();
         }
+        let mut learned = None;
         for source in &mut self.sources {
-            source.poll(out);
+            if let Some(binding) = source.poll_learn(out, arm_target) {
+                self.bindings
+                    .retain(|b| b.status != binding.status || b.data1 != binding.data1);
+                self.bindings.push(binding);
+                learned = Some(binding);
+            }
         }
+        learned
     }
 
     /// Whether a pad controller (the APC mini) is attached.
@@ -571,10 +626,111 @@ impl Controls {
             self.sources.push(Box::new(input));
         }
         if self.missing("apc")
-            && let Some(input) = ApcInput::open()
+            && let Some(mut input) = ApcInput::open()
         {
+            if !self.bindings.is_empty() {
+                input.set_midi_learn(&self.bindings);
+            }
             self.sources.push(Box::new(input));
         }
+    }
+}
+
+/// Tap-tempo and manual BPM override clock used when Live's Tap plugin is absent or when the
+/// performer explicitly overrides tempo from the top bar or MIDI.
+#[derive(Clone, Debug, Default)]
+pub struct ManualClock {
+    bpm: Option<f32>,
+    taps: VecDeque<Instant>,
+    ppq: f64,
+    last_tick: Option<Instant>,
+    last_beat: i64,
+    last_bar: i64,
+    last_phrase: i64,
+}
+
+impl ManualClock {
+    pub fn bpm(&self) -> Option<f32> {
+        self.bpm
+    }
+
+    pub fn set_bpm(&mut self, bpm: Option<f32>, now: Instant) {
+        self.bpm = bpm.map(|b| b.clamp(40.0, 240.0));
+        if self.bpm.is_some() {
+            self.last_tick = Some(now);
+        } else {
+            self.taps.clear();
+            self.last_tick = None;
+        }
+    }
+
+    /// Record one tap at `now`: averages up to the last 8 intervals (resetting after a 2.5 s gap),
+    /// updates manual BPM on >= 2 taps, and snaps beat phase to 0.0 (downbeat resync).
+    pub fn tap(&mut self, now: Instant) -> f32 {
+        if let Some(&prev) = self.taps.back()
+            && now.saturating_duration_since(prev) > Duration::from_millis(2500)
+        {
+            self.taps.clear();
+        }
+        self.taps.push_back(now);
+        while self.taps.len() > 8 {
+            self.taps.pop_front();
+        }
+        if self.taps.len() >= 2 {
+            let first = *self.taps.front().expect("len >= 2");
+            let span = now.saturating_duration_since(first).as_secs_f64();
+            if span > 0.05 {
+                let avg_beat = span / (self.taps.len() - 1) as f64;
+                let bpm = (60.0 / avg_beat) as f32;
+                self.bpm = Some(bpm.clamp(40.0, 240.0));
+            }
+        } else if self.bpm.is_none() {
+            self.bpm = Some(120.0);
+        }
+        // Snap phase to the nearest beat boundary so tapping re-locks the beat pulse immediately.
+        self.ppq = self.ppq.ceil();
+        self.last_tick = Some(now);
+        self.bpm.unwrap_or(120.0)
+    }
+
+    /// Advance the manual beat clock to `now` and overlay tempo/phase/flags onto `analysis`.
+    pub fn apply(&mut self, analysis: &mut mosh_core::AnalysisFrame, now: Instant) {
+        let Some(bpm) = self.bpm else {
+            return;
+        };
+        let dt = match self.last_tick {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f64().min(0.25),
+            None => 0.0,
+        };
+        self.last_tick = Some(now);
+        self.ppq += dt * (f64::from(bpm) / 60.0);
+        let beat_index = self.ppq.floor() as i64;
+        let bar_index = beat_index.div_euclid(4);
+        let phrase_index = bar_index.div_euclid(8);
+        let beat_phase = self.ppq.rem_euclid(1.0) as f32;
+        let bar_phase = (self.ppq.rem_euclid(4.0) / 4.0) as f32;
+
+        analysis.tempo_bpm = bpm;
+        analysis.ppq = self.ppq;
+        analysis.beat_index = beat_index;
+        analysis.bar_index = bar_index;
+        analysis.beat_phase = beat_phase;
+        analysis.bar_phase = bar_phase;
+        analysis.playing = true;
+        analysis.source = TransportSource::Tracked;
+
+        if beat_index > self.last_beat {
+            analysis.events |= EventFlags::BEAT;
+        }
+        if bar_index > self.last_bar {
+            analysis.events |= EventFlags::BAR;
+        }
+        if phrase_index > self.last_phrase {
+            analysis.events |= EventFlags::PHRASE;
+        }
+        self.last_beat = beat_index;
+        self.last_bar = bar_index;
+        self.last_phrase = phrase_index;
     }
 }
 
@@ -593,6 +749,12 @@ pub struct Frame {
     pub locked: bool,
     /// An APC mini is attached.
     pub pads: bool,
+    /// Whether manual / tap-tempo BPM override is currently active.
+    pub manual_bpm: bool,
+    /// Live performance events from MIDI/controllers for the render thread (crossfader, blackout, etc.).
+    pub live_events: Vec<ControlEvent>,
+    /// A newly learned MIDI binding captured this frame, if MIDI Learn was armed.
+    pub learned_midi: Option<MidiBinding>,
 }
 
 /// The show without its pixels: audio in, one plan out.
@@ -603,6 +765,10 @@ pub struct AppCore {
     /// Drum and bass stem taps, when the set has them.
     stems: Stems,
     controls: Controls,
+    /// Manual / tap-tempo beat clock override.
+    clock: ManualClock,
+    /// Armed MIDI Learn target (`Some(template)` captures the next incoming MIDI Note/CC).
+    midi_learn_arm: Option<ControlEvent>,
     blocks: Vec<AudioBlock>,
     events: Vec<ControlEvent>,
     /// Control events handed in by the control window (a preview launch), not from a device.
@@ -629,7 +795,8 @@ pub struct AppCore {
 }
 
 impl AppCore {
-    pub fn new(project: Project, inputs: InputMux, controls: Controls) -> Self {
+    pub fn new(project: Project, inputs: InputMux, mut controls: Controls) -> Self {
+        controls.set_midi_learn(&project.midi_learn);
         AppCore {
             analyzer: Analyzer::new(AnalysisConfig::default()),
             show: Show::new(project),
@@ -640,6 +807,8 @@ impl AppCore {
             },
             inputs,
             controls,
+            clock: ManualClock::default(),
+            midi_learn_arm: None,
             blocks: Vec::new(),
             events: Vec::new(),
             queued: Vec::new(),
@@ -656,6 +825,31 @@ impl AppCore {
             leds: None,
             leds_sent_at: None,
         }
+    }
+
+    /// Tap-tempo beat pulse: updates manual BPM and re-locks beat phase to 0.0.
+    pub fn tap_tempo(&mut self, now: Instant) -> f32 {
+        self.clock.tap(now)
+    }
+
+    /// Set (`Some(bpm)`) or clear (`None`, return to Live/Loopback) manual BPM override.
+    pub fn set_manual_bpm(&mut self, bpm: Option<f32>, now: Instant) {
+        self.clock.set_bpm(bpm, now);
+    }
+
+    /// Current manual BPM override, if active.
+    pub fn manual_bpm(&self) -> Option<f32> {
+        self.clock.bpm()
+    }
+
+    /// Arm (or cancel with `None`) MIDI Learn for the next incoming Note/CC message.
+    pub fn arm_midi_learn(&mut self, target: Option<ControlEvent>) {
+        self.midi_learn_arm = target;
+    }
+
+    /// Sync learned MIDI bindings from the editor's project immediately.
+    pub fn set_midi_learn(&mut self, bindings: &[MidiBinding]) {
+        self.controls.set_midi_learn(bindings);
     }
 
     /// Change the show's mode now. The show drops its queued launches with the mode they were
@@ -719,9 +913,30 @@ impl AppCore {
         self.stems.poll(now, source == SourceKind::Plugin);
 
         self.events.clear();
-        self.controls.poll(&mut self.events, now);
+        let learned_midi = self
+            .controls
+            .poll_learn(&mut self.events, now, &mut self.midi_learn_arm);
         // The control window's preview launches arrive here, on the same path as a controller's.
         self.events.append(&mut self.queued);
+
+        let mut live_events = Vec::new();
+        for &ev in &self.events {
+            match ev {
+                ControlEvent::TapTempo => {
+                    self.clock.tap(now);
+                }
+                ControlEvent::SetCrossfader(_)
+                | ControlEvent::SetMasterOpacity(_)
+                | ControlEvent::ToggleBlackout
+                | ControlEvent::ToggleHold
+                | ControlEvent::ToggleBypass(_)
+                | ControlEvent::ToggleSolo(_)
+                | ControlEvent::SetDefaultTransitionBeats(_) => {
+                    live_events.push(ev);
+                }
+                _ => {}
+            }
+        }
 
         for index in 0..self.blocks.len() {
             if let Some(transport) = self.blocks[index].transport {
@@ -733,7 +948,10 @@ impl AppCore {
         }
         self.blocks.clear();
 
-        let analysis = self.analyzer.take_frame();
+        let mut analysis = self.analyzer.take_frame();
+        if self.clock.bpm().is_some() {
+            self.clock.apply(&mut analysis, now);
+        }
         // What the performer asked for this frame is "queued" until the show plays it.
         self.grid
             .note_requests(&self.show.project().session, &self.events);
@@ -758,6 +976,9 @@ impl AppCore {
             grid: self.grid,
             locked: self.show.locked(),
             pads: self.controls.has_pads(),
+            manual_bpm: self.clock.bpm().is_some(),
+            live_events,
+            learned_midi,
         }
     }
 
@@ -811,6 +1032,7 @@ impl AppCore {
     /// A newer project replaces one that has not been applied yet: only the last edit matters,
     /// and the performer may well drag a slider across a whole bar.
     pub fn queue_project(&mut self, project: Project) {
+        self.controls.set_midi_learn(&project.midi_learn);
         self.pending_project = Some(project);
     }
 
@@ -1085,6 +1307,7 @@ pub fn default_project() -> Project {
                 params: ClipParams::default(),
                 ranges: [[ParamRange::default(); 8]; 4],
                 pulse_depth: [0.25; 4],
+                param_mods: [mosh_core::ParamMod::default(); 8],
                 effects: vec![EffectSlot {
                     kind: EffectKind::Mosh,
                     amount: default_mosh(visualizer).0,
@@ -1190,6 +1413,7 @@ pub fn simple_clip(id: u32, visualizer: &str) -> Clip {
         params: ClipParams::default(),
         ranges: [[ParamRange::default(); 8]; 4],
         pulse_depth: [0.0; 4],
+        param_mods: [mosh_core::ParamMod::default(); 8],
         effects: Vec::new(),
         transition_in: Transition::default(),
         custom_transition: false,
@@ -1291,8 +1515,12 @@ pub struct Status {
     pub locked: bool,
     /// An APC mini is attached.
     pub pads: bool,
+    /// Manual / tap-tempo BPM override is currently active.
+    pub manual_bpm: bool,
     /// 24-band Mel spectrum quantized to 32 steps (0..=248), so silent/idle frames compare equal.
     pub mel: [u8; 24],
+    /// Quantized live modulation signals `[low, mid, high, loudness, brightness, onset, beat]` (0..=248).
+    pub mod_levels: [u8; 7],
 }
 
 impl Status {
@@ -1301,10 +1529,18 @@ impl Status {
     /// compare equal and the control window is left alone.
     pub fn from_frame(frame: &Frame, gpu_ms: f32, cpu_ms: f32, lamps: [f32; 3]) -> Status {
         let round = |value: f32, steps: f32| (value * steps).round() / steps;
-        let mel = frame
-            .analysis
-            .mel
-            .map(|band| ((band.clamp(0.0, 1.0) * 31.0).round() as u8) * 8);
+        let q = |v: f32| ((v.clamp(0.0, 1.0) * 31.0).round() as u8) * 8;
+        let mel = frame.analysis.mel.map(q);
+        let beat = mosh_show::mapping::beat_pulse(frame.analysis.beat_phase);
+        let mod_levels = [
+            q(frame.analysis.bands[0]),
+            q(frame.analysis.bands[1]),
+            q(frame.analysis.bands[2]),
+            q(frame.analysis.loudness),
+            q(frame.analysis.brightness),
+            q(frame.analysis.onset),
+            q(beat),
+        ];
         Status {
             mode: frame.mode.into(),
             source: SourceName(frame.source),
@@ -1325,7 +1561,9 @@ impl Status {
             stopping: frame.grid.stopping,
             locked: frame.locked,
             pads: frame.pads,
+            manual_bpm: frame.manual_bpm,
             mel,
+            mod_levels,
         }
     }
 }

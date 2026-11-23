@@ -931,3 +931,123 @@ fn default_transition_and_per_clip_override_undo() {
     assert!(!model.project().clips[0].custom_transition);
 }
 
+#[test]
+fn param_mod_move_effect_midi_bindings_and_import_media() {
+    use mosh_core::{AudioModSource, ControlEvent, MidiBinding, ParamMod};
+
+    let mut model = EditorModel::new(default_project());
+    let clip = model.project().clips[0].id;
+
+    // 1. Per-parameter audio modulation + undo coalescing.
+    model
+        .apply(Command::SetParamMod {
+            clip,
+            index: 0,
+            source: AudioModSource::Low,
+            amount: 0.4,
+        })
+        .expect("set param mod 1");
+    model
+        .apply(Command::SetParamMod {
+            clip,
+            index: 0,
+            source: AudioModSource::Low,
+            amount: 0.75,
+        })
+        .expect("set param mod 2");
+    assert_eq!(
+        model.clip(clip).expect("clip").param_mods[0],
+        ParamMod {
+            source: AudioModSource::Low,
+            amount: 0.75,
+        }
+    );
+    model.apply(Command::Undo).expect("undo coalesced param mod");
+    assert_eq!(
+        model.clip(clip).expect("clip").param_mods[0],
+        ParamMod::default()
+    );
+
+    // 2. Reorderable FX chain (MoveEffect).
+    model
+        .apply(Command::AddEffect {
+            clip,
+            kind: EffectKind::Mirror,
+        })
+        .expect("add mirror");
+    model
+        .apply(Command::AddEffect {
+            clip,
+            kind: EffectKind::Echo,
+        })
+        .expect("add echo");
+    let count = model.clip(clip).expect("clip").effects.len();
+    assert!(count >= 2);
+    let last_kind = model.clip(clip).expect("clip").effects[count - 1].kind;
+    let prev_kind = model.clip(clip).expect("clip").effects[count - 2].kind;
+    model
+        .apply(Command::MoveEffect {
+            clip,
+            from: count - 1,
+            to: count - 2,
+        })
+        .expect("move effect up");
+    assert_eq!(model.clip(clip).expect("clip").effects[count - 2].kind, last_kind);
+    assert_eq!(model.clip(clip).expect("clip").effects[count - 1].kind, prev_kind);
+
+    // 3. MIDI Learn bindings: set, overwrite same status+data1, remove by event, clear.
+    let binding = MidiBinding {
+        status: 0xB0,
+        data1: 48,
+        event: ControlEvent::SetCrossfader(0.0),
+    };
+    model
+        .apply(Command::SetMidiBinding(binding))
+        .expect("bind cc 48");
+    assert_eq!(model.project().midi_learn.len(), 1);
+    assert_eq!(model.project().midi_learn[0], binding);
+
+    // Rebinding same status+data1 replaces prior target.
+    let rebound = MidiBinding {
+        status: 0xB0,
+        data1: 48,
+        event: ControlEvent::SetMasterOpacity(0.0),
+    };
+    model
+        .apply(Command::SetMidiBinding(rebound))
+        .expect("rebind cc 48");
+    assert_eq!(model.project().midi_learn.len(), 1);
+    assert_eq!(model.project().midi_learn[0], rebound);
+
+    model
+        .apply(Command::RemoveMidiBindingForEvent(
+            ControlEvent::SetMasterOpacity(0.0),
+        ))
+        .expect("remove by event");
+    assert!(model.project().midi_learn.is_empty());
+
+    model
+        .apply(Command::SetMidiBinding(binding))
+        .expect("bind again");
+    model
+        .apply(Command::ClearMidiBindings)
+        .expect("clear all");
+    assert!(model.project().midi_learn.is_empty());
+
+    // 4. ImportMedia places a clip into the first free slot with the given video path.
+    let target_scene = model.project().session.scenes.len();
+    model.apply(Command::AddScene).expect("add empty scene");
+    model
+        .apply(Command::ImportMedia {
+            visualizer: "overlay".to_string(),
+            name: "loop".to_string(),
+            video: Some("C:/media/loop.mp4".to_string()),
+        })
+        .expect("import media");
+    let imported_id = model.project().session.scenes[target_scene].cells[0].expect("cell");
+    let imported = model.clip(imported_id).expect("imported clip");
+    assert_eq!(imported.visualizer, "overlay");
+    assert_eq!(imported.video.as_deref(), Some("C:/media/loop.mp4"));
+}
+
+

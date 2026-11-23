@@ -83,6 +83,75 @@ pub enum FollowAction {
     RandomProcedural,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioModSource {
+    #[default]
+    None,
+    /// Normalised low / sub-bass band (0..1).
+    Low,
+    /// Normalised mid band (0..1).
+    Mid,
+    /// Normalised high band (0..1).
+    High,
+    /// Normalised loudness / RMS envelope (0..1).
+    Loudness,
+    /// Normalised spectral centroid / brightness (0..1).
+    Brightness,
+    /// Transient / onset spike (0..1).
+    Onset,
+    /// Beat-phase exponential decay pulse (0..1).
+    Beat,
+}
+
+impl AudioModSource {
+    pub const ALL: [AudioModSource; 8] = [
+        AudioModSource::None,
+        AudioModSource::Low,
+        AudioModSource::Mid,
+        AudioModSource::High,
+        AudioModSource::Loudness,
+        AudioModSource::Brightness,
+        AudioModSource::Onset,
+        AudioModSource::Beat,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            AudioModSource::None => "~",
+            AudioModSource::Low => "LOW",
+            AudioModSource::Mid => "MID",
+            AudioModSource::High => "HI",
+            AudioModSource::Loudness => "RMS",
+            AudioModSource::Brightness => "BRT",
+            AudioModSource::Onset => "ONS",
+            AudioModSource::Beat => "BEAT",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioModSource::None => "Off",
+            AudioModSource::Low => "Low / Bass",
+            AudioModSource::Mid => "Mid Band",
+            AudioModSource::High => "High Band",
+            AudioModSource::Loudness => "Loudness (RMS)",
+            AudioModSource::Brightness => "Brightness",
+            AudioModSource::Onset => "Onset Spike",
+            AudioModSource::Beat => "Beat Envelope",
+        }
+    }
+}
+
+/// Per-parameter audio modulation assignment (source + bipolar depth `-1..=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct ParamMod {
+    #[serde(default)]
+    pub source: AudioModSource,
+    /// Bipolar modulation depth in `-1.0..=1.0`.
+    #[serde(default)]
+    pub amount: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -93,6 +162,9 @@ pub struct Clip {
     pub ranges: [[ParamRange; 8]; 4],
     /// How hard the beat pulse moves parameters, per intensity level.
     pub pulse_depth: [f32; 4],
+    /// Optional per-parameter audio modulation (FFT band / envelope routing).
+    #[serde(default)]
+    pub param_mods: [ParamMod; 8],
     pub effects: Vec<EffectSlot>,
     pub transition_in: Transition,
     /// When `true`, this clip's `transition_in` overrides `SessionGrid::default_transition`.
@@ -223,6 +295,9 @@ pub struct Project {
     pub presets: Vec<Preset>,
     pub session: SessionGrid,
     pub arrangement: Arrangement,
+    /// Learned MIDI controller bindings saved with the show.
+    #[serde(default)]
+    pub midi_learn: Vec<crate::MidiBinding>,
 }
 
 impl Default for Project {
@@ -234,6 +309,7 @@ impl Default for Project {
             presets: Vec::new(),
             session: SessionGrid::default(),
             arrangement: Arrangement::default(),
+            midi_learn: Vec::new(),
         }
     }
 }

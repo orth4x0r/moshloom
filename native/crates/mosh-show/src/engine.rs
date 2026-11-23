@@ -346,6 +346,18 @@ impl Show {
                     self.queue(Action::Scene(index), true, quantize, f, bar_len);
                 }
             }
+            ControlEvent::SetDefaultTransitionBeats(beats) => {
+                self.project.session.default_transition.beats = beats.clamp(0.0, 64.0);
+                self.project.session.use_default_transition = true;
+            }
+            // Live performance controls handled directly by AppCore / RenderThread.
+            ControlEvent::SetCrossfader(_)
+            | ControlEvent::SetMasterOpacity(_)
+            | ControlEvent::ToggleBlackout
+            | ControlEvent::ToggleHold
+            | ControlEvent::ToggleBypass(_)
+            | ControlEvent::ToggleSolo(_)
+            | ControlEvent::TapTempo => {}
         }
     }
 
@@ -706,7 +718,7 @@ impl Show {
         };
         // The bias may push the pulse by up to half again, never below silence.
         let pulse = mapping::beat_pulse(f.beat_phase) * (1.0 + 0.5 * self.bias).max(0.0);
-        let mut p = mapping::resolve_params(clip, level, pulse, &state.base);
+        let mut p = mapping::resolve_params_modulated(clip, level, pulse, &state.base, f);
         for (slot, manual) in p.iter_mut().zip(state.manual_p.iter()) {
             if let Some(value) = manual {
                 *slot = *value;

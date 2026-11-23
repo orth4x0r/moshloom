@@ -216,3 +216,66 @@ fn default_transition_applies_and_respects_custom_overrides() {
     assert_eq!(plan.layers[0].transition, None, "custom Strobe should finish at 2 beats");
 }
 
+#[test]
+fn per_parameter_audio_modulation_routes_bands_and_envelopes() {
+    use mosh_core::{AudioModSource, ParamMod};
+
+    let mut c = clip(1);
+    c.params.p = [0.5; 8];
+    // p[0]: positive Low band mod (+0.5)
+    c.param_mods[0] = ParamMod {
+        source: AudioModSource::Low,
+        amount: 0.5,
+    };
+    // p[1]: negative High band mod (-0.4)
+    c.param_mods[1] = ParamMod {
+        source: AudioModSource::High,
+        amount: -0.4,
+    };
+    // p[2]: Beat pulse mod (+0.3), constrained to range [0.2, 0.8]
+    c.param_mods[2] = ParamMod {
+        source: AudioModSource::Beat,
+        amount: 0.3,
+    };
+    c.ranges[1][2] = ParamRange { lo: 0.2, hi: 0.8 };
+
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![c],
+        grid(&[&[Some(1)]], LaunchQuantize::Bar),
+    ));
+    show.update(
+        &frame(0.0, 2, EventFlags::BAR),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 0 }],
+    );
+
+    // Silence: no modulation offset applied.
+    let mut quiet_frame = frame(4.5, 2, EventFlags::empty());
+    quiet_frame.bands = [0.0; 3];
+    let quiet = show.update(&quiet_frame, &[]);
+    assert!((quiet.layers[0].params.p[0] - 0.5).abs() < 1e-6);
+    assert!((quiet.layers[0].params.p[1] - 0.5).abs() < 1e-6);
+
+    // Loud low + high bands on a downbeat: p[0] rises, p[1] dips, p[2] rises inside [0.2, 0.8].
+    let mut loud_frame = frame(8.0, 2, EventFlags::BAR | EventFlags::BEAT);
+    loud_frame.bands = [0.8, 0.0, 0.5];
+    let loud = show.update(&loud_frame, &[]);
+    assert!(
+        (loud.layers[0].params.p[0] - (0.5 + 0.8 * 0.5)).abs() < 1e-5,
+        "p0 = {}",
+        loud.layers[0].params.p[0]
+    );
+    assert!(
+        (loud.layers[0].params.p[1] - (0.5 - 0.5 * 0.4)).abs() < 1e-5,
+        "p1 = {}",
+        loud.layers[0].params.p[1]
+    );
+    // p[2]: base 0.5 + 0.3 * 1.0 = 0.8 -> mapped into [0.2, 0.8] => 0.2 + 0.6 * 0.8 = 0.68
+    assert!(
+        (loud.layers[0].params.p[2] - 0.68).abs() < 1e-5,
+        "p2 = {}",
+        loud.layers[0].params.p[2]
+    );
+}
+
+

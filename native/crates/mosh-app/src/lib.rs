@@ -17,5 +17,7 @@ pub mod editor;
 pub mod leds;
 pub mod monitor;
 pub mod preview;
+pub mod shaders_watch;
 pub mod shell;
+pub mod virtual_out;
 mod win;

@@ -268,6 +268,36 @@ pub enum MonitorSource {
     SelectedClip,
 }
 
+/// Crossfader bus assignment for a layer (Resolume A/B deck routing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrossfaderBus {
+    /// Unaffected by the A/B crossfader (always 100% gain).
+    #[default]
+    Thru,
+    /// Bus A: 100% at crossfader `0.0`, fades out linearly toward `1.0`.
+    A,
+    /// Bus B: 0% at crossfader `0.0`, fades in linearly toward `1.0`.
+    B,
+}
+
+impl CrossfaderBus {
+    pub fn next(self) -> Self {
+        match self {
+            CrossfaderBus::Thru => CrossfaderBus::A,
+            CrossfaderBus::A => CrossfaderBus::B,
+            CrossfaderBus::B => CrossfaderBus::Thru,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CrossfaderBus::Thru => "—",
+            CrossfaderBus::A => "A",
+            CrossfaderBus::B => "B",
+        }
+    }
+}
+
 /// Live master output controls applied immediately in the render thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MasterMix {
@@ -275,6 +305,8 @@ pub struct MasterMix {
     pub blackout: bool,
     pub hold: bool,
     pub monitor_source: MonitorSource,
+    /// Resolume A/B crossfader position: `0.0` = full A, `0.5` = center, `1.0` = full B.
+    pub crossfader: f32,
 }
 
 impl Default for MasterMix {
@@ -284,15 +316,18 @@ impl Default for MasterMix {
             blackout: false,
             hold: false,
             monitor_source: MonitorSource::Program,
+            crossfader: 0.5,
         }
     }
 }
 
-/// Per-layer performance mix overrides (Bypass / Solo) applied immediately in the render thread.
+/// Per-layer performance mix overrides (Bypass / Solo / A-B Crossfader Bus) applied immediately
+/// in the render thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayerMix {
     pub bypass: [bool; 8],
     pub solo: [bool; 8],
+    pub bus: [CrossfaderBus; 8],
 }
 
 impl LayerMix {
@@ -306,6 +341,35 @@ impl LayerMix {
         }
         let any_solo = self.solo.iter().any(|&s| s);
         !any_solo || self.solo[layer]
+    }
+
+    /// Effective composite gain (`0.0..=1.0`) combining Bypass, Solo, and A/B crossfader bus.
+    pub fn effective_gain(&self, layer: usize, crossfader: f32) -> f32 {
+        if !self.is_active(layer) {
+            return 0.0;
+        }
+        let x = crossfader.clamp(0.0, 1.0);
+        match self.bus.get(layer).copied().unwrap_or(CrossfaderBus::Thru) {
+            CrossfaderBus::Thru => 1.0,
+            CrossfaderBus::A => (1.0 - x).clamp(0.0, 1.0),
+            CrossfaderBus::B => x,
+        }
+    }
+
+    pub fn bus_of(&self, layer: usize) -> CrossfaderBus {
+        self.bus.get(layer).copied().unwrap_or(CrossfaderBus::Thru)
+    }
+
+    pub fn cycle_bus(&mut self, layer: usize) {
+        if layer < 8 {
+            self.bus[layer] = self.bus[layer].next();
+        }
+    }
+
+    pub fn set_bus(&mut self, layer: usize, bus: CrossfaderBus) {
+        if layer < 8 {
+            self.bus[layer] = bus;
+        }
     }
 
     pub fn is_bypassed(&self, layer: usize) -> bool {
@@ -514,12 +578,14 @@ pub struct SavedWindow {
     pub height: u32,
 }
 
-/// Both windows as the performer left them, for one monitor setup.
+/// Both windows (and resizable panel dimensions) as the performer left them, for one monitor setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SavedLayout {
     pub control: Option<SavedWindow>,
     /// The stage as a window; a fullscreen stage has no rectangle worth keeping.
     pub stage: Option<SavedWindow>,
+    /// Remembered resizable panel sizes in logical points: `[browser_w, detail_h, monitor_w]`.
+    pub panels: Option<[u32; 3]>,
 }
 
 /// Monitor setups remembered, at most (the laptop alone, the laptop and each venue's screen).
@@ -590,7 +656,7 @@ pub fn recall(layouts: &[(String, SavedLayout)], key: &str) -> Option<SavedLayou
 }
 
 /// The layouts as the text the app keeps in `%APPDATA%\ilanaVisual\windows.txt`: one setup a
-/// line, `key <tab> control=x,y,w,h <tab> stage=x,y,w,h`.
+/// line, `key <tab> control=x,y,w,h <tab> stage=x,y,w,h <tab> panels=bw,dh,mw`.
 pub fn format_layouts(layouts: &[(String, SavedLayout)]) -> String {
     let window = |name: &str, window: Option<SavedWindow>| match window {
         Some(window) => format!(
@@ -599,13 +665,18 @@ pub fn format_layouts(layouts: &[(String, SavedLayout)]) -> String {
         ),
         None => String::new(),
     };
+    let panels = |sizes: Option<[u32; 3]>| match sizes {
+        Some([b, d, m]) => format!("\tpanels={b},{d},{m}"),
+        None => String::new(),
+    };
     layouts
         .iter()
         .map(|(key, layout)| {
             format!(
-                "{key}{}{}\n",
+                "{key}{}{}{}\n",
                 window("control", layout.control),
-                window("stage", layout.stage)
+                window("stage", layout.stage),
+                panels(layout.panels)
             )
         })
         .collect()
@@ -624,6 +695,13 @@ pub fn parse_layouts(text: &str) -> Vec<(String, SavedLayout)> {
         };
         (numbers.next().is_none() && window.width > 0 && window.height > 0).then_some(window)
     };
+    let panels = |value: &str| -> Option<[u32; 3]> {
+        let mut numbers = value.split(',').map(str::trim);
+        let b: u32 = numbers.next()?.parse().ok()?;
+        let d: u32 = numbers.next()?.parse().ok()?;
+        let m: u32 = numbers.next()?.parse().ok()?;
+        (numbers.next().is_none() && b >= 120 && d >= 120 && m >= 160).then_some([b, d, m])
+    };
     let mut layouts = Vec::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
@@ -635,6 +713,7 @@ pub fn parse_layouts(text: &str) -> Vec<(String, SavedLayout)> {
             match field.split_once('=') {
                 Some(("control", value)) => layout.control = window(value),
                 Some(("stage", value)) => layout.stage = window(value),
+                Some(("panels", value)) => layout.panels = panels(value),
                 _ => {}
             }
         }
@@ -885,6 +964,7 @@ mod tests {
                 width: 800,
                 height: 450,
             }),
+            panels: None,
         };
         let gig = SavedLayout {
             control: Some(SavedWindow {
@@ -894,6 +974,7 @@ mod tests {
                 height: 1300,
             }),
             stage: None,
+            panels: Some([240, 290, 310]),
         };
         let mut layouts = Vec::new();
         remember(&mut layouts, &key_alone, mine);
@@ -925,7 +1006,8 @@ mod tests {
                         y: 6,
                         width: 700,
                         height: 400
-                    })
+                    }),
+                    panels: None,
                 }
             )]
         );
@@ -1005,5 +1087,46 @@ mod tests {
 
         mix.bypass[2] = true;
         assert!(!mix.is_active(2));
+    }
+
+    #[test]
+    fn crossfader_bus_gain_and_panel_layout_roundtrip() {
+        let mut mix = LayerMix::default();
+        mix.set_bus(0, CrossfaderBus::A);
+        mix.set_bus(1, CrossfaderBus::B);
+        mix.set_bus(2, CrossfaderBus::Thru);
+
+        // Full A (0.0): A=1, B=0, Thru=1.
+        assert!((mix.effective_gain(0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((mix.effective_gain(1, 0.0) - 0.0).abs() < 1e-6);
+        assert!((mix.effective_gain(2, 0.0) - 1.0).abs() < 1e-6);
+
+        // Center (0.5): linear 50/50 mix on A and B, 1.0 on Thru.
+        assert!((mix.effective_gain(0, 0.5) - 0.5).abs() < 1e-6);
+        assert!((mix.effective_gain(1, 0.5) - 0.5).abs() < 1e-6);
+        assert!((mix.effective_gain(2, 0.5) - 1.0).abs() < 1e-6);
+
+        // Full B (1.0): A=0, B=1, Thru=1.
+        assert!((mix.effective_gain(0, 1.0) - 0.0).abs() < 1e-6);
+        assert!((mix.effective_gain(1, 1.0) - 1.0).abs() < 1e-6);
+        assert!((mix.effective_gain(2, 1.0) - 1.0).abs() < 1e-6);
+
+        // Cycle wraps Thru -> A -> B -> Thru.
+        mix.cycle_bus(2);
+        assert_eq!(mix.bus[2], CrossfaderBus::A);
+        mix.cycle_bus(2);
+        assert_eq!(mix.bus[2], CrossfaderBus::B);
+        mix.cycle_bus(2);
+        assert_eq!(mix.bus[2], CrossfaderBus::Thru);
+
+        // Panel widths/heights persist through format_layouts / parse_layouts.
+        let layout = SavedLayout {
+            control: None,
+            stage: None,
+            panels: Some([248, 312, 336]),
+        };
+        let encoded = format_layouts(&[("test-setup".to_string(), layout)]);
+        assert!(encoded.contains("panels=248,312,336"), "{encoded}");
+        assert_eq!(parse_layouts(&encoded), vec![("test-setup".to_string(), layout)]);
     }
 }

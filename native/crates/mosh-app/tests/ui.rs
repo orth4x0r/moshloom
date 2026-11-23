@@ -1031,7 +1031,7 @@ fn session_mixer_footer_toggles_bypass_and_solo() {
     let col = ui::column_width(central_w, 4, true);
     let footer_y = central_bottom - 18.0;
     let strip_w = col - 2.0;
-    let btn_w = ((strip_w - 12.0) / 3.0).max(22.0);
+    let btn_w = ((strip_w - 15.0) / 4.0).max(18.0);
 
     // Click Bypass ("B") on layer 1.
     let b_pos = Pos2::new(212.0 + 3.0 + btn_w * 0.5, footer_y);
@@ -1053,6 +1053,17 @@ fn session_mixer_footer_toggles_bypass_and_solo() {
     assert_eq!(
         std::mem::take(&mut harness.state.actions),
         vec![UiAction::SetLayerMix(harness.state.layer_mix)]
+    );
+
+    // Click A/B Bus ("—") on layer 1 -> cycles to Deck A.
+    let bus_pos = Pos2::new(212.0 + 3.0 + (btn_w + 3.0) * 2.0 + btn_w * 0.5, footer_y);
+    harness.pointer(&model, bus_pos, None);
+    harness.pointer(&model, bus_pos, Some(true));
+    harness.pointer(&model, bus_pos, Some(false));
+    assert_eq!(
+        harness.state.layer_mix.bus[0],
+        mosh_app::monitor::CrossfaderBus::A,
+        "Bus button cycles layer 1 from Thru to Deck A"
     );
 }
 
@@ -1470,4 +1481,86 @@ fn default_transition_controls_emit_commands() {
         "clicking the Master tab Default Transition control did not emit Command::SetDefaultTransition"
     );
 }
+
+#[test]
+fn midi_learn_mode_tap_tempo_and_crossfader_ui() {
+    let mut model = demo_project();
+    let mut status = busy_status(&model, 16.0);
+    status.queued = [None; 8];
+    model.set_status(status);
+    let mut harness = Harness::new((1280.0, 800.0));
+    for _ in 0..4 {
+        harness.idle(&model);
+    }
+
+    // Pressing `T` fires UiAction::TapTempo without touching project state.
+    let _tap = harness.frame(
+        &model,
+        vec![Event::Key {
+            key: Key::T,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    let tap_actions = std::mem::take(&mut harness.state.actions);
+    assert!(
+        tap_actions.contains(&UiAction::TapTempo),
+        "expected TapTempo action, got {:?}",
+        tap_actions
+    );
+
+    // Pressing Ctrl+M toggles MIDI Learn mode on; Escape exits it cleanly.
+    let enter = harness.frame(
+        &model,
+        vec![Event::Key {
+            key: Key::M,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        Modifiers::COMMAND,
+    );
+    assert!(harness.state.midi_learn_mode, "Ctrl+M should enter MIDI Learn mode");
+    assert!(enter.commands.is_empty());
+    harness.state.actions.clear();
+
+    // Render one frame with MIDI Learn overlays active across Session + Monitor + Detail.
+    harness.idle(&model);
+
+    let _exit = harness.frame(
+        &model,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(!harness.state.midi_learn_mode, "Esc should exit MIDI Learn mode");
+    let exit_actions = std::mem::take(&mut harness.state.actions);
+    assert!(
+        exit_actions.contains(&UiAction::ArmMidiLearn(None)),
+        "expected ArmMidiLearn(None), got {:?}",
+        exit_actions
+    );
+
+    // Idle silence holds after MIDI Learn + Tap Tempo interactions.
+    let mut idle_out = harness.idle(&model);
+    for _ in 0..8 {
+        harness.deliver_thumbs();
+        idle_out = harness.idle(&model);
+    }
+    assert!(
+        idle_out.repaint_after >= std::time::Duration::from_secs(1),
+        "repaint storm after MIDI/Tap UI: {:?}",
+        idle_out.repaint_after
+    );
+}
+
 

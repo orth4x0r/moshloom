@@ -624,3 +624,47 @@ fn the_default_project_has_no_legacy_scene() {
         assert!(known.contains(&clip.visualizer.as_str()), "{} is not in the catalog", clip.visualizer);
     }
 }
+
+#[test]
+fn tap_tempo_and_manual_bpm_override_drive_beat_grid() {
+    let mut core = AppCore::new(
+        default_project(),
+        InputMux::new(None, Some(Box::new(Script::silent()))),
+        Controls::new(Vec::new()),
+    );
+    let start = Instant::now();
+
+    // Tap four quarter notes at 120 BPM (500 ms apart).
+    core.tap_tempo(start);
+    core.tap_tempo(start + Duration::from_millis(500));
+    core.tap_tempo(start + Duration::from_millis(1_000));
+    core.tap_tempo(start + Duration::from_millis(1_500));
+
+    let f0 = core.step(start + Duration::from_millis(1_500));
+    assert!(f0.manual_bpm);
+    assert!((f0.analysis.tempo_bpm - 120.0).abs() < 0.1, "bpm = {}", f0.analysis.tempo_bpm);
+
+    // Advance ~560 ms at 60fps -> crosses a beat boundary at 120 BPM.
+    let mut saw_beat = false;
+    let mut last_ppq = f0.analysis.ppq;
+    for step in 1..=35 {
+        let f = core.step(start + Duration::from_millis(1_500 + step * 16));
+        last_ppq = f.analysis.ppq;
+        if f.analysis.events.contains(EventFlags::BEAT) {
+            saw_beat = true;
+        }
+    }
+    assert!(last_ppq > f0.analysis.ppq);
+    assert!(saw_beat, "manual clock should emit BEAT on quarter-note boundary");
+
+    // Direct manual BPM override + clearing back to Auto.
+    core.set_manual_bpm(Some(140.0), start + Duration::from_millis(2_100));
+    let f2 = core.step(start + Duration::from_millis(2_116));
+    assert!(f2.manual_bpm);
+    assert!((f2.analysis.tempo_bpm - 140.0).abs() < 0.1);
+
+    core.set_manual_bpm(None, start + Duration::from_millis(2_200));
+    let f3 = core.step(start + Duration::from_millis(2_216));
+    assert!(!f3.manual_bpm);
+}
+

@@ -63,6 +63,7 @@ mod tests {
             params: ClipParams { p: [0.5; 8], palette: 2, seed: 0 },
             ranges,
             pulse_depth: [0.5; 4],
+            param_mods: [mosh_core::ParamMod::default(); 8],
             effects: Vec::new(),
             transition_in: Transition::default(),
             custom_transition: false,

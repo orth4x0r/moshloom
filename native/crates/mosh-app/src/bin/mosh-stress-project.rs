@@ -17,6 +17,7 @@ fn clip(id: u32, visualizer: &str, effects: Vec<EffectSlot>, video: Option<Strin
         params: ClipParams { p: [0.5; 8], palette: 0, seed: 7 },
         ranges: [[ParamRange::default(); 8]; 4],
         pulse_depth: [0.5; 4],
+        param_mods: [mosh_core::ParamMod::default(); 8],
         effects,
         transition_in: Transition { kind: TransitionKind::Crossfade, beats: 2.0 },
         custom_transition: false,

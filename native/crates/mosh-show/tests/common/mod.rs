@@ -44,6 +44,7 @@ pub fn clip(id: ClipId) -> Clip {
         params: ClipParams { p: [0.5; 8], palette: 0, seed: 0 },
         ranges: [[ParamRange::default(); 8]; 4],
         pulse_depth: [0.0; 4],
+        param_mods: [mosh_core::ParamMod::default(); 8],
         effects: Vec::new(),
         transition_in: mosh_core::Transition::default(),
         custom_transition: false,
@@ -89,6 +90,7 @@ pub fn project(mode: ShowMode, clips: Vec<Clip>, session: SessionGrid) -> Projec
         presets: Vec::new(),
         session,
         arrangement: Arrangement::default(),
+        midi_learn: Vec::new(),
     }
 }
 

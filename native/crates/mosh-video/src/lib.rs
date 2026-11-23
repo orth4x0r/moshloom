@@ -46,7 +46,10 @@ use std::path::{Path, PathBuf};
 pub mod camera;
 pub mod hap;
 mod mov;
+pub mod record;
 mod win;
+
+pub use record::{RecordStats, VideoRecorder};
 
 /// A decoded frame. Exactly one of the two payloads holds the picture:
 ///

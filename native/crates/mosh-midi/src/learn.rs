@@ -5,7 +5,7 @@
 //! `Lock`, `BackToArrangement`, `SelectSong`) fire as stored. Bindings are plain data with
 //! serde derives so a project can save and load them.
 
-use mosh_core::ControlEvent;
+use mosh_core::{ControlEvent, MidiBinding};
 use serde::{Deserialize, Serialize};
 
 /// One learned control.
@@ -51,6 +51,27 @@ impl MidiLearn {
         self.bindings.is_empty()
     }
 
+    /// Build a `MidiLearn` map from a project's persisted `MidiBinding` list.
+    pub fn from_core(bindings: &[MidiBinding]) -> Self {
+        let mut learn = MidiLearn::default();
+        for b in bindings {
+            learn.learn(b.status, b.data1, b.event);
+        }
+        learn
+    }
+
+    /// Export all bindings in `mosh-core`'s serializable format.
+    pub fn to_core(&self) -> Vec<MidiBinding> {
+        self.bindings
+            .iter()
+            .map(|b| MidiBinding {
+                status: b.status,
+                data1: b.data1,
+                event: b.event,
+            })
+            .collect()
+    }
+
     /// The event a message triggers, with the value applied to continuous templates.
     ///
     /// `status` is matched exactly, so a binding made on one MIDI channel does not fire on
@@ -76,6 +97,11 @@ fn with_value(event: ControlEvent, value: u8) -> ControlEvent {
             ControlEvent::SetOpacity { layer, value: unit }
         }
         ControlEvent::IntensityBias(_) => ControlEvent::IntensityBias(crate::apc_mini::bipolar(value)),
+        ControlEvent::SetCrossfader(_) => ControlEvent::SetCrossfader(unit),
+        ControlEvent::SetMasterOpacity(_) => ControlEvent::SetMasterOpacity(unit),
+        ControlEvent::SetDefaultTransitionBeats(_) => {
+            ControlEvent::SetDefaultTransitionBeats((unit * 16.0 * 4.0).round() / 4.0)
+        }
         discrete => discrete,
     }
 }

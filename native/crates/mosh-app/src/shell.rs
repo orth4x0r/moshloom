@@ -27,18 +27,20 @@
 //! a monitor unplug, a device reset or a driver restart.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mosh_core::{
-    AnalysisFrame, BlendMode, Clip, ClipId, ControlEvent, Layer, LayerKind, Project, RenderPlan,
-    ShowMode,
+    AnalysisFrame, BlendMode, Clip, ClipId, ControlEvent, Layer, LayerKind, MidiBinding, Project,
+    RenderPlan, ShowMode,
 };
 use mosh_render::{
     AsyncReadback, BlockFormat, CompositeTarget, Compositor, FramePacer, FrameRecorder, Gpu,
     GpuPreference, LayerTarget, OutputImage, Readback, RenderError, Stage, WaitTimer,
 };
+use mosh_video::VideoRecorder;
 use mosh_video::hap::HapTextureFormat;
 use mosh_visuals::stack::{Stack, StackLayer};
 use mosh_visuals::{LayerSlot, Visuals};
@@ -66,6 +68,8 @@ use crate::preview::{
     PREVIEW_FPS, PREVIEW_WIDTH, Picture, PreviewClock, THUMB_SIZE, ThumbQueue, ThumbRequest,
     has_thumbnail, preview_size, thumb_frame,
 };
+use crate::shaders_watch::ShaderWatcher;
+use crate::virtual_out::{SHM_NAME, VirtualOutput};
 use crate::win::WindowHandle;
 
 /// How often the monitor list is re-read, so an unplugged or replugged stage is noticed without
@@ -84,6 +88,8 @@ const ERROR_REPEAT: Duration = Duration::from_secs(10);
 const IDLE_TICK: Duration = Duration::from_millis(16);
 /// Default offscreen render resolution when no secondary stage window is attached.
 const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
+/// Recording & shared-memory virtual output resolution (even dimensions for H.264 4:2:0).
+const EXPORT_SIZE: (u32, u32) = (1280, 720);
 
 /// The renderer and every target it needs, rebuilt as a unit.
 ///
@@ -293,8 +299,10 @@ struct Outcome {
 /// The control window's pictures a frame is asked to take along.
 #[derive(Default)]
 struct Pictures {
-    /// Blit the presented image into the preview.
+    /// Blit the presented image into the preview (or full 720p export readback when `export` is true).
     preview: bool,
+    /// Full-resolution 720p readback active for MP4 recording and/or shared-memory virtual output.
+    export: bool,
     /// Draw this clip thumbnail at the end of the frame.
     thumb: Option<ThumbRequest>,
 }
@@ -417,11 +425,8 @@ fn render_frame(
         }
         if !stacked {
             for (index, state) in plan.layers.iter().enumerate() {
-                let opacity = if layer_mix.is_active(index) {
-                    (state.opacity * master_alpha).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let gain = layer_mix.effective_gain(index, master.crossfader);
+                let opacity = (state.opacity * gain * master_alpha).clamp(0.0, 1.0);
                 recorder.layer(scene.slots[index].output(), state.blend, opacity);
             }
         }
@@ -445,11 +450,8 @@ fn render_frame(
                 .iter()
                 .enumerate()
                 .map(|(index, state)| {
-                    let opacity = if layer_mix.is_active(index) {
-                        state.opacity
-                    } else {
-                        0.0
-                    };
+                    let gain = layer_mix.effective_gain(index, master.crossfader);
+                    let opacity = (state.opacity * gain).clamp(0.0, 1.0);
                     StackLayer::new(
                         &scene.slots[index],
                         kinds[index],
@@ -475,9 +477,10 @@ fn render_frame(
     }
 
     // Selected-clip monitor tap: if the monitor is in SelectedClip mode and the selected clip is
-    // live on a visual layer, tap that layer's target directly instead of the final Program mix.
+    // live on a visual layer, tap that layer's target directly instead of the final Program mix
+    // (unless MP4 recording or Virtual Output is active, which always captures clean Program output).
     let preview_source: Option<&LayerTarget> =
-        if master.monitor_source == MonitorSource::SelectedClip {
+        if !pictures.export && master.monitor_source == MonitorSource::SelectedClip {
             selected_clip.and_then(|clip_id| {
                 plan.layers
                     .iter()
@@ -518,13 +521,15 @@ fn render_frame(
     let cpu_ms = (frame_start.elapsed().as_secs_f32() * 1_000.0 - stack_ms).max(0.0);
     if let Some(stage) = scene.stage.as_mut() {
         let extent = stage.extent();
+        let target_preview_size = if pictures.export {
+            EXPORT_SIZE
+        } else {
+            preview_size((extent[0], extent[1]), PREVIEW_WIDTH)
+        };
         let preview_ready = stage
-            .set_preview_size(
-                gpu,
-                Some(preview_size((extent[0], extent[1]), PREVIEW_WIDTH)),
-            )
+            .set_preview_size(gpu, Some(target_preview_size))
             .is_ok();
-        if pictures.preview && preview_ready {
+        if (pictures.preview || pictures.export) && preview_ready {
             stage.request_preview();
         }
         if capture.is_some() && stage.set_capture_size(gpu, THUMB_SIZE.0, THUMB_SIZE.1).is_err() {
@@ -576,8 +581,12 @@ fn render_frame(
         .offscreen_out
         .get_or_insert_with(|| OutputImage::new(gpu, out_size.0, out_size.1));
 
-    let want_preview = preview_size(out_size, PREVIEW_WIDTH);
-    let preview_arg = if pictures.preview {
+    let want_preview = if pictures.export {
+        EXPORT_SIZE
+    } else {
+        preview_size(out_size, PREVIEW_WIDTH)
+    };
+    let preview_arg = if pictures.preview || pictures.export {
         let rebuild = scene
             .offscreen_preview
             .as_ref()
@@ -656,6 +665,18 @@ enum Command {
     SetLayerMix(LayerMix),
     /// Currently selected clip in the editor, for MonitorSource::SelectedClip.
     SetSelectedClip(Option<ClipId>),
+    /// Tap-tempo beat pulse.
+    TapTempo,
+    /// Manual BPM override (`None` returns to Live/Loopback).
+    SetManualBpm(Option<f32>),
+    /// Arm or cancel MIDI Learn for the next incoming Note/CC.
+    ArmMidiLearn(Option<ControlEvent>),
+    /// Toggle hardware H.264 MP4 recording.
+    ToggleRecording,
+    /// Toggle Windows shared-memory virtual output (`Local\ilanaVisual_Output`).
+    ToggleVirtualOut,
+    /// Load, compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reload.
+    LoadCustomShader(PathBuf),
     /// Send preview frames of the stage, or stop sending them.
     SetPreview(bool),
     /// Draw one clip thumbnail.
@@ -677,6 +698,22 @@ pub enum UserEvent {
     Thumb { key: u64, picture: Option<Picture> },
     /// A thumbnail request that could not be taken now: the control window asks again.
     ThumbRetry(u64),
+    /// A MIDI controller binding captured during MIDI Learn mode.
+    MidiLearned(MidiBinding),
+    /// Live mix state updated by MIDI controller events (crossfader, blackout, bypass, solo).
+    SyncMix(MasterMix, LayerMix),
+    /// Recording & shared-memory virtual output live state.
+    StreamState {
+        recording: bool,
+        elapsed_s: f32,
+        virtual_out: bool,
+    },
+    /// A custom `.wgsl` shader finished compiling (name without `custom:` prefix).
+    CustomShaderLoaded {
+        name: String,
+        ok: bool,
+        message: String,
+    },
 }
 
 struct RenderHandle {
@@ -709,6 +746,14 @@ struct RenderThread {
     /// The control window is showing the output monitor / preview.
     preview_on: bool,
     preview_clock: PreviewClock,
+    /// Rate limiter for forwarding frames to the control window when full-rate export is running.
+    preview_send_clock: PreviewClock,
+    /// Hot-reloading watcher for custom `.wgsl` files.
+    shader_watcher: ShaderWatcher,
+    /// Active H.264 `.mp4` recorder, if recording.
+    recorder: Option<VideoRecorder>,
+    /// Active Windows shared-memory virtual output, if enabled.
+    virtual_out: Option<VirtualOutput>,
     /// Clip thumbnails waiting for a frame: one per frame, none while the renderer warms up.
     thumb_queue: ThumbQueue,
     lamps: Lamps,
@@ -750,6 +795,10 @@ impl RenderThread {
             paced_frames: 0,
             preview_on: false,
             preview_clock: PreviewClock::new(PREVIEW_FPS),
+            preview_send_clock: PreviewClock::new(PREVIEW_FPS),
+            shader_watcher: ShaderWatcher::new(),
+            recorder: None,
+            virtual_out: None,
             thumb_queue: ThumbQueue::new(),
             lamps: Lamps::default(),
             started: Instant::now(),
@@ -821,7 +870,14 @@ impl RenderThread {
                 self.core.queue_project(project);
             }
             Command::Control(event) => self.core.queue_control(event),
-            Command::SetMasterMix(master) => self.master = master,
+            Command::SetMasterMix(master) => {
+                if (self.master.crossfader - master.crossfader).abs() > 1e-4
+                    && let Some(scene) = self.scene.as_mut()
+                {
+                    scene.stacked = None;
+                }
+                self.master = master;
+            }
             Command::SetLayerMix(layer_mix) => {
                 if self.layer_mix != layer_mix {
                     self.layer_mix = layer_mix;
@@ -831,6 +887,18 @@ impl RenderThread {
                 }
             }
             Command::SetSelectedClip(selected) => self.selected_clip = selected,
+            Command::TapTempo => {
+                self.core.tap_tempo(Instant::now());
+            }
+            Command::SetManualBpm(bpm) => {
+                self.core.set_manual_bpm(bpm, Instant::now());
+            }
+            Command::ArmMidiLearn(target) => {
+                self.core.arm_midi_learn(target);
+            }
+            Command::ToggleRecording => self.toggle_recording(),
+            Command::ToggleVirtualOut => self.toggle_virtual_out(),
+            Command::LoadCustomShader(path) => self.load_custom_shader(&path),
             Command::SetPreview(on) => self.preview_on = on,
             Command::Thumb(request) => {
                 if !has_thumbnail(&request.visualizer) {
@@ -857,6 +925,64 @@ impl RenderThread {
         let frame = self.core.step(frame_start);
         self.lamps.note(frame.analysis.events, frame_start);
 
+        if let Some(binding) = frame.learned_midi {
+            let _ = self.proxy.send_event(UserEvent::MidiLearned(binding));
+        }
+        if !frame.live_events.is_empty() {
+            let mut mix_dirty = false;
+            for ev in &frame.live_events {
+                match *ev {
+                    ControlEvent::SetCrossfader(x) => {
+                        self.master.crossfader = x.clamp(0.0, 1.0);
+                        if let Some(scene) = self.scene.as_mut() {
+                            scene.stacked = None;
+                        }
+                        mix_dirty = true;
+                    }
+                    ControlEvent::SetMasterOpacity(op) => {
+                        self.master.opacity = op.clamp(0.0, 1.0);
+                        mix_dirty = true;
+                    }
+                    ControlEvent::ToggleBlackout => {
+                        self.master.blackout = !self.master.blackout;
+                        mix_dirty = true;
+                    }
+                    ControlEvent::ToggleHold => {
+                        self.master.hold = !self.master.hold;
+                        mix_dirty = true;
+                    }
+                    ControlEvent::ToggleBypass(layer) => {
+                        self.layer_mix.toggle_bypass(layer);
+                        if let Some(scene) = self.scene.as_mut() {
+                            scene.stacked = None;
+                        }
+                        mix_dirty = true;
+                    }
+                    ControlEvent::ToggleSolo(layer) => {
+                        self.layer_mix.toggle_solo(layer);
+                        if let Some(scene) = self.scene.as_mut() {
+                            scene.stacked = None;
+                        }
+                        mix_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            if mix_dirty {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::SyncMix(self.master, self.layer_mix));
+            }
+        }
+
+        // Poll custom `.wgsl` files for live hot-reload (at most once per 250 ms).
+        let reloaded = self.shader_watcher.poll(frame_start);
+        if !reloaded.is_empty() {
+            for (name, source) in reloaded {
+                self.compile_custom_shader(&name, &source);
+            }
+        }
+
         let mut work_start = frame_start;
         if self.scene.is_none() && self.retry_at.is_none_or(|at| frame_start >= at) {
             self.build();
@@ -877,9 +1003,11 @@ impl RenderThread {
         let mut cpu_ms = 0.0;
         let mut gpu_ms = 0.0;
         let has_stage = self.scene.as_ref().is_some_and(|scene| scene.stage.is_some());
+        let export_active = self.recorder.is_some() || self.virtual_out.is_some();
         if self.scene.is_some() {
             let pictures = Pictures {
                 preview: self.preview_on && self.preview_clock.due(frame_start),
+                export: export_active,
                 thumb: self.thumb_queue.next_frame(),
             };
             let asked = pictures.thumb.as_ref().map(|request| request.visualizer.clone());
@@ -905,7 +1033,17 @@ impl RenderThread {
                             let _ = self.proxy.send_event(UserEvent::SurfaceLost);
                         }
                         if let Some(picture) = outcome.preview {
-                            let _ = self.proxy.send_event(UserEvent::Preview(picture));
+                            if let Some(rec) = self.recorder.as_mut() {
+                                rec.push_rgba(picture.width, picture.height, &picture.rgba);
+                            }
+                            if let Some(vout) = self.virtual_out.as_mut() {
+                                vout.publish_rgba(picture.width, picture.height, &picture.rgba);
+                            }
+                            let send_ui = self.preview_on
+                                && (!export_active || self.preview_send_clock.due(frame_start));
+                            if send_ui {
+                                let _ = self.proxy.send_event(UserEvent::Preview(picture));
+                            }
                         }
                         for (key, picture) in outcome.thumbs {
                             self.thumb_queue.settled(key);
@@ -957,7 +1095,116 @@ impl RenderThread {
             let status =
                 Status::from_frame(&frame, gpu_ms, cpu_ms, self.lamps.levels(frame_start));
             let _ = self.proxy.send_event(UserEvent::Status(status));
+            if self.recorder.is_some() || self.virtual_out.is_some() {
+                self.send_stream_state();
+            }
         }
+    }
+
+    fn send_stream_state(&self) {
+        let _ = self.proxy.send_event(UserEvent::StreamState {
+            recording: self.recorder.is_some(),
+            elapsed_s: self.recorder.as_ref().map_or(0.0, VideoRecorder::elapsed_s),
+            virtual_out: self.virtual_out.is_some(),
+        });
+    }
+
+    fn toggle_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            let path = rec.path().to_path_buf();
+            match rec.finish() {
+                Ok(stats) => self.note(format!(
+                    "saved MP4 recording ({} frames, {} dropped): {}",
+                    stats.frames_written,
+                    stats.frames_dropped,
+                    path.display()
+                )),
+                Err(err) => self.note(format!("MP4 finalize error: {err}")),
+            }
+        } else {
+            let path = recording_output_path();
+            match VideoRecorder::start(&path, EXPORT_SIZE.0, EXPORT_SIZE.1, 60) {
+                Ok(rec) => {
+                    self.note(format!(
+                        "recording {}x{} H.264 MP4 -> {}",
+                        EXPORT_SIZE.0,
+                        EXPORT_SIZE.1,
+                        path.display()
+                    ));
+                    self.recorder = Some(rec);
+                }
+                Err(err) => self.note(format!("could not start MP4 recording: {err}")),
+            }
+        }
+        self.send_stream_state();
+    }
+
+    fn toggle_virtual_out(&mut self) {
+        if self.virtual_out.take().is_some() {
+            self.note("virtual output (SHM) stopped".to_string());
+        } else {
+            match VirtualOutput::open(SHM_NAME, EXPORT_SIZE.0, EXPORT_SIZE.1) {
+                Ok(vout) => {
+                    self.note(format!(
+                        "virtual output live at {SHM_NAME} ({}x{} RGBA8)",
+                        EXPORT_SIZE.0, EXPORT_SIZE.1
+                    ));
+                    self.virtual_out = Some(vout);
+                }
+                Err(err) => self.note(format!("could not open virtual output: {err}")),
+            }
+        }
+        self.send_stream_state();
+    }
+
+    fn load_custom_shader(&mut self, path: &Path) {
+        match self.shader_watcher.register(path) {
+            Ok((name, source)) => self.compile_custom_shader(&name, &source),
+            Err(err) => {
+                self.note(err.clone());
+                let _ = self.proxy.send_event(UserEvent::CustomShaderLoaded {
+                    name: String::new(),
+                    ok: false,
+                    message: err,
+                });
+            }
+        }
+    }
+
+    fn compile_custom_shader(&mut self, name: &str, source: &str) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        let (Some(gpu), Some(visuals)) = (scene.gpu.as_ref(), scene.visuals.as_mut()) else {
+            return;
+        };
+        match visuals.scenes.set_custom(gpu, name, source) {
+            Ok(()) => {
+                let msg = format!("custom shader compiled: custom:{name} (watching for edits)");
+                self.note(msg.clone());
+                let _ = self.proxy.send_event(UserEvent::CustomShaderLoaded {
+                    name: name.to_string(),
+                    ok: true,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                let msg = format!("shader error in custom:{name}: {err}");
+                self.note(msg.clone());
+                let _ = self.proxy.send_event(UserEvent::CustomShaderLoaded {
+                    name: name.to_string(),
+                    ok: false,
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    fn finish_outputs(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.finish();
+        }
+        self.virtual_out = None;
     }
 
     fn send_thumb(&self, key: u64, picture: Option<Picture>) {
@@ -1059,6 +1306,7 @@ fn render_main(mut thread: RenderThread) {
             thread.apply(command);
         }
         if quit {
+            thread.finish_outputs();
             break;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread.frame()));
@@ -1192,6 +1440,13 @@ impl Shell {
         let mut layout = self.saved_layout().unwrap_or_default();
         if let Some(place) = self.editor.as_ref().and_then(EditorWindow::placement) {
             layout.control = Some(place);
+        }
+        if let [Some(b), Some(d), Some(m)] = self.editor_ui.panel_rects {
+            layout.panels = Some([
+                b.width().round().max(160.0) as u32,
+                d.height().round().max(160.0) as u32,
+                m.width().round().max(220.0) as u32,
+            ]);
         }
         let windowed = matches!(self.stage_applied, StageWindow::Windowed { .. });
         if windowed
@@ -1423,6 +1678,24 @@ impl Shell {
                 }
                 UiAction::SetMasterMix(mix) => self.send(Command::SetMasterMix(mix)),
                 UiAction::SetLayerMix(mix) => self.send(Command::SetLayerMix(mix)),
+                UiAction::TapTempo => self.send(Command::TapTempo),
+                UiAction::SetManualBpm(bpm) => self.send(Command::SetManualBpm(bpm)),
+                UiAction::ArmMidiLearn(target) => self.send(Command::ArmMidiLearn(target)),
+                UiAction::ToggleRecording => self.send(Command::ToggleRecording),
+                UiAction::ToggleVirtualOut => self.send(Command::ToggleVirtualOut),
+                UiAction::LoadCustomShader(path) => self.send(Command::LoadCustomShader(path)),
+            }
+        }
+        // Detect panel resize drags so new Browser/Detail/Monitor sizes persist to windows.txt.
+        if let [Some(b), Some(d), Some(m)] = self.editor_ui.panel_rects {
+            let current = [
+                b.width().round().max(160.0) as u32,
+                d.height().round().max(160.0) as u32,
+                m.width().round().max(220.0) as u32,
+            ];
+            if self.editor_ui.saved_panels != Some(current) {
+                self.editor_ui.saved_panels = Some(current);
+                self.layout_dirty = true;
             }
         }
         let selected = self.model.selected();
@@ -1657,6 +1930,63 @@ impl Shell {
         }
     }
 
+    fn handle_dropped_file(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip")
+            .to_string();
+        let path_str = path.to_string_lossy().to_string();
+        match ext.as_str() {
+            "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+                self.run_editor_commands(vec![EditorCommand::ImportMedia {
+                    visualizer: "overlay".to_string(),
+                    name: stem,
+                    video: Some(path_str),
+                }]);
+            }
+            "wgsl" => {
+                let clean: String = stem
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string();
+                let vis = format!("custom:{clean}");
+                self.send(Command::LoadCustomShader(path));
+                self.run_editor_commands(vec![EditorCommand::ImportMedia {
+                    visualizer: vis,
+                    name: stem,
+                    video: None,
+                }]);
+            }
+            "als" => {
+                self.run_editor_commands(vec![EditorCommand::ImportAls { path: path_str }]);
+            }
+            "ron" => {
+                self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
+            }
+            _ => {
+                self.model
+                    .note(format!("unsupported drop file type: .{ext} (use .mp4/.mov/.wgsl/.als/.ron)"));
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+        }
+    }
+
     fn log(&self, text: String) {
         eprintln!("ilanaVisual: {text}");
     }
@@ -1698,6 +2028,17 @@ fn stage_label(stage: StageWindow, monitors: &[MonitorInfo]) -> String {
 /// agree on the name, size and position (all the OS tells us).
 fn same_monitor(a: &MonitorHandle, b: &MonitorHandle) -> bool {
     a.name() == b.name() && a.size() == b.size() && a.position() == b.position()
+}
+
+/// Output file path for live MP4 recordings: `%USERPROFILE%\Videos\ilanaVisual\ilanaVisual-<unix_ts>.mp4`.
+fn recording_output_path() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Videos").join("ilanaVisual"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ilanaVisual"));
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    base.join(format!("ilanaVisual-{ts}.mp4"))
 }
 
 /// Where the recent-projects list is kept: `%APPDATA%\ilanaVisual\recent.txt`, one path a line.
@@ -1772,6 +2113,9 @@ impl ApplicationHandler<UserEvent> for Shell {
         });
         self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
         self.refresh_monitors(event_loop);
+        if let Some(panels) = self.saved_layout().and_then(|l| l.panels) {
+            self.editor_ui.saved_panels = Some(panels);
+        }
         self.chrome = Chrome::estimate(self.control_scale());
         // Resolume startup default: only open the control window; never auto-open a stage window.
         self.create_control_window(event_loop);
@@ -1843,6 +2187,27 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.sync_preview();
                 }
             }
+            WindowEvent::HoveredFile(path) if is_control => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                self.editor_ui.hovered_file = Some(name);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            WindowEvent::HoveredFileCancelled if is_control => {
+                self.editor_ui.hovered_file = None;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            WindowEvent::DroppedFile(path) if is_control => {
+                self.editor_ui.hovered_file = None;
+                self.handle_dropped_file(path);
+            }
             WindowEvent::Destroyed => {
                 if is_stage {
                     self.detach_stage_to_off();
@@ -1891,6 +2256,43 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Note(text) => self.log(text),
+            UserEvent::MidiLearned(binding) => {
+                self.editor_ui.midi_armed = None;
+                self.run_editor_commands(vec![EditorCommand::SetMidiBinding(binding)]);
+            }
+            UserEvent::SyncMix(master, layer_mix) => {
+                self.editor_ui.master = master;
+                self.editor_ui.layer_mix = layer_mix;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::StreamState {
+                recording,
+                elapsed_s,
+                virtual_out,
+            } => {
+                let changed = self.editor_ui.recording != recording
+                    || self.editor_ui.virtual_out != virtual_out
+                    || (self.editor_ui.record_elapsed_s - elapsed_s).abs() >= 0.5;
+                self.editor_ui.recording = recording;
+                self.editor_ui.record_elapsed_s = elapsed_s;
+                self.editor_ui.virtual_out = virtual_out;
+                if changed
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::CustomShaderLoaded { name, ok, message } => {
+                self.model.note(message);
+                if ok && !name.is_empty() && !self.editor_ui.custom_shaders.contains(&name) {
+                    self.editor_ui.custom_shaders.push(name);
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
         }
     }
 

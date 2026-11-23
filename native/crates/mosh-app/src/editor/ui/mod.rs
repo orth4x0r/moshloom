@@ -30,9 +30,10 @@ mod topbar;
 pub mod widgets;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use egui::{Align2, Key, Rect, Sense};
-use mosh_core::{ClipId, ClipParams, LaunchQuantize, ShowMode};
+use mosh_core::{ClipId, ClipParams, ControlEvent, EffectKind, LaunchQuantize, ShowMode};
 
 use crate::editor::model::{ClipSource, Command, EditorModel, View};
 use crate::editor::theme;
@@ -84,19 +85,33 @@ pub enum DragPayload {
     Source(ClipSource, String),
     /// A session slot: dropping it on another swaps the two.
     Cell { layer: usize, scene: usize },
+    /// An FX device dragged from the browser onto a clip slot.
+    Effect(EffectKind),
 }
 
 /// Things the control window asks of the shell rather than of the model.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     /// Explicit Resolume-style output routing selection from the top bar or monitor dock.
     SetOutputMode(OutputMode),
     /// `F11` or `Alt+Enter`: cycle/toggle the external stage output.
     ToggleStageFullscreen,
-    /// Immediate master output controls (opacity, blackout, hold, monitor source).
+    /// Immediate master output controls (opacity, blackout, hold, monitor source, crossfader).
     SetMasterMix(MasterMix),
-    /// Immediate per-layer performance mix overrides (bypass, solo).
+    /// Immediate per-layer performance mix overrides (bypass, solo, A/B crossfader bus).
     SetLayerMix(LayerMix),
+    /// Tap-tempo beat pulse (sets manual BPM & resyncs beat phase).
+    TapTempo,
+    /// Explicit manual BPM override (`Some(bpm)`), or `None` to return to Live/Loopback tempo.
+    SetManualBpm(Option<f32>),
+    /// Arm (or cancel with `None`) live MIDI Learn for the next incoming Note/CC message.
+    ArmMidiLearn(Option<ControlEvent>),
+    /// Start or stop hardware H.264 `.mp4` recording of the stage output.
+    ToggleRecording,
+    /// Enable or disable the Windows shared-memory virtual output (`Local\ilanaVisual_Output`).
+    ToggleVirtualOut,
+    /// Compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reloading.
+    LoadCustomShader(PathBuf),
 }
 
 /// One detected OS display shown in the top bar's Output dropdown.
@@ -265,6 +280,22 @@ pub struct EditorUi {
     pub header_probe: Vec<HeaderDrawn>,
     /// Live rectangles of the three resizable panels `[browser, detail, monitor]` for this frame.
     pub panel_rects: [Option<Rect>; 3],
+    /// Restored resizable panel dimensions `[browser_w, detail_h, monitor_w]` from `windows.txt`.
+    pub saved_panels: Option<[u32; 3]>,
+    /// Ableton-style MIDI Learn mode (`Ctrl+M` or top-bar `MIDI` button).
+    pub midi_learn_mode: bool,
+    /// The control currently armed and waiting for an incoming MIDI message.
+    pub midi_armed: Option<ControlEvent>,
+    /// Live H.264 MP4 recording active on the render thread.
+    pub recording: bool,
+    /// Elapsed seconds of the current MP4 recording.
+    pub record_elapsed_s: f32,
+    /// Live Windows shared-memory virtual output active on the render thread.
+    pub virtual_out: bool,
+    /// Display name of an OS file currently being dragged over the control window.
+    pub hovered_file: Option<String>,
+    /// Registered custom `.wgsl` shader names (without the `custom:` prefix).
+    pub custom_shaders: Vec<String>,
     /// The dice button's generator state.
     pub seed_state: u64,
 }
@@ -301,6 +332,14 @@ impl Default for EditorUi {
             actions: Vec::new(),
             header_probe: Vec::new(),
             panel_rects: [None; 3],
+            saved_panels: None,
+            midi_learn_mode: false,
+            midi_armed: None,
+            recording: false,
+            record_elapsed_s: 0.0,
+            virtual_out: false,
+            hovered_file: None,
+            custom_shaders: Vec::new(),
             seed_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -414,11 +453,15 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .exact_size(theme::ROW)
         .resizable(false)
         .frame(egui::Frame::new().fill(theme::BG))
-        .show(root, |ui| status_bar(ui, model, &mut out));
+        .show(root, |ui| status_bar(ui, state, model, &mut out));
+    let [def_browser, def_detail, def_monitor] = match state.saved_panels {
+        Some([b, d, m]) => [b as f32, d as f32, m as f32],
+        None => [browser::WIDTH, detail::HEIGHT, monitor::WIDTH],
+    };
     if model.panels().browser {
         let browser_max = (window_w * 0.40).clamp(160.0, 420.0);
         let resp = egui::Panel::left("browser")
-            .default_size(browser::WIDTH)
+            .default_size(def_browser.clamp(160.0, browser_max))
             .size_range(160.0..=browser_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
@@ -428,7 +471,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     if model.panels().detail {
         let detail_max = (window_h - theme::TOP_BAR - theme::ROW - 140.0).clamp(160.0, 560.0);
         let resp = egui::Panel::bottom("detail")
-            .default_size(detail::HEIGHT)
+            .default_size(def_detail.clamp(160.0, detail_max))
             .size_range(160.0..=detail_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
@@ -439,7 +482,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     if dock_w > 0.0 {
         let monitor_max = (window_w * 0.44).clamp(220.0, 520.0);
         let resp = egui::Panel::right("monitor")
-            .default_size(dock_w)
+            .default_size(def_monitor.clamp(220.0, monitor_max))
             .size_range(220.0..=monitor_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL))
@@ -454,6 +497,9 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         });
 
     drag_label(root);
+    if let Some(file_name) = state.hovered_file.as_deref() {
+        file_drop_overlay(root, file_name);
+    }
     if model.panels().help {
         help(root, &mut out);
     }
@@ -534,6 +580,14 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         if pressed(Key::L) && plain {
             out.push(Command::Lock(!model.status().locked));
         }
+        if pressed(Key::T) && plain && !shift {
+            state.actions.push(UiAction::TapTempo);
+        }
+        if pressed(Key::Escape) && state.midi_learn_mode {
+            state.midi_learn_mode = false;
+            state.midi_armed = None;
+            state.actions.push(UiAction::ArmMidiLearn(None));
+        }
 
         // 1-9 launch scenes, 0 stops every layer: the top row of the keyboard is the scene
         // column of the grid.
@@ -581,6 +635,13 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             {
                 out.push(Command::DuplicateSpan(span));
             }
+            if pressed(Key::M) {
+                state.midi_learn_mode = !state.midi_learn_mode;
+                if !state.midi_learn_mode {
+                    state.midi_armed = None;
+                    state.actions.push(UiAction::ArmMidiLearn(None));
+                }
+            }
         }
 
         if (pressed(Key::Delete) || pressed(Key::Backspace)) && plain {
@@ -615,8 +676,158 @@ pub(crate) fn selected_cell(model: &EditorModel) -> Option<(usize, usize)> {
     Some((layer, scene))
 }
 
+/// Whether two `ControlEvent`s refer to the same MIDI-mappable control (ignoring continuous values).
+pub(crate) fn same_midi_target(a: ControlEvent, b: ControlEvent) -> bool {
+    match (a, b) {
+        (
+            ControlEvent::LaunchClip { layer: l1, scene: s1 },
+            ControlEvent::LaunchClip { layer: l2, scene: s2 },
+        ) => l1 == l2 && s1 == s2,
+        (ControlEvent::LaunchScene(a), ControlEvent::LaunchScene(b)) => a == b,
+        (ControlEvent::StopLayer(a), ControlEvent::StopLayer(b)) => a == b,
+        (ControlEvent::Lock(_), ControlEvent::Lock(_)) => true,
+        (ControlEvent::BackToArrangement, ControlEvent::BackToArrangement) => true,
+        (
+            ControlEvent::SetParam { layer: l1, index: i1, .. },
+            ControlEvent::SetParam { layer: l2, index: i2, .. },
+        ) => l1 == l2 && i1 == i2,
+        (ControlEvent::SetOpacity { layer: l1, .. }, ControlEvent::SetOpacity { layer: l2, .. }) => {
+            l1 == l2
+        }
+        (ControlEvent::IntensityBias(_), ControlEvent::IntensityBias(_)) => true,
+        (ControlEvent::SelectSong(a), ControlEvent::SelectSong(b)) => a == b,
+        (ControlEvent::SetCrossfader(_), ControlEvent::SetCrossfader(_)) => true,
+        (ControlEvent::SetMasterOpacity(_), ControlEvent::SetMasterOpacity(_)) => true,
+        (ControlEvent::ToggleBlackout, ControlEvent::ToggleBlackout) => true,
+        (ControlEvent::ToggleHold, ControlEvent::ToggleHold) => true,
+        (ControlEvent::ToggleBypass(a), ControlEvent::ToggleBypass(b)) => a == b,
+        (ControlEvent::ToggleSolo(a), ControlEvent::ToggleSolo(b)) => a == b,
+        (ControlEvent::TapTempo, ControlEvent::TapTempo) => true,
+        (ControlEvent::SetDefaultTransitionBeats(_), ControlEvent::SetDefaultTransitionBeats(_)) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Short MIDI badge (e.g. `Ch1 CC7`) if `target` already has a learned binding in the project.
+pub(crate) fn midi_badge(model: &EditorModel, target: ControlEvent) -> Option<String> {
+    model
+        .project()
+        .midi_learn
+        .iter()
+        .find(|b| same_midi_target(b.event, target))
+        .map(|b| b.short_label())
+}
+
+/// Ableton-style purple MIDI Learn overlay: when `state.midi_learn_mode` is active, renders an
+/// armable overlay on `rect` (left-click arms, right-click clears) and returns `true` so the
+/// underlying widget suppresses normal interaction.
+pub(crate) fn midi_learn_overlay(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    target: ControlEvent,
+    out: &mut Vec<Command>,
+) -> bool {
+    if !state.midi_learn_mode {
+        return false;
+    }
+    let armed = state
+        .midi_armed
+        .is_some_and(|cur| same_midi_target(cur, target));
+    let bound = midi_badge(model, target);
+    let resp = ui
+        .interact(rect, ui.scope_id().with(("midi_map", salt)), Sense::click())
+        .on_hover_text(if armed {
+            "Listening for MIDI... move a knob, fader, or pad (right-click to clear)"
+        } else if bound.is_some() {
+            "MIDI mapped — left-click to re-learn, right-click to clear"
+        } else {
+            "Click to arm MIDI Learn for this control"
+        });
+    let fill = if armed {
+        theme::alpha(theme::AMBER, 0.34)
+    } else if bound.is_some() {
+        theme::alpha(theme::PURPLE, 0.32)
+    } else if resp.hovered() {
+        theme::alpha(theme::PURPLE, 0.24)
+    } else {
+        theme::alpha(theme::PURPLE, 0.14)
+    };
+    let stroke = if armed {
+        egui::Stroke::new(1.5, theme::AMBER)
+    } else {
+        egui::Stroke::new(1.0, theme::PURPLE)
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, fill);
+    ui.painter()
+        .rect_stroke(rect, theme::RADIUS, stroke, egui::StrokeKind::Inside);
+    if let Some(tag) = if armed {
+        Some("MIDI?".to_string())
+    } else {
+        bound
+    } {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            tag,
+            egui::FontId::proportional(9.5),
+            if armed { theme::AMBER } else { theme::TEXT },
+        );
+    }
+    if resp.clicked() {
+        let next = if armed { None } else { Some(target) };
+        state.midi_armed = next;
+        state.actions.push(UiAction::ArmMidiLearn(next));
+    }
+    if resp.secondary_clicked() {
+        out.push(Command::RemoveMidiBindingForEvent(target));
+        if armed {
+            state.midi_armed = None;
+            state.actions.push(UiAction::ArmMidiLearn(None));
+        }
+    }
+    true
+}
+
+/// Full-window translucent overlay shown while dragging a file from Windows Explorer over the app.
+fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
+    let ctx = ui.ctx();
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("file_drop_overlay"),
+    ));
+    painter.rect_filled(screen, 0.0, theme::alpha(theme::BG, 0.78));
+    let card = Rect::from_center_size(screen.center(), egui::vec2(440.0, 96.0));
+    painter.rect_filled(card, 8.0, theme::PANEL);
+    painter.rect_stroke(
+        card,
+        8.0,
+        egui::Stroke::new(2.0, theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(card.center().x, card.top() + 34.0),
+        Align2::CENTER_CENTER,
+        format!("Drop to import: {file_name}"),
+        theme::strong(),
+        theme::TEXT,
+    );
+    painter.text(
+        egui::pos2(card.center().x, card.top() + 62.0),
+        Align2::CENTER_CENTER,
+        "Supports .mp4 / .mov (HAP) video · .wgsl custom shaders (hot-reload) · .als Live sets · .ron shows",
+        theme::small(),
+        theme::DIM,
+    );
+}
+
 /// The strip at the bottom: panel toggles at the ends, the last message in the middle.
-fn status_bar(ui: &mut egui::Ui, model: &EditorModel, out: &mut Vec<Command>) {
+fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     let rect = ui.max_rect();
     ui.painter()
         .hline(rect.x_range(), rect.top(), theme::line());
@@ -702,9 +913,53 @@ fn status_bar(ui: &mut egui::Ui, model: &EditorModel, out: &mut Vec<Command>) {
             );
             right_edge -= 60.0;
         }
+        let midi_rect = button(right_edge - 48.0, 44.0);
+        let midi_resp = ui
+            .interact(midi_rect, ui.scope_id().with("toggle_midi_learn"), Sense::click())
+            .on_hover_text(if state.midi_learn_mode {
+                "MIDI Learn ON (Ctrl+M / Esc to exit): click any control, then move a MIDI knob or pad"
+            } else {
+                "Toggle Ableton-style MIDI Learn mode (Ctrl+M)"
+            });
+        ui.painter().rect_filled(
+            midi_rect,
+            theme::RADIUS,
+            if state.midi_learn_mode {
+                theme::PURPLE
+            } else if midi_resp.hovered() {
+                theme::HOVER
+            } else {
+                theme::RAISED
+            },
+        );
+        ui.painter().text(
+            midi_rect.center(),
+            Align2::CENTER_CENTER,
+            "MIDI",
+            theme::small(),
+            if state.midi_learn_mode {
+                theme::ON_ACCENT
+            } else {
+                theme::TEXT
+            },
+        );
+        if midi_resp.clicked() {
+            state.midi_learn_mode = !state.midi_learn_mode;
+            if !state.midi_learn_mode {
+                state.midi_armed = None;
+                state.actions.push(UiAction::ArmMidiLearn(None));
+            }
+        }
+        right_edge = midi_rect.left() - pad;
     }
 
-    let hint = if model.modified() {
+    let hint = if state.midi_learn_mode {
+        if state.midi_armed.is_some() {
+            "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)"
+        } else {
+            "MIDI LEARN — click any highlighted control to arm, right-click to clear (Ctrl+M to exit)"
+        }
+    } else if model.modified() {
         "edits land on the next bar  -  Ctrl+S saves  -  ? for shortcuts"
     } else {
         "Tab switches view  -  edits land on the next bar  -  ? for shortcuts"
@@ -739,6 +994,7 @@ fn drag_label(ui: &mut egui::Ui) {
     let label = match payload.as_ref() {
         DragPayload::Source(_, name) => name.clone(),
         DragPayload::Cell { layer, scene } => format!("slot {}.{}", layer + 1, scene + 1),
+        DragPayload::Effect(kind) => format!("+ FX {kind:?}"),
     };
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,

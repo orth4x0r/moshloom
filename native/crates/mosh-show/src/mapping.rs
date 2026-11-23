@@ -3,12 +3,26 @@
 //! The design's rule is `p[i] = lerp(range.lo, range.hi, base + pulse_depth[level] * beat_pulse)`:
 //! the level picks the range, and the beat moves the value inside it.
 
-use mosh_core::Clip;
+use mosh_core::{AnalysisFrame, AudioModSource, Clip};
 
 /// The web app's beat pulse (`fPulse` in `engine.c`): `exp(-4 * beat_phase)`, 1 on the beat and
 /// down to `exp(-4) = 0.018` just before the next one.
 pub fn beat_pulse(beat_phase: f32) -> f32 {
     (-4.0 * beat_phase.clamp(0.0, 1.0)).exp()
+}
+
+/// Sample one per-parameter audio modulation source from `frame` and `pulse` (0..=1).
+pub fn sample_mod_source(source: AudioModSource, frame: &AnalysisFrame, pulse: f32) -> f32 {
+    match source {
+        AudioModSource::None => 0.0,
+        AudioModSource::Low => frame.bands[0].clamp(0.0, 1.0),
+        AudioModSource::Mid => frame.bands[1].clamp(0.0, 1.0),
+        AudioModSource::High => frame.bands[2].clamp(0.0, 1.0),
+        AudioModSource::Loudness => frame.loudness.clamp(0.0, 1.0),
+        AudioModSource::Brightness => frame.brightness.clamp(0.0, 1.0),
+        AudioModSource::Onset => frame.onset.clamp(0.0, 1.0),
+        AudioModSource::Beat => pulse.clamp(0.0, 1.0),
+    }
 }
 
 /// The intensity level 1..=4 for a continuous intensity, used when the analysis reports none
@@ -38,6 +52,31 @@ pub fn resolve_params(clip: &Clip, level: u8, pulse: f32, base: &[f32; 8]) -> [f
     let mut out = [0.0f32; 8];
     for (i, slot) in out.iter_mut().enumerate() {
         let position = (base[i] + depth * pulse).clamp(0.0, 1.0);
+        let range = clip.ranges[level_index][i];
+        *slot = range.lo + (range.hi - range.lo) * position;
+    }
+    out
+}
+
+/// Like [`resolve_params`], adding per-parameter FFT band / envelope modulation from `frame`.
+pub fn resolve_params_modulated(
+    clip: &Clip,
+    level: u8,
+    pulse: f32,
+    base: &[f32; 8],
+    frame: &AnalysisFrame,
+) -> [f32; 8] {
+    let level_index = level_index(level);
+    let depth = clip.pulse_depth[level_index];
+    let mut out = [0.0f32; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pm = clip.param_mods[i];
+        let mod_offset = if pm.source == AudioModSource::None {
+            0.0
+        } else {
+            pm.amount.clamp(-1.0, 1.0) * sample_mod_source(pm.source, frame, pulse)
+        };
+        let position = (base[i] + depth * pulse + mod_offset).clamp(0.0, 1.0);
         let range = clip.ranges[level_index][i];
         *slot = range.lo + (range.hi - range.lo) * position;
     }
@@ -89,6 +128,7 @@ mod tests {
             params: ClipParams { p: [0.5; 8], palette: 0, seed: 0 },
             ranges,
             pulse_depth: [0.25; 4],
+            param_mods: [mosh_core::ParamMod::default(); 8],
             effects: Vec::new(),
             transition_in: mosh_core::Transition::default(),
             custom_transition: false,

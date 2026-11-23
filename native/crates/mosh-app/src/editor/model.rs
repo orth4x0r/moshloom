@@ -18,9 +18,9 @@
 use std::sync::OnceLock;
 
 use mosh_core::{
-    ArrClip, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind, EffectSlot,
-    FollowAction, LaunchQuantize, Layer, LayerKind, ParamRange, Preset, Project, SceneRow,
-    ShowMode, SigChange, SongMarker, Transition, TransitionKind,
+    ArrClip, AudioModSource, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind,
+    EffectSlot, FollowAction, LaunchQuantize, Layer, LayerKind, MidiBinding, ParamMod, ParamRange,
+    Preset, Project, SceneRow, ShowMode, SigChange, SongMarker, Transition, TransitionKind,
 };
 use mosh_visuals::catalog::VisualizerEntry;
 
@@ -205,6 +205,13 @@ pub enum Command {
         level: u8,
         depth: f32,
     },
+    /// Assign a per-parameter audio modulation source (FFT band / envelope) and bipolar depth.
+    SetParamMod {
+        clip: ClipId,
+        index: usize,
+        source: AudioModSource,
+        amount: f32,
+    },
     AddEffect {
         clip: ClipId,
         kind: EffectKind,
@@ -213,11 +220,34 @@ pub enum Command {
         clip: ClipId,
         index: usize,
     },
+    /// Reorder an effect in the clip's device chain.
+    MoveEffect {
+        clip: ClipId,
+        from: usize,
+        to: usize,
+    },
     SetEffect {
         clip: ClipId,
         index: usize,
         amount: f32,
         param: f32,
+    },
+    /// Store or update a learned MIDI controller binding in the project.
+    SetMidiBinding(MidiBinding),
+    /// Remove a learned MIDI binding by its `(status, data1)` address.
+    RemoveMidiBinding {
+        status: u8,
+        data1: u8,
+    },
+    /// Remove every learned MIDI binding for a specific target `ControlEvent`.
+    RemoveMidiBindingForEvent(ControlEvent),
+    /// Clear all learned MIDI bindings in the project.
+    ClearMidiBindings,
+    /// Import a dropped media file (video or `custom:<name>` WGSL shader) into the Session grid.
+    ImportMedia {
+        visualizer: String,
+        name: String,
+        video: Option<String>,
     },
     SetTransition {
         clip: ClipId,
@@ -829,6 +859,22 @@ impl EditorModel {
                 *slot = depth.clamp(0.0, 1.0);
                 Ok(EditorOutcome::changed())
             }
+            Command::SetParamMod {
+                clip,
+                index,
+                source,
+                amount,
+            } => {
+                if index >= 8 {
+                    return Err(EditorError::BadParam(index));
+                }
+                let clip = self.clip_mut(clip)?;
+                clip.param_mods[index] = ParamMod {
+                    source,
+                    amount: amount.clamp(-1.0, 1.0),
+                };
+                Ok(EditorOutcome::changed())
+            }
             Command::AddEffect { clip, kind } => {
                 let clip = self.clip_mut(clip)?;
                 if clip.effects.iter().any(|slot| slot.kind == kind) {
@@ -849,6 +895,20 @@ impl EditorModel {
                 clip.effects.remove(index);
                 Ok(EditorOutcome::changed())
             }
+            Command::MoveEffect { clip, from, to } => {
+                let clip = self.clip_mut(clip)?;
+                if from >= clip.effects.len() {
+                    return Err(EditorError::BadEffect(from));
+                }
+                if to >= clip.effects.len() {
+                    return Err(EditorError::BadEffect(to));
+                }
+                if from != to {
+                    let slot = clip.effects.remove(from);
+                    clip.effects.insert(to, slot);
+                }
+                Ok(EditorOutcome::changed())
+            }
             Command::SetEffect {
                 clip,
                 index,
@@ -862,6 +922,78 @@ impl EditorModel {
                     .ok_or(EditorError::BadEffect(index))?;
                 slot.amount = amount.clamp(0.0, 1.0);
                 slot.param = param.clamp(0.0, 1.0);
+                Ok(EditorOutcome::changed())
+            }
+            Command::SetMidiBinding(binding) => {
+                self.project
+                    .midi_learn
+                    .retain(|b| b.status != binding.status || b.data1 != binding.data1);
+                self.project.midi_learn.push(binding);
+                self.message = Some(format!("MIDI learned: {}", binding.short_label()));
+                Ok(EditorOutcome::changed())
+            }
+            Command::RemoveMidiBinding { status, data1 } => {
+                self.project
+                    .midi_learn
+                    .retain(|b| b.status != status || b.data1 != data1);
+                Ok(EditorOutcome::changed())
+            }
+            Command::RemoveMidiBindingForEvent(event) => {
+                self.project.midi_learn.retain(|b| b.event != event);
+                Ok(EditorOutcome::changed())
+            }
+            Command::ClearMidiBindings => {
+                self.project.midi_learn.clear();
+                self.message = Some("cleared all MIDI bindings".to_string());
+                Ok(EditorOutcome::changed())
+            }
+            Command::ImportMedia {
+                visualizer,
+                name,
+                video,
+            } => {
+                if !known_visualizer(&visualizer) {
+                    return Err(EditorError::UnknownVisualizer(visualizer));
+                }
+                let id = self.next_clip_id();
+                let mut clip = new_clip(id, &visualizer);
+                if !name.trim().is_empty() {
+                    clip.name = name;
+                }
+                if video.is_some() {
+                    clip.video = video;
+                }
+                self.project.clips.push(clip);
+                // Place into the first empty cell on the grid (or append a new scene row).
+                let layers = self.project.session.layers.len().max(1);
+                let mut placed = None;
+                'search: for (s, row) in self.project.session.scenes.iter_mut().enumerate() {
+                    if row.cells.len() < layers {
+                        row.cells.resize(layers, None);
+                    }
+                    for (l, cell) in row.cells.iter_mut().enumerate() {
+                        if cell.is_none() {
+                            *cell = Some(id);
+                            placed = Some((l, s));
+                            break 'search;
+                        }
+                    }
+                }
+                if placed.is_none() {
+                    let s = self.project.session.scenes.len();
+                    let mut cells = vec![None; layers];
+                    cells[0] = Some(id);
+                    self.project.session.scenes.push(SceneRow {
+                        name: format!("scene {}", s + 1),
+                        cells,
+                    });
+                    placed = Some((0, s));
+                }
+                self.selected = Some(id);
+                if let Some((_, s)) = placed {
+                    self.selected_scene = Some(s);
+                }
+                self.message = Some(format!("imported {visualizer} clip"));
                 Ok(EditorOutcome::changed())
             }
             Command::SetTransition { clip, kind, beats } => {
@@ -1634,6 +1766,7 @@ fn undoable(command: &Command) -> bool {
             | Command::ToggleView
             | Command::SetBrowser(_)
             | Command::SetDetail(_)
+            | Command::SetMonitor(_)
             | Command::SetHelp(_)
             | Command::SelectClip(_)
             | Command::SelectScene(_)
@@ -1671,6 +1804,7 @@ fn undo_key(command: &Command) -> Option<UndoKey> {
         Command::RenameScene { scene, .. } => (11, *scene as u32, 0),
         Command::RenameMarker { index, .. } => (12, *index as u32, 0),
         Command::SetDefaultTransition { kind, .. } => (13, *kind as u32, 0),
+        Command::SetParamMod { clip, index, .. } => (14, *clip, *index as u32),
         _ => return None,
     })
 }
@@ -1728,6 +1862,7 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
         },
         ranges: [[ParamRange::default(); 8]; 4],
         pulse_depth: [0.25; 4],
+        param_mods: [mosh_core::ParamMod::default(); 8],
         effects,
         transition_in,
         custom_transition: false,

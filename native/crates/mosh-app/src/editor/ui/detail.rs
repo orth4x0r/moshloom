@@ -15,15 +15,20 @@
 //! follow the live level until one is clicked.
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use mosh_core::{BlendMode, Clip, EffectKind, FollowAction, LayerKind, TransitionKind};
+use mosh_core::{
+    AudioModSource, BlendMode, Clip, ControlEvent, EffectKind, FollowAction, LayerKind,
+    TransitionKind,
+};
 
 use crate::editor::model::{
     Command, EditorModel, MAX_LAYERS, MediaKind, catalog, catalog_entry, param_labels,
 };
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
-use crate::editor::ui::{DetailTab, EditorUi, UiAction, clip_slot, thumb_params};
-use crate::monitor::{MonitorSource, OutputMode};
+use crate::editor::ui::{
+    DetailTab, EditorUi, UiAction, clip_slot, midi_learn_overlay, thumb_params,
+};
+use crate::monitor::{CrossfaderBus, MonitorSource, OutputMode};
 
 pub const HEIGHT: f32 = 268.0;
 const CLIP_COLUMN: f32 = 204.0;
@@ -626,7 +631,7 @@ fn camera_devices() -> &'static [String] {
     DEVICES.get_or_init(mosh_visuals::camera::CameraLayer::devices)
 }
 
-/// Eight named range-bracket parameter tracks, with lo/hi numeric editors.
+/// Eight named range-bracket parameter tracks, with per-parameter audio modulation and lo/hi editors.
 fn params_column(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
@@ -635,22 +640,24 @@ fn params_column(
     out: &mut Vec<Command>,
 ) {
     let id = clip.id;
-    let live = model.status().level.clamp(1, 4);
+    let status = *model.status();
+    let live = status.level.clamp(1, 4);
     let level = state.level_tab.unwrap_or(live).clamp(1, 4);
     let slot = usize::from(level - 1);
     let width = ui.available_width();
+    let active_layer = state.selected_layer;
 
-    heading(ui, "PARAMETERS   drag track for position · teal band = intensity range");
+    heading(ui, "PARAMETERS   drag track · ~ audio mod · teal band = intensity range");
     ui.spacing_mut().item_spacing.y = 2.0;
 
     let labels = param_labels(&clip.visualizer);
-    let two = width >= 590.0;
+    let two = width >= 620.0;
     let row_width = if two { (width - 14.0) * 0.5 } else { width - 10.0 };
 
     let mut row = |ui: &mut egui::Ui, index: usize| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let name_w = 82.0;
+            let name_w = 78.0;
             let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, 18.0), Sense::hover());
             clipped_text(
                 ui.painter(),
@@ -661,16 +668,38 @@ fn params_column(
                 theme::TEXT,
             );
 
+            let pm = clip.param_mods[index];
+            let live_mod = if pm.source == AudioModSource::None {
+                None
+            } else {
+                let sig = status_mod_signal(&status, pm.source);
+                Some((clip.params.p[index] + pm.amount * sig).clamp(0.0, 1.0))
+            };
+
+            let mod_w = 34.0;
             let range = clip.ranges[slot][index];
-            let track_w = (row_width - name_w - 2.0 * 42.0 - 16.0).max(54.0);
+            let track_w = (row_width - name_w - mod_w - 2.0 * 40.0 - 20.0).max(48.0);
             let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 18.0), Sense::hover());
-            if let Some(value) = param_track(
+            if !midi_learn_overlay(
+                ui,
+                track_rect,
+                state,
+                model,
+                ("param_midi", id, index),
+                ControlEvent::SetParam {
+                    layer: active_layer,
+                    index,
+                    value: 0.5,
+                },
+                out,
+            ) && let Some(value) = param_track(
                 ui,
                 track_rect,
                 ("param_track", id, index),
                 clip.params.p[index],
                 range.lo,
                 range.hi,
+                live_mod,
             ) {
                 out.push(Command::SetClipParam {
                     clip: id,
@@ -679,10 +708,111 @@ fn params_column(
                 });
             }
 
+            // Per-parameter audio modulation routing button (`~` or `LOW`/`MID`/`HI`/`RMS`/`BRT`/`ONS`/`BEAT`).
+            let (mod_rect, mod_resp) =
+                ui.allocate_exact_size(Vec2::new(mod_w, 18.0), Sense::click());
+            let mod_on = pm.source != AudioModSource::None;
+            ui.painter().rect_filled(
+                mod_rect,
+                3.0,
+                if mod_on {
+                    theme::AMBER_DIM
+                } else if mod_resp.hovered() {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                },
+            );
+            if mod_on {
+                ui.painter().rect_stroke(
+                    mod_rect,
+                    3.0,
+                    Stroke::new(1.0, theme::AMBER),
+                    StrokeKind::Inside,
+                );
+            }
+            ui.painter().text(
+                mod_rect.center(),
+                Align2::CENTER_CENTER,
+                pm.source.short_label(),
+                egui::FontId::proportional(9.5),
+                if mod_on { theme::AMBER } else { theme::DIM },
+            );
+            let popup_id = ui.make_persistent_id(("param_mod_popup", id, index));
+            if mod_resp.clicked() {
+                egui::Popup::toggle_id(ui.ctx(), popup_id);
+            }
+            if mod_resp.secondary_clicked() && mod_on {
+                out.push(Command::SetParamMod {
+                    clip: id,
+                    index,
+                    source: AudioModSource::None,
+                    amount: 0.0,
+                });
+            }
+            mod_resp.clone().on_hover_text(if mod_on {
+                format!(
+                    "Audio mod: {} ({:+.0}%)\nClick to edit source/depth, right-click to clear",
+                    pm.source.name(),
+                    pm.amount * 100.0
+                )
+            } else {
+                "Route an audio band or envelope (Low/Mid/High/RMS/Onset/Beat) to this parameter"
+                    .to_string()
+            });
+            egui::Popup::menu(&mod_resp)
+                .id(popup_id)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(172.0);
+                    ui.label(
+                        egui::RichText::new(format!("AUDIO MOD · {}", labels[index].to_uppercase()))
+                            .font(theme::small())
+                            .color(theme::AMBER),
+                    );
+                    ui.separator();
+                    for src in AudioModSource::ALL {
+                        if ui.selectable_label(pm.source == src, src.name()).clicked() {
+                            let amt = if src == AudioModSource::None {
+                                0.0
+                            } else if pm.amount.abs() < 0.05 {
+                                0.5
+                            } else {
+                                pm.amount
+                            };
+                            out.push(Command::SetParamMod {
+                                clip: id,
+                                index,
+                                source: src,
+                                amount: amt,
+                            });
+                        }
+                    }
+                    if pm.source != AudioModSource::None {
+                        ui.separator();
+                        let mut amt = pm.amount;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut amt, -1.0..=1.0)
+                                    .text("Depth")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            out.push(Command::SetParamMod {
+                                clip: id,
+                                index,
+                                source: pm.source,
+                                amount: amt,
+                            });
+                        }
+                    }
+                });
+
             let (mut lo, mut hi) = (range.lo, range.hi);
             let a = ui
                 .add_sized(
-                    Vec2::new(40.0, 18.0),
+                    Vec2::new(38.0, 18.0),
                     egui::DragValue::new(&mut lo)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -691,7 +821,7 @@ fn params_column(
                 .on_hover_text("lowest value at this intensity level");
             let b = ui
                 .add_sized(
-                    Vec2::new(40.0, 18.0),
+                    Vec2::new(38.0, 18.0),
                     egui::DragValue::new(&mut hi)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -734,7 +864,22 @@ fn params_column(
     }
 }
 
-/// Custom Ableton-inspired parameter track with integrated `[lo..hi]` range bracket.
+fn status_mod_signal(status: &crate::core::Status, source: AudioModSource) -> f32 {
+    let raw = match source {
+        AudioModSource::None => 0,
+        AudioModSource::Low => status.mod_levels[0],
+        AudioModSource::Mid => status.mod_levels[1],
+        AudioModSource::High => status.mod_levels[2],
+        AudioModSource::Loudness => status.mod_levels[3],
+        AudioModSource::Brightness => status.mod_levels[4],
+        AudioModSource::Onset => status.mod_levels[5],
+        AudioModSource::Beat => status.mod_levels[6],
+    };
+    (f32::from(raw) / 248.0).clamp(0.0, 1.0)
+}
+
+/// Custom Ableton-inspired parameter track with integrated `[lo..hi]` range bracket and optional
+/// live audio-modulation position needle.
 fn param_track(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -742,6 +887,7 @@ fn param_track(
     value: f32,
     lo: f32,
     hi: f32,
+    live_mod: Option<f32>,
 ) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
@@ -771,8 +917,19 @@ fn param_track(
     painter.vline(band.left(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
     painter.vline(band.right(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
 
-    // Current value needle.
+    // Live audio modulation excursion bar + amber marker.
     let val_x = to_x(value);
+    if let Some(mod_pos) = live_mod {
+        let mod_x = to_x(mod_pos);
+        let excursion = Rect::from_min_max(
+            Pos2::new(val_x.min(mod_x), track.top() + 2.0),
+            Pos2::new(val_x.max(mod_x).max(val_x.min(mod_x) + 1.5), track.bottom() - 2.0),
+        );
+        painter.rect_filled(excursion, 1.5, theme::alpha(theme::AMBER, 0.55));
+        painter.vline(mod_x, track.y_range(), Stroke::new(1.5, theme::AMBER));
+    }
+
+    // Current base value needle.
     painter.vline(
         val_x,
         (track.top() - 1.0)..=(track.bottom() + 1.0),
@@ -882,11 +1039,64 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     theme::TEXT,
                 );
 
-                // Remove button (`x`) on header right.
+                // Reorder (`^` / `v`) and Remove (`x`) buttons on header right.
+                let fx_len = clip.effects.len();
                 let rm_rect = Rect::from_min_size(
                     Pos2::new(hdr.right() - 18.0, hdr.top() + 1.0),
                     Vec2::new(16.0, 16.0),
                 );
+                if fx_len > 1 {
+                    let down_rect = Rect::from_min_size(
+                        Pos2::new(rm_rect.left() - 17.0, hdr.top() + 1.0),
+                        Vec2::new(15.0, 16.0),
+                    );
+                    let up_rect = Rect::from_min_size(
+                        Pos2::new(down_rect.left() - 16.0, hdr.top() + 1.0),
+                        Vec2::new(15.0, 16.0),
+                    );
+                    if index > 0 {
+                        let up = ui
+                            .interact(up_rect, ui.scope_id().with(("fx_up", id, index)), Sense::click())
+                            .on_hover_text("move effect earlier in chain");
+                        ui.painter().text(
+                            up_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "^",
+                            theme::small(),
+                            if up.hovered() { theme::TEXT } else { theme::DIM },
+                        );
+                        if up.clicked() {
+                            out.push(Command::MoveEffect {
+                                clip: id,
+                                from: index,
+                                to: index - 1,
+                            });
+                        }
+                    }
+                    if index + 1 < fx_len {
+                        let down = ui
+                            .interact(
+                                down_rect,
+                                ui.scope_id().with(("fx_dn", id, index)),
+                                Sense::click(),
+                            )
+                            .on_hover_text("move effect later in chain");
+                        ui.painter().text(
+                            down_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "v",
+                            theme::small(),
+                            if down.hovered() { theme::TEXT } else { theme::DIM },
+                        );
+                        if down.clicked() {
+                            out.push(Command::MoveEffect {
+                                clip: id,
+                                from: index,
+                                to: index + 1,
+                            });
+                        }
+                    }
+                }
                 let rm = ui
                     .interact(rm_rect, ui.scope_id().with(("fx_rm", id, index)), Sense::click())
                     .on_hover_text("remove effect from chain");
@@ -1355,7 +1565,28 @@ fn draw_layer_tab(
                         }
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    heading(ui, "CROSSFADER BUS");
+                    let (bus_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(248.0, 22.0), Sense::hover());
+                    let buses = [CrossfaderBus::Thru, CrossfaderBus::A, CrossfaderBus::B];
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        bus_rect,
+                        ("layer_tab_bus", idx),
+                        &["Thru (All)", "Bus A", "Bus B"],
+                        buses.iter().position(|b| *b == state.layer_mix.bus_of(idx)),
+                        &[
+                            "unaffected by the A/B crossfader",
+                            "assigned to deck A (full at left)",
+                            "assigned to deck B (full at right)",
+                        ],
+                    ) {
+                        state.layer_mix.set_bus(idx, buses[i]);
+                        state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                    }
+
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (stop_rect, _) =
@@ -1503,10 +1734,23 @@ fn draw_master_tab(
                     }
 
                     ui.add_space(4.0);
+                    let (xf_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
+                    if let Some(x) = crate::editor::ui::monitor::crossfader_bar(
+                        ui,
+                        xf_rect,
+                        "master_tab_xfade",
+                        state.master.crossfader,
+                    ) {
+                        state.master.crossfader = x;
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (bo_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 26.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
                         if toggle_button(
                             ui,
                             bo_rect,
@@ -1521,7 +1765,7 @@ fn draw_master_tab(
                             changed = true;
                         }
                         let (h_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 26.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
                         if toggle_button(
                             ui,
                             h_rect,
@@ -1537,10 +1781,9 @@ fn draw_master_tab(
                         }
                     });
 
-                    ui.add_space(6.0);
-                    heading(ui, "MONITOR SOURCE");
+                    ui.add_space(4.0);
                     let (src_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 24.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
                     let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
                     if let Some(i) = widgets::segmented(
                         ui,
@@ -1773,25 +2016,91 @@ fn draw_master_tab(
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let (lock_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(100.0, 24.0), Sense::hover());
-                        if widgets::flat_button(
+                        let (rec_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                        let rec_lbl = if state.recording {
+                            format!("Stop REC {:.0}s", state.record_elapsed_s)
+                        } else {
+                            "Record MP4".to_string()
+                        };
+                        if toggle_button(
                             ui,
-                            lock_rect,
-                            "master_lock",
-                            if status.locked { "Unlock (L)" } else { "Lock (L)" },
-                            status.locked,
-                        )
-                        .clicked()
-                        {
-                            out.push(Command::Lock(!status.locked));
+                            rec_rect,
+                            "master_rec_mp4",
+                            &rec_lbl,
+                            state.recording,
+                            theme::DANGER,
+                            theme::ON_ACCENT,
+                            "Record H.264 MP4 output to Videos\\ilanaVisual",
+                        ) {
+                            state.actions.push(UiAction::ToggleRecording);
                         }
-                        let (bta_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(102.0, 24.0), Sense::hover());
-                        if widgets::flat_button(ui, bta_rect, "master_bta", "Back to Arr", false)
+                        let (shm_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            shm_rect,
+                            "master_shm_out",
+                            if state.virtual_out { "SHM: Live" } else { "SHM Out" },
+                            state.virtual_out,
+                            theme::ACCENT,
+                            theme::ON_ACCENT,
+                            "Publish live RGBA frames to Local\\ilanaVisual_Output",
+                        ) {
+                            state.actions.push(UiAction::ToggleVirtualOut);
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (midi_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                        let count = project.midi_learn.len();
+                        let midi_lbl = if state.midi_learn_mode {
+                            "MIDI: ON".to_string()
+                        } else if count > 0 {
+                            format!("MIDI ({count})")
+                        } else {
+                            "MIDI Learn".to_string()
+                        };
+                        if toggle_button(
+                            ui,
+                            midi_rect,
+                            "master_midi_toggle",
+                            &midi_lbl,
+                            state.midi_learn_mode,
+                            theme::PURPLE,
+                            theme::ON_ACCENT,
+                            "Toggle MIDI Learn mode (Ctrl+M)",
+                        ) {
+                            state.midi_learn_mode = !state.midi_learn_mode;
+                            if !state.midi_learn_mode {
+                                state.midi_armed = None;
+                                state.actions.push(UiAction::ArmMidiLearn(None));
+                            }
+                        }
+                        if count > 0 {
+                            let (clr_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                            if widgets::flat_button(ui, clr_rect, "master_midi_clear", "Clear MIDI", false)
+                                .clicked()
+                            {
+                                out.push(Command::ClearMidiBindings);
+                            }
+                        } else {
+                            let (lock_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                            if widgets::flat_button(
+                                ui,
+                                lock_rect,
+                                "master_lock",
+                                if status.locked { "Unlock (L)" } else { "Lock (L)" },
+                                status.locked,
+                            )
                             .clicked()
-                        {
-                            out.push(Command::BackToArrangement);
+                            {
+                                out.push(Command::Lock(!status.locked));
+                            }
                         }
                     });
                 });
