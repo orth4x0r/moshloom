@@ -31,10 +31,29 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x5e, 0xe6, 0xc8);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x24, 0x5c, 0x52);
 /// Text on an accent fill.
 pub const ON_ACCENT: Color32 = Color32::from_rgb(0x06, 0x1a, 0x16);
-/// Errors, and a queued stop.
+/// Errors, blackout, and a queued stop.
 pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+pub const DANGER_DIM: Color32 = Color32::from_rgb(0x5c, 0x20, 0x26);
 /// Over budget.
 pub const WARN: Color32 = Color32::from_rgb(0xff, 0xc8, 0x57);
+/// Adjustment layers and effect device accents.
+pub const PURPLE: Color32 = Color32::from_rgb(0x9b, 0x8c, 0xff);
+pub const PURPLE_DIM: Color32 = Color32::from_rgb(0x3a, 0x33, 0x6b);
+/// Mask layers, Hold freeze state, Mosh Bloom accent.
+pub const AMBER: Color32 = Color32::from_rgb(0xf5, 0xb8, 0x41);
+pub const AMBER_DIM: Color32 = Color32::from_rgb(0x5e, 0x44, 0x16);
+/// Video/Overlay layer accent.
+pub const VIDEO_BLUE: Color32 = Color32::from_rgb(0x5c, 0xa8, 0xff);
+
+/// Semantic accent colour per layer kind.
+pub fn kind_color(kind: mosh_core::LayerKind) -> Color32 {
+    match kind {
+        mosh_core::LayerKind::Visualizer => ACCENT,
+        mosh_core::LayerKind::Overlay => VIDEO_BLUE,
+        mosh_core::LayerKind::Adjustment => PURPLE,
+        mosh_core::LayerKind::Mask => AMBER,
+    }
+}
 
 /// The spacing unit.
 pub const GAP: f32 = 4.0;
@@ -157,6 +176,7 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.interact_size = egui::vec2(32.0, 22.0);
         style.spacing.slider_width = 120.0;
         style.spacing.combo_width = 96.0;
+        style.interaction.resize_grab_radius_side = 6.0;
         style
             .text_styles
             .insert(egui::TextStyle::Body, body());

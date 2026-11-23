@@ -346,6 +346,36 @@ pub(crate) fn target_source(target: &crate::LayerTarget) -> ReadbackSource {
     }
 }
 
+/// An offscreen `OutputImage` right after a composite pass: transitions from colour attachment to
+/// transfer source for the preview blit, then to shader-read-only. Already upright.
+pub(crate) fn output_source(out: &crate::OutputImage) -> ReadbackSource {
+    ReadbackSource {
+        image: out.image(),
+        extent: vk::Extent2D {
+            width: out.width(),
+            height: out.height(),
+        },
+        before: Barrier {
+            old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            src_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            src_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            dst_stage: vk::PipelineStageFlags::TRANSFER,
+            dst_access: vk::AccessFlags::TRANSFER_READ,
+        },
+        after: Barrier {
+            old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            src_stage: vk::PipelineStageFlags::TRANSFER,
+            src_access: vk::AccessFlags::TRANSFER_READ,
+            dst_stage: vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::TRANSFER,
+            dst_access: vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+        },
+        flip_y: false,
+    }
+}
+
 fn layers() -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)

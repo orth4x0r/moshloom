@@ -711,6 +711,7 @@ fn views_panels_and_the_empty_show() {
         Panels {
             browser: true,
             detail: true,
+            monitor: true,
             help: false
         }
     );
@@ -721,12 +722,14 @@ fn views_panels_and_the_empty_show() {
     model.apply(Command::SelectView(View::Arrangement)).expect("view");
     model.apply(Command::SetBrowser(false)).expect("browser");
     model.apply(Command::SetDetail(false)).expect("detail");
+    model.apply(Command::SetMonitor(false)).expect("monitor");
     model.apply(Command::SetHelp(true)).expect("help");
     assert_eq!(
         model.panels(),
         Panels {
             browser: false,
             detail: false,
+            monitor: false,
             help: true
         }
     );
@@ -854,3 +857,77 @@ fn a_new_clip_starts_with_the_web_mosh_default() {
     }
     assert_eq!(MediaKind::of("fluid"), MediaKind::None);
 }
+
+#[test]
+fn default_transition_and_per_clip_override_undo() {
+    let mut model = EditorModel::new(default_project());
+    let clip = model.project().clips[0].id;
+    assert!(model.project().session.use_default_transition);
+    assert_eq!(
+        model.project().session.default_transition,
+        Transition {
+            kind: TransitionKind::Datamosh,
+            beats: 2.0,
+        }
+    );
+
+    // Consecutive drags of the same kind coalesce into one undo step.
+    model
+        .apply(Command::SetDefaultTransition {
+            kind: TransitionKind::Crossfade,
+            beats: 3.0,
+        })
+        .expect("set default 3b");
+    model
+        .apply(Command::SetDefaultTransition {
+            kind: TransitionKind::Crossfade,
+            beats: 4.0,
+        })
+        .expect("set default 4b");
+    assert_eq!(
+        model.project().session.default_transition,
+        Transition {
+            kind: TransitionKind::Crossfade,
+            beats: 4.0,
+        }
+    );
+
+    // Undo steps back the whole coalesced drag in one step.
+    model.apply(Command::Undo).expect("undo coalesced default transition");
+    assert_eq!(
+        model.project().session.default_transition,
+        Transition {
+            kind: TransitionKind::Datamosh,
+            beats: 2.0,
+        }
+    );
+    model.apply(Command::Redo).expect("redo default transition");
+    assert_eq!(
+        model.project().session.default_transition.kind,
+        TransitionKind::Crossfade
+    );
+
+    // Setting a per-clip transition marks custom_transition = true; UseDefaultTransition clears it.
+    assert!(!model.project().clips[0].custom_transition);
+    model
+        .apply(Command::SetTransition {
+            clip,
+            kind: TransitionKind::Melt,
+            beats: 1.5,
+        })
+        .expect("set custom clip transition");
+    assert!(model.project().clips[0].custom_transition);
+    assert_eq!(
+        model.project().clips[0].transition_in,
+        Transition {
+            kind: TransitionKind::Melt,
+            beats: 1.5,
+        }
+    );
+
+    model
+        .apply(Command::UseDefaultTransition { clip })
+        .expect("reset clip to default transition");
+    assert!(!model.project().clips[0].custom_transition);
+}
+

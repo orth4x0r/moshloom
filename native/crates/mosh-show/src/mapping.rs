@@ -91,6 +91,7 @@ mod tests {
             pulse_depth: [0.25; 4],
             effects: Vec::new(),
             transition_in: mosh_core::Transition::default(),
+            custom_transition: false,
             follow: mosh_core::FollowAction::None,
             follow_after_bars: 1,
             react_to_events: false,

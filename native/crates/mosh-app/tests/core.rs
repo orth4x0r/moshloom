@@ -131,6 +131,7 @@ fn session_project() -> Project {
                 },
             ],
             quantize: LaunchQuantize::None,
+            ..SessionGrid::default()
         },
         ..Project::default()
     }

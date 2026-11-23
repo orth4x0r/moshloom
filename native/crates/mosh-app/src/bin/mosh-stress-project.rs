@@ -19,6 +19,7 @@ fn clip(id: u32, visualizer: &str, effects: Vec<EffectSlot>, video: Option<Strin
         pulse_depth: [0.5; 4],
         effects,
         transition_in: Transition { kind: TransitionKind::Crossfade, beats: 2.0 },
+        custom_transition: false,
         follow: FollowAction::None,
         follow_after_bars: 8,
         react_to_events: false,
@@ -59,6 +60,7 @@ fn main() {
             layers,
             scenes: vec![SceneRow { name: "stress".into(), cells: vec![Some(1), Some(2), Some(3), Some(4)] }],
             quantize: LaunchQuantize::Bar,
+            ..SessionGrid::default()
         },
         clips,
         ..Project::default()

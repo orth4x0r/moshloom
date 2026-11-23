@@ -136,3 +136,83 @@ fn flash_is_requested_on_a_drop_downbeat_and_on_a_strobe() {
         show.update(&frame(8.0, 2, EventFlags::BAR), &[ControlEvent::LaunchClip { layer: 0, scene: 1 }]);
     assert!(plan.flash_requested, "a strobe transition did not ask for a flash");
 }
+
+#[test]
+fn default_transition_applies_and_respects_custom_overrides() {
+    let c1 = clip(1);
+    let c2 = clip(2); // custom_transition == false -> inherits show default
+    let mut c3 = clip(3);
+    c3.transition_in = mosh_core::Transition::default(); // Cut, 0 beats
+    c3.custom_transition = true; // explicit hard cut override
+    let mut c4 = clip(4);
+    c4.transition_in =
+        mosh_core::Transition { kind: mosh_core::TransitionKind::Strobe, beats: 2.0 };
+    c4.custom_transition = true; // explicit Strobe override
+
+    let mut session = grid(
+        &[&[Some(1)], &[Some(2)], &[Some(3)], &[Some(4)]],
+        LaunchQuantize::Bar,
+    );
+    session.default_transition =
+        mosh_core::Transition { kind: mosh_core::TransitionKind::Melt, beats: 4.0 };
+    session.use_default_transition = true;
+
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![c1, c2, c3, c4],
+        session,
+    ));
+
+    // Launch scene 0 (clip 1) from empty: no transition.
+    let plan = show.update(
+        &frame(0.0, 2, EventFlags::BAR),
+        &[ControlEvent::LaunchScene(0)],
+    );
+    assert_eq!(plan.layers[0].clip, Some(1));
+    assert_eq!(plan.layers[0].transition, None);
+
+    // Launch scene 1 (clip 2): inherits default Melt over 4 beats.
+    let plan = show.update(
+        &frame(4.0, 2, EventFlags::BAR),
+        &[ControlEvent::LaunchScene(1)],
+    );
+    let t = plan.layers[0].transition.expect("default Melt transition should start");
+    assert_eq!(t.kind, mosh_core::TransitionKind::Melt);
+    assert_eq!(t.from, Some(1));
+    assert_eq!(t.progress, 0.0);
+
+    // Halfway through (2 of 4 beats).
+    let plan = show.update(&frame(6.0, 2, EventFlags::empty()), &[]);
+    let t = plan.layers[0].transition.expect("Melt still running at 2 beats");
+    assert!((t.progress - 0.5).abs() < 1e-6, "progress was {}", t.progress);
+
+    // Done after 4 beats.
+    let plan = show.update(&frame(8.0, 2, EventFlags::BAR), &[]);
+    assert_eq!(plan.layers[0].transition, None);
+
+    // Launch scene 2 (clip 3): custom hard Cut overrides the Melt default.
+    let plan = show.update(
+        &frame(12.0, 2, EventFlags::BAR),
+        &[ControlEvent::LaunchScene(2)],
+    );
+    assert_eq!(plan.layers[0].clip, Some(3));
+    assert_eq!(plan.layers[0].transition, None, "custom Cut must override default Melt");
+
+    // Launch scene 3 (clip 4): custom Strobe over 2 beats overrides default Melt and flashes.
+    let plan = show.update(
+        &frame(16.0, 2, EventFlags::BAR),
+        &[ControlEvent::LaunchScene(3)],
+    );
+    assert!(plan.flash_requested, "custom Strobe should request flash");
+    let t = plan.layers[0].transition.expect("custom Strobe should start");
+    assert_eq!(t.kind, mosh_core::TransitionKind::Strobe);
+    assert_eq!(t.progress, 0.0);
+
+    // Custom Strobe runs for 2 beats (not default's 4 beats).
+    let plan = show.update(&frame(17.0, 2, EventFlags::empty()), &[]);
+    let t = plan.layers[0].transition.expect("custom Strobe halfway");
+    assert!((t.progress - 0.5).abs() < 1e-6, "progress was {}", t.progress);
+    let plan = show.update(&frame(18.0, 2, EventFlags::empty()), &[]);
+    assert_eq!(plan.layers[0].transition, None, "custom Strobe should finish at 2 beats");
+}
+

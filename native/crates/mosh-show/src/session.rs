@@ -171,6 +171,7 @@ mod tests {
                 mosh_core::SceneRow { name: "3".into(), cells: vec![Some(9)] },
             ],
             quantize: LaunchQuantize::Bar,
+            ..SessionGrid::default()
         };
         // Distinct clips, at the first scene each appears in.
         assert_eq!(column(&grid, 0), vec![(0, 7), (3, 9)]);

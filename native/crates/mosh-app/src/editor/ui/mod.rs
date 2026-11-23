@@ -24,6 +24,7 @@
 mod arrangement;
 mod browser;
 mod detail;
+mod monitor;
 mod session;
 mod topbar;
 pub mod widgets;
@@ -35,23 +36,43 @@ use mosh_core::{ClipId, ClipParams, LaunchQuantize, ShowMode};
 
 use crate::editor::model::{ClipSource, Command, EditorModel, View};
 use crate::editor::theme;
+use crate::monitor::{LayerMix, MasterMix, OutputMode};
 use crate::preview::{Picture, ThumbRequest, has_thumbnail, thumb_key};
 
 pub use arrangement::{SpanDrag, SpanZone, TimeAxis, drag_result, hit_span};
 pub use detail::{DetailPage, DetailPlan, detail_plan};
+pub use monitor::dock_width as monitor_dock_width;
 pub use session::{
     HeaderDrawn, HeaderRects, MIN_COLUMN, TWO_ROW_COLUMN, column_width, header_height,
     header_layout, scene_width,
 };
 pub use topbar::{TopBarPlan, top_bar_plan};
 
+/// Active tab of the left-hand tabbed browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserTab {
+    #[default]
+    Visuals,
+    Fx,
+    Presets,
+    Show,
+}
+
+/// Active context tab of the bottom inspector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailTab {
+    #[default]
+    Clip,
+    Layer,
+    Master,
+}
+
 /// How many thumbnails the cache keeps (96 x 54 RGBA each: 21 KB, so about 5 MB when full).
 const THUMB_CACHE: usize = 240;
 /// A look must hold still this long before its thumbnail is drawn, so dragging a slider does
 /// not queue a picture per frame.
 const THUMB_SETTLE_S: f64 = 0.25;
-/// Thumbnails asked for and not yet delivered, at most. The render thread draws one per stage
-/// frame, so this is a fifth of a second of work queued, refilled as pictures arrive.
+/// Thumbnails asked for and not yet delivered, at most.
 const THUMB_PENDING: usize = 12;
 /// The recent-projects list.
 pub const RECENT_MAX: usize = 8;
@@ -66,15 +87,33 @@ pub enum DragPayload {
 }
 
 /// Things the control window asks of the shell rather than of the model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
-    /// `F11`, or the Stage button: the stage window in and out of fullscreen.
+    /// Explicit Resolume-style output routing selection from the top bar or monitor dock.
+    SetOutputMode(OutputMode),
+    /// `F11` or `Alt+Enter`: cycle/toggle the external stage output.
     ToggleStageFullscreen,
+    /// Immediate master output controls (opacity, blackout, hold, monitor source).
+    SetMasterMix(MasterMix),
+    /// Immediate per-layer performance mix overrides (bypass, solo).
+    SetLayerMix(LayerMix),
 }
 
-/// What the shell tells the widgets about the stage window, for the Stage button's label.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One detected OS display shown in the top bar's Output dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageDisplay {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// What the shell tells the widgets about the stage window and available displays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StageInfo {
+    pub output_mode: OutputMode,
+    pub displays: Vec<StageDisplay>,
     pub fullscreen: bool,
     /// The stage shares the control window's monitor.
     pub shared_monitor: bool,
@@ -136,8 +175,7 @@ impl Thumbs {
         std::mem::take(&mut self.outbox)
     }
 
-    /// The render thread could not take this request now (no stage yet, a full queue): ask
-    /// again the next time the look is on screen.
+    /// The render thread could not take this request now: ask again next time on screen.
     pub fn retry(&mut self, key: u64) {
         self.pending.remove(&key);
     }
@@ -184,6 +222,10 @@ pub struct EditorUi {
     pub recent: Vec<String>,
     /// The browser's filter text.
     pub filter: String,
+    /// Active tab of the left browser.
+    pub browser_tab: BrowserTab,
+    /// Active context tab of the bottom inspector.
+    pub detail_tab: DetailTab,
     /// Which browser sections are open: visualizers, presets, project.
     pub sections: [bool; 3],
     /// The visualizer groups (catalog packs) the performer folded away.
@@ -192,6 +234,12 @@ pub struct EditorUi {
     pub level_tab: Option<u8>,
     /// Which half of the clip a narrow detail panel shows.
     pub detail_page: DetailPage,
+    /// Live master output state mirrored to the render thread.
+    pub master: MasterMix,
+    /// Live per-layer Bypass/Solo state mirrored to the render thread.
+    pub layer_mix: LayerMix,
+    /// Currently inspected layer index (for the inspector's Layer tab).
+    pub selected_layer: usize,
     /// The arrangement's horizontal scale and scroll.
     pub px_per_beat: f32,
     pub scroll_beats: f64,
@@ -206,9 +254,7 @@ pub struct EditorUi {
     pub thumbs: Thumbs,
     /// The live preview of the stage and its aspect (width / height).
     pub preview: Option<(egui::TextureHandle, f32)>,
-    /// The performer's choice for the preview (`P`, or a click on it). `None` is the default:
-    /// on. (It costs the render thread a memcpy ten times a second, so there is no reason for it
-    /// to depend on where the stage is.)
+    /// The performer's choice for the preview (`P`, or a click on it). `None` is default: on.
     pub preview_on: Option<bool>,
     /// The preview was drawn this frame, so the shell keeps the render thread sending it.
     pub preview_shown: bool,
@@ -217,6 +263,8 @@ pub struct EditorUi {
     pub actions: Vec<UiAction>,
     /// What each layer header drew this frame (see [`HeaderDrawn`]): the layout tests read it.
     pub header_probe: Vec<HeaderDrawn>,
+    /// Live rectangles of the three resizable panels `[browser, detail, monitor]` for this frame.
+    pub panel_rects: [Option<Rect>; 3],
     /// The dice button's generator state.
     pub seed_state: u64,
 }
@@ -229,11 +277,16 @@ impl Default for EditorUi {
             project_path: "show.ron".to_string(),
             recent: Vec::new(),
             filter: String::new(),
+            browser_tab: BrowserTab::default(),
+            detail_tab: DetailTab::default(),
             sections: [true, true, true],
             // Retro and literal looks are kept for old projects, folded away by default.
             folded: vec![mosh_visuals::catalog::LEGACY.to_string()],
             level_tab: None,
             detail_page: DetailPage::default(),
+            master: MasterMix::default(),
+            layer_mix: LayerMix::default(),
+            selected_layer: 0,
             px_per_beat: 14.0,
             scroll_beats: 0.0,
             follow: true,
@@ -247,6 +300,7 @@ impl Default for EditorUi {
             stage: StageInfo::default(),
             actions: Vec::new(),
             header_probe: Vec::new(),
+            panel_rects: [None; 3],
             seed_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -343,8 +397,13 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     let mut out = Vec::new();
     state.preview_shown = false;
     state.header_probe.clear();
+    state.panel_rects = [None; 3];
 
     shortcuts(root, state, model, &mut out);
+
+    let screen = root.ctx().content_rect();
+    let window_w = screen.width();
+    let window_h = screen.height();
 
     egui::Panel::top("top_bar")
         .exact_size(theme::TOP_BAR)
@@ -357,18 +416,35 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .frame(egui::Frame::new().fill(theme::BG))
         .show(root, |ui| status_bar(ui, model, &mut out));
     if model.panels().browser {
-        egui::Panel::left("browser")
-            .exact_size(browser::WIDTH)
-            .resizable(false)
+        let browser_max = (window_w * 0.40).clamp(160.0, 420.0);
+        let resp = egui::Panel::left("browser")
+            .default_size(browser::WIDTH)
+            .size_range(160.0..=browser_max)
+            .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
             .show(root, |ui| browser::draw(ui, state, model, &mut out));
+        state.panel_rects[0] = Some(resp.response.rect);
     }
     if model.panels().detail {
-        egui::Panel::bottom("detail")
-            .exact_size(detail::HEIGHT)
-            .resizable(false)
+        let detail_max = (window_h - theme::TOP_BAR - theme::ROW - 140.0).clamp(160.0, 560.0);
+        let resp = egui::Panel::bottom("detail")
+            .default_size(detail::HEIGHT)
+            .size_range(160.0..=detail_max)
+            .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
             .show(root, |ui| detail::draw(ui, state, model, &mut out));
+        state.panel_rects[1] = Some(resp.response.rect);
+    }
+    let dock_w = monitor::dock_width(window_w, model.panels().monitor);
+    if dock_w > 0.0 {
+        let monitor_max = (window_w * 0.44).clamp(220.0, 520.0);
+        let resp = egui::Panel::right("monitor")
+            .default_size(dock_w)
+            .size_range(220.0..=monitor_max)
+            .resizable(true)
+            .frame(egui::Frame::new().fill(theme::PANEL))
+            .show(root, |ui| monitor::draw(ui, state, model, &mut out));
+        state.panel_rects[2] = Some(resp.response.rect);
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
@@ -422,7 +498,16 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             });
         }
         if pressed(Key::B) && plain {
-            out.push(Command::SetBrowser(!model.panels().browser));
+            if shift {
+                state.master.blackout = !state.master.blackout;
+                state.actions.push(UiAction::SetMasterMix(state.master));
+            } else {
+                out.push(Command::SetBrowser(!model.panels().browser));
+            }
+        }
+        if pressed(Key::H) && plain && shift {
+            state.master.hold = !state.master.hold;
+            state.actions.push(UiAction::SetMasterMix(state.master));
         }
         if pressed(Key::F1) || typed("?") {
             out.push(Command::SetHelp(!model.panels().help));
@@ -430,7 +515,7 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         if pressed(Key::Escape) && model.panels().help {
             out.push(Command::SetHelp(false));
         }
-        if pressed(Key::F11) {
+        if pressed(Key::F11) || (pressed(Key::Enter) && input.modifiers.alt) {
             state.actions.push(UiAction::ToggleStageFullscreen);
         }
         if pressed(Key::P) && plain {
@@ -546,17 +631,29 @@ fn status_bar(ui: &mut egui::Ui, model: &EditorModel, out: &mut Vec<Command>) {
 
     let browser = button(rect.left() + pad, 72.0);
     if widgets::flat_button(ui, browser, "toggle_browser", "Browser", panels.browser)
-        .on_hover_text("visualizers, presets, the show file (B)")
+        .on_hover_text("visualizers, FX, presets, the show file (B)")
         .clicked()
     {
         out.push(Command::SetBrowser(!panels.browser));
     }
     let detail = button(rect.right() - pad - 64.0, 64.0);
     if widgets::flat_button(ui, detail, "toggle_detail", "Detail", panels.detail)
-        .on_hover_text("the selected clip (Shift+Tab)")
+        .on_hover_text("the selected clip / layer / master inspector (Shift+Tab)")
         .clicked()
     {
         out.push(Command::SetDetail(!panels.detail));
+    }
+    let mut right_edge = detail.left() - pad;
+
+    if rect.width() >= monitor::MIN_WINDOW_WIDTH {
+        let monitor_btn = button(right_edge - 68.0, 68.0);
+        if widgets::flat_button(ui, monitor_btn, "toggle_monitor", "Monitor", panels.monitor)
+            .on_hover_text("attached Output Monitor dock")
+            .clicked()
+        {
+            out.push(Command::SetMonitor(!panels.monitor));
+        }
+        right_edge = monitor_btn.left() - pad;
     }
 
     // Launch quantize: a segmented control, because it is changed mid-rehearsal.
@@ -569,9 +666,8 @@ fn status_bar(ui: &mut egui::Ui, model: &EditorModel, out: &mut Vec<Command>) {
     ];
     let labels: Vec<&str> = kinds.iter().map(|kind| quantize_label(*kind)).collect();
     let segment = 4.0 * 48.0;
-    let quantize_rect = button(detail.left() - pad - segment, segment);
+    let quantize_rect = button(right_edge - segment, segment);
     let wide = rect.width() >= 760.0;
-    let mut right_edge = detail.left() - pad;
     if wide {
         if let Some(index) = widgets::segmented(
             ui,
@@ -667,9 +763,9 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         "Views",
         &[
             ("Tab", "Arrangement / Session"),
-            ("Shift+Tab", "clip detail panel"),
+            ("Shift+Tab", "inspector panel"),
             ("B", "browser"),
-            ("P", "stage preview"),
+            ("P", "pause / resume internal output monitor"),
             ("? or F1", "this overlay"),
         ],
     ),
@@ -677,7 +773,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         "Building",
         &[
             ("drag from browser", "make a clip in a slot or on a lane"),
-            ("click", "select a clip, edit it in the detail panel"),
+            ("click", "select a clip, edit it in the inspector"),
             ("drag a block", "move it (snaps to bars, Alt: free)"),
             ("drag a block's edge", "make it longer or shorter"),
             ("double-click a lane", "new block there"),
@@ -701,10 +797,12 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         ],
     ),
     (
-        "Stage",
+        "Output & Master",
         &[
-            ("F11", "stage fullscreen on / off"),
-            ("Esc", "leave fullscreen, back to the controls"),
+            ("Shift+B", "instant master blackout"),
+            ("Shift+H", "freeze / hold current visual frame"),
+            ("F11 / Alt+Enter", "toggle external stage output"),
+            ("Esc (on stage)", "detach stage back to Internal Monitor Only"),
             ("close this window", "quit ilanaVisual"),
         ],
     ),

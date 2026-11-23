@@ -1,24 +1,29 @@
-//! The detail panel: the selected clip, left to right in the order a look is built.
+//! The bottom inspector: context-tabbed across `Clip`, `Layer`, and `Master`.
 //!
 //! ```text
-//! | CLIP              | PARAMETERS   level [1][2][3][4]  pulse | EFFECTS      | TRANSITION / FOLLOW |
-//! | picture, name     | speed    ====o====   lo  hi            | chips        | kind, beats         |
-//! | visualizer, seed  | density  ==o======   lo  hi            | amount/param | follow, after, react|
-//! | source, preset    | ...                                    |              |                     |
+//! [ Clip | Layer 1 | Master ]                               level [1][2][3][4]  beat pulse ====
+//! +-------------------+-----------------------------+--------------------+--------------------+
+//! | CLIP              | PARAMETERS (range brackets) | DEVICE CHAIN (FX)  | TRANSITION / FOLLOW|
+//! | picture, name     | speed    [==|===]  lo  hi   | + chips            | kind, beats        |
+//! | visualizer, seed  | density  [====|=]  lo  hi   | [Mosh        x]    | follow, after,     |
+//! | source, preset    | ...                         |  Amount / Bloom    | react to events    |
+//! +-------------------+-----------------------------+--------------------+--------------------+
 //! ```
 //!
-//! A parameter is a position (the slider) inside a range (lo, hi) that depends on the intensity
-//! level: the level tabs choose which level's ranges and pulse depth are shown, and follow the
-//! live level until one is clicked. A slider of a clip that is on stage moves the stage at once;
-//! the project itself still lands on the next bar.
+//! A parameter is a position inside a range `(lo, hi)` that depends on the intensity level:
+//! the level tabs in the header choose which level's ranges and pulse depth are shown, and
+//! follow the live level until one is clicked.
 
-use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
-use mosh_core::{Clip, EffectKind, FollowAction, TransitionKind};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use mosh_core::{BlendMode, Clip, EffectKind, FollowAction, LayerKind, TransitionKind};
 
-use crate::editor::model::{Command, EditorModel, MediaKind, catalog, catalog_entry, param_labels};
+use crate::editor::model::{
+    Command, EditorModel, MAX_LAYERS, MediaKind, catalog, catalog_entry, param_labels,
+};
 use crate::editor::theme;
-use crate::editor::ui::widgets::{self, caption};
-use crate::editor::ui::{EditorUi, clip_slot, thumb_params};
+use crate::editor::ui::widgets::{self, caption, clipped_text};
+use crate::editor::ui::{DetailTab, EditorUi, UiAction, clip_slot, thumb_params};
+use crate::monitor::{MonitorSource, OutputMode};
 
 pub const HEIGHT: f32 = 268.0;
 const CLIP_COLUMN: f32 = 204.0;
@@ -28,6 +33,8 @@ const LAST_COLUMN: f32 = 204.0;
 const PARAMS_MIN: f32 = 372.0;
 /// The gap between columns.
 const GAP: f32 = 12.0;
+/// Height of the top context strip (`Clip | Layer | Master` + intensity level controls).
+const STRIP_H: f32 = 22.0;
 
 /// Which half of a clip the detail panel shows beside the clip column when the panel is too
 /// narrow for all of it at once.
@@ -125,13 +132,208 @@ const FOLLOWS: [(FollowAction, &str, &str); 4] = [
     ),
 ];
 
+const LAYER_KINDS: [(LayerKind, &str); 4] = [
+    (LayerKind::Visualizer, "Visualizer"),
+    (LayerKind::Overlay, "Video"),
+    (LayerKind::Adjustment, "Adjustment"),
+    (LayerKind::Mask, "Mask"),
+];
+
+const LAYER_BLENDS: [(BlendMode, &str); 5] = [
+    (BlendMode::Normal, "Normal"),
+    (BlendMode::Add, "Add"),
+    (BlendMode::Screen, "Screen"),
+    (BlendMode::Multiply, "Multiply"),
+    (BlendMode::LumaKey, "Luma key"),
+];
+
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
-    let Some(clip) = model.selected_clip() else {
-        let rect = ui.max_rect();
+    let layer_count = model.project().session.layers.len().max(1);
+    if state.selected_layer >= layer_count {
+        state.selected_layer = layer_count - 1;
+    }
+
+    // Top context strip: [Clip | Layer N | Master] on the left, level/pulse controls on the right.
+    let clip = model.selected_clip();
+    context_strip(ui, state, model, clip, out);
+    ui.add_space(4.0);
+
+    match state.detail_tab {
+        DetailTab::Clip => draw_clip_tab(ui, state, model, clip, out),
+        DetailTab::Layer => draw_layer_tab(ui, state, model, out),
+        DetailTab::Master => draw_master_tab(ui, state, model, out),
+    }
+}
+
+/// Compact 22px header strip above the inspector body.
+fn context_strip(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    clip: Option<&Clip>,
+    out: &mut Vec<Command>,
+) {
+    let width = ui.available_width();
+    let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_H), Sense::hover());
+
+    // Subtle divider along the bottom of the strip.
+    ui.painter().hline(
+        strip_rect.x_range(),
+        strip_rect.bottom() + 2.0,
+        theme::line(),
+    );
+
+    // Left: context tabs.
+    let layer_label = format!("Layer {}", state.selected_layer + 1);
+    let tabs_w = 216.0_f32.min(width);
+    let tabs_rect = Rect::from_min_size(strip_rect.min, Vec2::new(tabs_w, STRIP_H));
+    let tabs = [DetailTab::Clip, DetailTab::Layer, DetailTab::Master];
+    if let Some(index) = widgets::segmented(
+        ui,
+        tabs_rect,
+        "detail_context_tab",
+        &["Clip", layer_label.as_str(), "Master"],
+        tabs.iter().position(|t| *t == state.detail_tab),
+        &[
+            "edit the selected clip, its parameters, device chain, and transition",
+            "edit layer kind, blend mode, opacity, bypass, and solo",
+            "master output opacity, blackout, hold, and stage display routing",
+        ],
+    ) {
+        state.detail_tab = tabs[index];
+    }
+
+    // Middle/Right: when on Clip tab with a clip selected and enough horizontal room, show
+    // intensity level tabs [1][2][3][4] + live indicator + beat pulse bar right in the header.
+    let spare = width - tabs_w - 16.0;
+    if state.detail_tab == DetailTab::Clip
+        && let Some(clip) = clip
+        && spare >= 250.0
+    {
+        let live = model.status().level.clamp(1, 4);
+        let level = state.level_tab.unwrap_or(live).clamp(1, 4);
+        let slot = usize::from(level - 1);
+
+        let pulse_w = 112.0;
+        let pulse_rect = Rect::from_min_size(
+            Pos2::new(strip_rect.right() - pulse_w, strip_rect.top()),
+            Vec2::new(pulse_w, STRIP_H),
+        );
+        if let Some(depth) = value_bar(
+            ui,
+            pulse_rect,
+            "header_pulse",
+            "Pulse",
+            clip.pulse_depth[slot],
+            theme::ACCENT_DIM,
+            theme::ACCENT,
+            "how hard the beat pushes parameters at this intensity level",
+        ) {
+            out.push(Command::SetPulseDepth {
+                clip: clip.id,
+                level,
+                depth,
+            });
+        }
+
+        let level_w = 104.0;
+        let mode_w = if spare >= 330.0 { 66.0 } else { 0.0 };
+        let level_right = pulse_rect.left() - 10.0 - mode_w;
+        let level_rect = Rect::from_min_size(
+            Pos2::new(level_right - level_w, strip_rect.top()),
+            Vec2::new(level_w, STRIP_H),
+        );
+        if let Some(index) = widgets::segmented(
+            ui,
+            level_rect,
+            "level_tab",
+            &["1", "2", "3", "4"],
+            Some(slot),
+            &[
+                "ranges at intensity level 1 (quiet)",
+                "intensity level 2",
+                "intensity level 3",
+                "intensity level 4 (the drop)",
+            ],
+        ) {
+            let picked = index as u8 + 1;
+            state.level_tab = if state.level_tab == Some(picked) {
+                None
+            } else {
+                Some(picked)
+            };
+        }
+        // Live level dot under its tab.
+        let dot = Pos2::new(
+            level_rect.left() + (level_w / 4.0) * (f32::from(live) - 0.5),
+            level_rect.bottom() - 1.5,
+        );
+        ui.painter().circle_filled(dot, 2.0, theme::ACCENT);
+
+        if mode_w > 0.0 {
+            let mode_rect = Rect::from_min_size(
+                Pos2::new(level_rect.right() + 6.0, strip_rect.top()),
+                Vec2::new(mode_w - 6.0, STRIP_H),
+            );
+            clipped_text(
+                ui.painter(),
+                mode_rect,
+                Align2::LEFT_CENTER,
+                if state.level_tab.is_some() {
+                    "held"
+                } else {
+                    "live lvl"
+                },
+                theme::small(),
+                theme::FAINT,
+            );
+        }
+
+        if spare >= 420.0 {
+            let lbl_rect = Rect::from_min_size(
+                Pos2::new(level_rect.left() - 78.0, strip_rect.top()),
+                Vec2::new(72.0, STRIP_H),
+            );
+            ui.painter().text(
+                lbl_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                "INTENSITY",
+                egui::FontId::proportional(9.5),
+                theme::FAINT,
+            );
+        }
+    } else if state.detail_tab == DetailTab::Clip
+        && let Some(clip) = clip
+    {
+        // Narrow fallback: just show the selected clip's visualizer badge on the right.
+        let badge = Rect::from_min_max(
+            Pos2::new(tabs_rect.right() + 8.0, strip_rect.top()),
+            strip_rect.max,
+        );
+        clipped_text(
+            ui.painter(),
+            badge,
+            Align2::RIGHT_CENTER,
+            &clip.name,
+            theme::small(),
+            theme::DIM,
+        );
+    }
+}
+
+fn draw_clip_tab(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    clip: Option<&Clip>,
+    out: &mut Vec<Command>,
+) {
+    let Some(clip) = clip else {
+        let rect = ui.available_rect_before_wrap();
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "No clip selected. Click a block or a slot to edit it here, or drag a visualizer from the browser to make one.",
+            "No clip selected. Click a block or a slot to edit it here, or drag a visualizer from the browser.",
             theme::body(),
             theme::DIM,
         );
@@ -160,7 +362,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         effects_column(ui, clip, plan.effects, out);
                     });
                     column(ui, plan.last, height, |ui| {
-                        last_column(ui, clip, plan.last, out);
+                        last_column(ui, model, clip, plan.last, out);
                     });
                 }
             });
@@ -175,7 +377,7 @@ fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui
         |ui| {
             ui.set_width(width);
             ui.set_min_height(height);
-            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
             add(ui);
         },
     );
@@ -198,7 +400,7 @@ fn clip_column(
     let id = clip.id;
     heading(ui, "CLIP");
     ui.horizontal(|ui| {
-        let (picture, _) = ui.allocate_exact_size(Vec2::new(96.0, 54.0), Sense::hover());
+        let (picture, _) = ui.allocate_exact_size(Vec2::new(92.0, 52.0), Sense::hover());
         ui.painter()
             .rect_filled(picture, 3.0, theme::clip_color(&clip.visualizer));
         if let Some(texture) = state.thumbs.get(
@@ -211,9 +413,11 @@ fn clip_column(
                 texture,
                 picture,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                egui::Color32::WHITE,
+                Color32::WHITE,
             );
         }
+        ui.painter()
+            .rect_stroke(picture, 3.0, theme::line(), StrokeKind::Inside);
         ui.vertical(|ui| {
             // Seed: a number, and a die that rolls a new one.
             let mut seed = clip.params.seed;
@@ -225,7 +429,7 @@ fn clip_column(
                 out.push(Command::SetSeed { clip: id, seed });
             }
             ui.horizontal(|ui| {
-                let (dice, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                let (dice, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                 if widgets::icon_button(
                     ui,
                     dice,
@@ -307,10 +511,10 @@ fn clip_column(
         ui.add(
             egui::TextEdit::singleline(&mut state.preset_name)
                 .hint_text("preset name")
-                .desired_width(column_width - 12.0 - 96.0),
+                .desired_width(column_width - 12.0 - 90.0),
         );
         if ui
-            .button("Save preset")
+            .button("Save")
             .on_hover_text("keep this look (visualizer, parameters, seed) in the browser")
             .clicked()
         {
@@ -323,20 +527,18 @@ fn clip_column(
 
     // Too narrow for everything at once: this switch says which half is beside this column.
     if plan.paged {
-        ui.add_space(2.0);
-        heading(ui, "SHOWING");
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(column_width - 12.0, 24.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(column_width - 12.0, 22.0), Sense::hover());
         let pages = [DetailPage::Parameters, DetailPage::Effects];
         if let Some(index) = widgets::segmented(
             ui,
             rect,
             "detail_page",
-            &["Parameters", "Effects"],
+            &["Parameters", "Device Chain"],
             pages.iter().position(|page| *page == state.detail_page),
             &[
                 "the eight parameters and the range each moves in",
-                "effects, the transition in and the follow action",
+                "effect device chain, transition in, and follow action",
             ],
         ) {
             state.detail_page = pages[index];
@@ -407,7 +609,7 @@ fn media_source(
                 value,
                 width,
                 "the words (one line per line)",
-                3,
+                2,
             ) {
                 out.push(Command::SetVideo {
                     clip: id,
@@ -424,7 +626,7 @@ fn camera_devices() -> &'static [String] {
     DEVICES.get_or_init(mosh_visuals::camera::CameraLayer::devices)
 }
 
-/// Eight named sliders, and the range each one moves in at the chosen intensity level.
+/// Eight named range-bracket parameter tracks, with lo/hi numeric editors.
 fn params_column(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
@@ -438,80 +640,19 @@ fn params_column(
     let slot = usize::from(level - 1);
     let width = ui.available_width();
 
-    // Heading, then the level tabs and that level's pulse depth.
-    heading(ui, "PARAMETERS   position, and the range it moves in at level");
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (tabs, _) = ui.allocate_exact_size(Vec2::new(4.0 * 30.0, 22.0), Sense::hover());
-        if let Some(index) = widgets::segmented(
-            ui,
-            tabs,
-            "level_tab",
-            &["1", "2", "3", "4"],
-            Some(slot),
-            &[
-                "the ranges the parameters move in at intensity level 1 (quiet)",
-                "level 2",
-                "level 3",
-                "level 4 (the drop)",
-            ],
-        ) {
-            let picked = index as u8 + 1;
-            // Clicking the tab that is already shown hands the tabs back to the live level.
-            state.level_tab = if state.level_tab == Some(picked) {
-                None
-            } else {
-                Some(picked)
-            };
-        }
-        // The live level, as a dot under its tab.
-        let dot = Pos2::new(
-            tabs.left() + 30.0 * (f32::from(live) - 0.5),
-            tabs.bottom() + 2.0,
-        );
-        ui.painter().circle_filled(dot, 2.0, theme::ACCENT);
-        let (mode, _) = ui.allocate_exact_size(Vec2::new(64.0, 22.0), Sense::hover());
-        ui.painter().text(
-            mode.left_center(),
-            Align2::LEFT_CENTER,
-            if state.level_tab.is_some() {
-                "held"
-            } else {
-                "follows live"
-            },
-            theme::small(),
-            theme::FAINT,
-        );
-
-        let mut depth = clip.pulse_depth[slot];
-        ui.spacing_mut().slider_width = 64.0;
-        if ui
-            .add(
-                egui::Slider::new(&mut depth, 0.0..=1.0)
-                    .show_value(false)
-                    .text("beat pulse"),
-            )
-            .on_hover_text("how hard the beat pushes the parameters at this level")
-            .changed()
-        {
-            out.push(Command::SetPulseDepth {
-                clip: id,
-                level,
-                depth,
-            });
-        }
-    });
+    heading(ui, "PARAMETERS   drag track for position · teal band = intensity range");
     ui.spacing_mut().item_spacing.y = 2.0;
 
-    // Two columns of four when there is room, one of eight in a scroll area when not.
     let labels = param_labels(&clip.visualizer);
-    let two = width >= 620.0;
-    let row_width = if two { (width - 16.0) * 0.5 } else { width - 14.0 };
+    let two = width >= 590.0;
+    let row_width = if two { (width - 14.0) * 0.5 } else { width - 10.0 };
+
     let mut row = |ui: &mut egui::Ui, index: usize| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let (name, _) = ui.allocate_exact_size(Vec2::new(94.0, 21.0), Sense::hover());
-            widgets::clipped_text(
+            let name_w = 82.0;
+            let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, 18.0), Sense::hover());
+            clipped_text(
                 ui.painter(),
                 name,
                 Align2::LEFT_CENTER,
@@ -519,32 +660,44 @@ fn params_column(
                 theme::body(),
                 theme::TEXT,
             );
+
             let range = clip.ranges[slot][index];
-            ui.spacing_mut().slider_width = (row_width - 94.0 - 2.0 * 46.0 - 20.0).max(50.0);
-            let mut value = clip.params.p[index];
-            let slider = ui.add(egui::Slider::new(&mut value, 0.0..=1.0).show_value(false));
-            // Where the value lands inside the level's range, under the slider.
-            let track = slider.rect;
-            let x = |t: f32| track.left() + 7.0 + (track.width() - 14.0) * t.clamp(0.0, 1.0);
-            ui.painter().hline(
-                x(range.lo)..=x(range.hi),
-                track.bottom() - 1.0,
-                Stroke::new(2.0, theme::ACCENT_DIM),
-            );
-            if slider.changed() {
+            let track_w = (row_width - name_w - 2.0 * 42.0 - 16.0).max(54.0);
+            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 18.0), Sense::hover());
+            if let Some(value) = param_track(
+                ui,
+                track_rect,
+                ("param_track", id, index),
+                clip.params.p[index],
+                range.lo,
+                range.hi,
+            ) {
                 out.push(Command::SetClipParam {
                     clip: id,
                     index,
                     value,
                 });
             }
+
             let (mut lo, mut hi) = (range.lo, range.hi);
             let a = ui
-                .add(egui::DragValue::new(&mut lo).speed(0.005).range(0.0..=1.0).fixed_decimals(2))
-                .on_hover_text("lowest value at this level");
+                .add_sized(
+                    Vec2::new(40.0, 18.0),
+                    egui::DragValue::new(&mut lo)
+                        .speed(0.005)
+                        .range(0.0..=1.0)
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("lowest value at this intensity level");
             let b = ui
-                .add(egui::DragValue::new(&mut hi).speed(0.005).range(0.0..=1.0).fixed_decimals(2))
-                .on_hover_text("highest value at this level");
+                .add_sized(
+                    Vec2::new(40.0, 18.0),
+                    egui::DragValue::new(&mut hi)
+                        .speed(0.005)
+                        .range(0.0..=1.0)
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("highest value at this intensity level");
             if a.changed() || b.changed() {
                 out.push(Command::SetRange {
                     clip: id,
@@ -556,9 +709,10 @@ fn params_column(
             }
         });
     };
+
     if two {
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.spacing_mut().item_spacing.x = 14.0;
             for half in 0..2 {
                 ui.vertical(|ui| {
                     ui.set_width(row_width);
@@ -580,17 +734,87 @@ fn params_column(
     }
 }
 
-/// Effect chips, and amount + parameter for the ones that are on.
+/// Custom Ableton-inspired parameter track with integrated `[lo..hi]` range bracket.
+fn param_track(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: f32,
+    lo: f32,
+    hi: f32,
+) -> Option<f32> {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
+        .on_hover_text(format!(
+            "value {:.2}  (range {:.2}..{:.2})",
+            value, lo, hi
+        ));
+    let painter = ui.painter();
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + 3.0),
+        Pos2::new(rect.right(), rect.bottom() - 3.0),
+    );
+    painter.rect_filled(track, 3.0, theme::SLOT);
+
+    let lo_c = lo.min(hi).clamp(0.0, 1.0);
+    let hi_c = lo.max(hi).clamp(0.0, 1.0);
+    let inner_left = track.left() + 2.0;
+    let inner_w = (track.width() - 4.0).max(1.0);
+    let to_x = |t: f32| inner_left + inner_w * t.clamp(0.0, 1.0);
+
+    // Highlighted intensity range bracket band.
+    let band = Rect::from_min_max(
+        Pos2::new(to_x(lo_c), track.top() + 1.0),
+        Pos2::new(to_x(hi_c).max(to_x(lo_c) + 2.0), track.bottom() - 1.0),
+    );
+    painter.rect_filled(band, 2.0, theme::alpha(theme::ACCENT, 0.24));
+    painter.vline(band.left(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
+    painter.vline(band.right(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
+
+    // Current value needle.
+    let val_x = to_x(value);
+    painter.vline(
+        val_x,
+        (track.top() - 1.0)..=(track.bottom() + 1.0),
+        Stroke::new(2.0, theme::TEXT),
+    );
+    painter.circle_filled(
+        Pos2::new(val_x, track.center().y),
+        3.0,
+        if response.hovered() || response.dragged() {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        },
+    );
+
+    let border = if response.hovered() || response.dragged() {
+        Stroke::new(1.0, theme::ACCENT_DIM)
+    } else {
+        theme::line()
+    };
+    painter.rect_stroke(track, 3.0, border, StrokeKind::Inside);
+
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        return Some(((pos.x - inner_left) / inner_w).clamp(0.0, 1.0));
+    }
+    None
+}
+
+/// Ableton-style Effect Device Chain: quick toggle chips + framed per-device parameter cards.
 fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
-    // Two sliders beside an effect's name, sharing what the name leaves.
-    let slider = ((width - 58.0 - 26.0) * 0.5).clamp(40.0, 70.0);
     let id = clip.id;
-    heading(ui, "EFFECTS   click to add or remove");
+    heading(ui, "DEVICE CHAIN   click to toggle FX");
+
+    // Compact wrapped toggle chips for all 9 effects.
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
         for kind in EFFECTS {
             let slot = clip.effects.iter().position(|slot| slot.kind == kind);
-            if widgets::chip(ui, &format!("{kind:?}"), slot.is_some()).clicked() {
+            let is_mosh = kind == EffectKind::Mosh;
+            if fx_chip(ui, &format!("{kind:?}"), slot.is_some(), is_mosh).clicked() {
                 out.push(match slot {
                     Some(index) => Command::RemoveEffect { clip: id, index },
                     None => Command::AddEffect { clip: id, kind },
@@ -599,60 +823,237 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
         }
     });
     ui.add_space(2.0);
+
+    // Framed Ableton device cards for active effects.
     egui::ScrollArea::vertical()
         .id_salt("effects_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if clip.effects.is_empty() {
-                ui.add(egui::Label::new(
-                    egui::RichText::new("no effects on this clip")
-                        .font(theme::small())
-                        .color(theme::FAINT),
-                ));
+                let empty = Rect::from_min_size(ui.cursor().min, Vec2::new((width - 8.0).max(80.0), 42.0));
+                let _ = ui.allocate_rect(empty, Sense::hover());
+                ui.painter().rect_filled(empty, 4.0, theme::SLOT);
+                ui.painter()
+                    .rect_stroke(empty, 4.0, theme::line(), StrokeKind::Inside);
+                ui.painter().text(
+                    empty.center(),
+                    Align2::CENTER_CENTER,
+                    "No FX active — click a chip or FX tab",
+                    theme::small(),
+                    theme::FAINT,
+                );
+                return;
             }
+            let card_w = (width - 10.0).max(120.0);
             for (index, slot) in clip.effects.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().slider_width = slider;
-                    let (name, _) = ui.allocate_exact_size(Vec2::new(58.0, 22.0), Sense::hover());
-                    widgets::clipped_text(
-                        ui.painter(),
-                        name,
-                        Align2::LEFT_CENTER,
-                        &format!("{:?}", slot.kind),
-                        theme::body(),
-                        theme::TEXT,
-                    );
-                    let (mut amount, mut param) = (slot.amount, slot.param);
-                    let a = ui
-                        .add(egui::Slider::new(&mut amount, 0.0..=1.0).show_value(false))
-                        .on_hover_text("amount");
-                    let param_tip = if slot.kind == EffectKind::Mosh {
-                        "bloom: freeze and stretch motion vectors at the end of each bar (0 = off)"
-                    } else {
-                        "the effect's own parameter"
-                    };
-                    let b = ui
-                        .add(egui::Slider::new(&mut param, 0.0..=1.0).show_value(false))
-                        .on_hover_text(param_tip);
-                    if a.changed() || b.changed() {
-                        out.push(Command::SetEffect {
-                            clip: id,
-                            index,
-                            amount,
-                            param,
-                        });
-                    }
-                });
+                let is_mosh = slot.kind == EffectKind::Mosh;
+                let (accent, accent_dim) = if is_mosh {
+                    (theme::AMBER, theme::AMBER_DIM)
+                } else {
+                    (theme::PURPLE, theme::PURPLE_DIM)
+                };
+                let card_h = 54.0;
+                let (card_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+                ui.painter().rect_filled(card_rect, 4.0, theme::SLOT);
+
+                // Device header strip.
+                let hdr = Rect::from_min_size(card_rect.min, Vec2::new(card_w, 18.0));
+                ui.painter().rect_filled(
+                    hdr,
+                    egui::CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
+                    accent_dim,
+                );
+                // Left color accent bar.
+                ui.painter().rect_filled(
+                    Rect::from_min_size(hdr.min, Vec2::new(3.0, hdr.height())),
+                    0.0,
+                    accent,
+                );
+                ui.painter().text(
+                    Pos2::new(hdr.left() + 8.0, hdr.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{:?}", slot.kind),
+                    theme::small(),
+                    theme::TEXT,
+                );
+
+                // Remove button (`x`) on header right.
+                let rm_rect = Rect::from_min_size(
+                    Pos2::new(hdr.right() - 18.0, hdr.top() + 1.0),
+                    Vec2::new(16.0, 16.0),
+                );
+                let rm = ui
+                    .interact(rm_rect, ui.scope_id().with(("fx_rm", id, index)), Sense::click())
+                    .on_hover_text("remove effect from chain");
+                ui.painter().text(
+                    rm_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "x",
+                    theme::small(),
+                    if rm.hovered() { theme::DANGER } else { theme::DIM },
+                );
+                if rm.clicked() {
+                    out.push(Command::RemoveEffect { clip: id, index });
+                }
+
+                // Body: two side-by-side painted bars (`Amount` and `Bloom`/`Param`).
+                let body_y = hdr.bottom() + 6.0;
+                let pad = 6.0;
+                let bar_gap = 6.0;
+                let bar_w = ((card_w - pad * 2.0 - bar_gap) * 0.5).max(40.0);
+                let bar_h = 22.0;
+
+                let amt_rect = Rect::from_min_size(Pos2::new(card_rect.left() + pad, body_y), Vec2::new(bar_w, bar_h));
+                let prm_rect = Rect::from_min_size(Pos2::new(amt_rect.right() + bar_gap, body_y), Vec2::new(bar_w, bar_h));
+
+                let mut amount = slot.amount;
+                let mut param = slot.param;
+                let mut changed = false;
+
+                if let Some(v) = value_bar(
+                    ui,
+                    amt_rect,
+                    ("fx_amt", id, index),
+                    "Amt",
+                    amount,
+                    accent_dim,
+                    accent,
+                    "wet/dry effect intensity",
+                ) {
+                    amount = v;
+                    changed = true;
+                }
+                let (param_label, param_tip) = if is_mosh {
+                    (
+                        "Bloom",
+                        "freeze and stretch motion vectors at the end of each bar (0 = off)",
+                    )
+                } else {
+                    ("Param", "secondary device parameter")
+                };
+                if let Some(v) = value_bar(
+                    ui,
+                    prm_rect,
+                    ("fx_prm", id, index),
+                    param_label,
+                    param,
+                    if is_mosh { theme::AMBER_DIM } else { theme::RAISED },
+                    if is_mosh { theme::AMBER } else { theme::TEXT },
+                    param_tip,
+                ) {
+                    param = v;
+                    changed = true;
+                }
+
+                if changed {
+                    out.push(Command::SetEffect {
+                        clip: id,
+                        index,
+                        amount,
+                        param,
+                    });
+                }
+
+                ui.painter()
+                    .rect_stroke(card_rect, 4.0, theme::line(), StrokeKind::Inside);
+                ui.add_space(4.0);
             }
         });
 }
 
+/// Compact effect toggle chip with Mosh amber / FX purple color coding.
+fn fx_chip(ui: &mut egui::Ui, label: &str, on: bool, is_mosh: bool) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::small(), theme::TEXT);
+    let size = Vec2::new(galley.size().x + 12.0, 19.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (accent, accent_dim) = if is_mosh {
+        (theme::AMBER, theme::AMBER_DIM)
+    } else {
+        (theme::PURPLE, theme::PURPLE_DIM)
+    };
+    let fill = if on {
+        accent_dim
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::RAISED
+    };
+    ui.painter().rect_filled(rect, 9.5, fill);
+    if on {
+        ui.painter().rect_stroke(
+            rect,
+            9.5,
+            Stroke::new(1.0, accent),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::small(),
+        if on { theme::TEXT } else { theme::DIM },
+    );
+    response
+}
+
 /// How the clip comes in, and what happens after it.
-fn last_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
+fn last_column(
+    ui: &mut egui::Ui,
+    model: &EditorModel,
+    clip: &Clip,
+    width: f32,
+    out: &mut Vec<Command>,
+) {
     let id = clip.id;
-    heading(ui, "TRANSITION IN");
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width - 6.0, 24.0), Sense::hover());
+    let session = &model.project().session;
+    let following_default = session.use_default_transition && !clip.custom_transition;
+    let effective = if following_default {
+        session.default_transition
+    } else {
+        clip.transition_in
+    };
+
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width - 6.0, 16.0), Sense::hover());
+    caption(ui.painter(), Pos2::new(hdr_rect.left(), hdr_rect.top() + 2.0), "TRANSITION IN");
+    if following_default {
+        let pill = Rect::from_min_size(
+            Pos2::new(hdr_rect.right() - 48.0, hdr_rect.top()),
+            Vec2::new(48.0, 15.0),
+        );
+        ui.painter().rect_filled(pill, 3.0, theme::PURPLE_DIM);
+        ui.painter().text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            "Default",
+            egui::FontId::proportional(9.5),
+            theme::TEXT,
+        );
+        ui.interact(pill, ui.scope_id().with("clip_tr_default_badge"), Sense::hover())
+            .on_hover_text(
+                "Inheriting show default transition (set in Output Monitor or Master tab).\nClick any type or drag beats below to override for this clip.",
+            );
+    } else if session.use_default_transition {
+        let reset_rect = Rect::from_min_size(
+            Pos2::new(hdr_rect.right() - 48.0, hdr_rect.top()),
+            Vec2::new(48.0, 15.0),
+        );
+        if widgets::flat_button(ui, reset_rect, "clip_tr_reset", "Default", false)
+            .on_hover_text("Clear this clip's custom override and follow the show default transition")
+            .clicked()
+        {
+            out.push(Command::UseDefaultTransition { clip: id });
+        }
+    }
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width - 6.0, 22.0), Sense::hover());
     let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
     if let Some(index) = widgets::segmented(
         ui,
@@ -661,22 +1062,30 @@ fn last_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command
         &labels,
         TRANSITIONS
             .iter()
-            .position(|(kind, _)| *kind == clip.transition_in.kind),
+            .position(|(kind, _)| *kind == effective.kind),
         &[
-            "cut straight in",
-            "crossfade from the clip before",
-            "datamosh from the clip before",
-            "melt from the clip before",
-            "strobe in (flashes are at least 400 ms apart)",
+            "override this clip: cut straight in",
+            "override this clip: crossfade from the clip before",
+            "override this clip: datamosh from the clip before",
+            "override this clip: melt from the clip before",
+            "override this clip: strobe in (flashes are at least 400 ms apart)",
         ],
     ) {
+        let kind = TRANSITIONS[index].0;
+        let beats = if kind == TransitionKind::Cut {
+            0.0
+        } else if effective.beats <= 0.0 {
+            2.0
+        } else {
+            effective.beats
+        };
         out.push(Command::SetTransition {
             clip: id,
-            kind: TRANSITIONS[index].0,
-            beats: clip.transition_in.beats,
+            kind,
+            beats,
         });
     }
-    let mut beats = clip.transition_in.beats;
+    let mut beats = effective.beats;
     if ui
         .add(
             egui::DragValue::new(&mut beats)
@@ -689,13 +1098,13 @@ fn last_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command
     {
         out.push(Command::SetTransition {
             clip: id,
-            kind: clip.transition_in.kind,
+            kind: effective.kind,
             beats,
         });
     }
 
     ui.add_space(6.0);
-    heading(ui, "FOLLOW ACTION   Session and Autopilot");
+    heading(ui, "FOLLOW ACTION");
     let current = FOLLOWS
         .iter()
         .find(|(action, _, _)| *action == clip.follow)
@@ -703,7 +1112,7 @@ fn last_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         egui::ComboBox::from_id_salt("follow")
-            .width(86.0)
+            .width(84.0)
             .selected_text(current)
             .show_ui(ui, |ui| {
                 for (action, name, about) in FOLLOWS {
@@ -740,10 +1149,740 @@ fn last_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command
     });
     let mut react = clip.react_to_events;
     if ui
-        .checkbox(&mut react, "also on a drop or a level up")
+        .checkbox(&mut react, "also on a drop or level up")
         .on_hover_text("fire the follow action on the next downbeat after a drop or a level up")
         .changed()
     {
         out.push(Command::SetReactToEvents { clip: id, on: react });
     }
+}
+
+/// Context tab 2: Layer properties, Blend/Kind, Opacity, and live Bypass/Solo mix controls.
+fn draw_layer_tab(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    let project = model.project();
+    let layers = &project.session.layers;
+    if layers.is_empty() {
+        return;
+    }
+    let idx = state.selected_layer.min(layers.len() - 1);
+    let layer = &layers[idx];
+    let status = model.status();
+
+    egui::ScrollArea::horizontal()
+        .id_salt("detail_layer_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+
+                // Column 1: Layer switcher + Kind + Blend
+                column(ui, 260.0, height, |ui| {
+                    heading(ui, "SELECT LAYER");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (i, l) in layers.iter().enumerate() {
+                            let selected = i == idx;
+                            let accent = theme::kind_color(l.kind);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                theme::RADIUS,
+                                if selected {
+                                    theme::RAISED
+                                } else if resp.hovered() {
+                                    theme::HOVER
+                                } else {
+                                    theme::SLOT
+                                },
+                            );
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    theme::RADIUS,
+                                    Stroke::new(1.5, accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            ui.painter().circle_filled(
+                                Pos2::new(r.left() + 8.0, r.center().y),
+                                3.0,
+                                accent,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.left() + 16.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("L{}", i + 1),
+                                theme::small(),
+                                if selected { theme::TEXT } else { theme::DIM },
+                            );
+                            if resp.clicked() {
+                                state.selected_layer = i;
+                            }
+                        }
+                        if layers.len() < MAX_LAYERS {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                theme::RADIUS,
+                                if resp.hovered() { theme::HOVER } else { theme::RAISED },
+                            );
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "+",
+                                theme::body(),
+                                theme::TEXT,
+                            );
+                            if resp.on_hover_text("add a new compositing layer").clicked() {
+                                out.push(Command::AddLayer);
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    heading(ui, "LAYER KIND");
+                    let (kind_rect, _) = ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
+                    let kind_labels: Vec<&str> = LAYER_KINDS.iter().map(|(_, n)| *n).collect();
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        kind_rect,
+                        "layer_tab_kind",
+                        &kind_labels,
+                        LAYER_KINDS.iter().position(|(k, _)| *k == layer.kind),
+                        &[
+                            "procedural shader visualizer",
+                            "video, camera, or text overlay",
+                            "post-processing adjustment layer",
+                            "luminance mask for layers beneath",
+                        ],
+                    ) {
+                        out.push(Command::SetLayerKind {
+                            layer: idx,
+                            kind: LAYER_KINDS[i].0,
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    heading(ui, "BLEND MODE");
+                    let (blend_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
+                    let blend_labels: Vec<&str> = LAYER_BLENDS.iter().map(|(_, n)| *n).collect();
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        blend_rect,
+                        "layer_tab_blend",
+                        &blend_labels,
+                        LAYER_BLENDS.iter().position(|(b, _)| *b == layer.blend),
+                        &[
+                            "alpha composite",
+                            "additive glow",
+                            "soft screen blend",
+                            "multiply darken",
+                            "black becomes transparent",
+                        ],
+                    ) {
+                        out.push(Command::SetLayerBlend {
+                            layer: idx,
+                            blend: LAYER_BLENDS[i].0,
+                        });
+                    }
+                });
+
+                // Column 2: Layer Opacity + Live Bypass/Solo + Transport
+                column(ui, 260.0, height, |ui| {
+                    heading(ui, "LEVEL & PERFORMANCE MIX");
+                    let (op_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(248.0, 24.0), Sense::hover());
+                    let accent = theme::kind_color(layer.kind);
+                    if let Some(opacity) = value_bar(
+                        ui,
+                        op_rect,
+                        ("layer_tab_op", idx),
+                        "Layer Opacity",
+                        layer.opacity,
+                        theme::dimmed(accent, 0.35),
+                        accent,
+                        "layer compositing opacity",
+                    ) {
+                        out.push(Command::SetLayerOpacity {
+                            layer: idx,
+                            opacity,
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    let bypassed = state.layer_mix.is_bypassed(idx);
+                    let soloed = state.layer_mix.is_soloed(idx);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (b_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            b_rect,
+                            ("layer_tab_bypass", idx),
+                            if bypassed { "Bypassed (ON)" } else { "Bypass" },
+                            bypassed,
+                            theme::AMBER,
+                            theme::ON_ACCENT,
+                            "mute this layer immediately in the compositor without stopping playback",
+                        ) {
+                            state.layer_mix.toggle_bypass(idx);
+                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                        }
+                        let (s_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            s_rect,
+                            ("layer_tab_solo", idx),
+                            if soloed { "Soloed (ON)" } else { "Solo" },
+                            soloed,
+                            theme::ACCENT,
+                            theme::ON_ACCENT,
+                            "isolate this layer on the stage output",
+                        ) {
+                            state.layer_mix.toggle_solo(idx);
+                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (stop_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
+                        if widgets::flat_button(
+                            ui,
+                            stop_rect,
+                            ("layer_tab_stop", idx),
+                            "Stop Layer",
+                            false,
+                        )
+                        .on_hover_text("stop clip playback on this layer at launch quantize")
+                        .clicked()
+                        {
+                            out.push(Command::StopLayer(idx));
+                        }
+                        if layers.len() > 1 {
+                            let (rm_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
+                            if widgets::flat_button(
+                                ui,
+                                rm_rect,
+                                ("layer_tab_remove", idx),
+                                "Remove Layer",
+                                false,
+                            )
+                            .on_hover_text("delete this layer from the project")
+                            .clicked()
+                            {
+                                out.push(Command::RemoveLayer(idx));
+                            }
+                        }
+                    });
+                });
+
+                // Column 3: Live Layer Status
+                column(ui, 240.0, height, |ui| {
+                    heading(ui, "LIVE LAYER STATUS");
+                    let playing = status.playing.get(idx).copied().flatten();
+                    let queued_scene = status.queued.get(idx).copied().flatten();
+                    let playing_name = playing
+                        .and_then(|id| model.clip(id))
+                        .map_or("— (stopped)", |c| c.name.as_str());
+                    let queued_name = queued_scene
+                        .and_then(|scene| project.session.scenes.get(usize::from(scene)))
+                        .and_then(|row| row.cells.get(idx).copied().flatten())
+                        .and_then(|id| model.clip(id))
+                        .map_or("—", |c| c.name.as_str());
+
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(230.0, 74.0), Sense::hover());
+                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
+                    ui.painter()
+                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
+                        Align2::LEFT_CENTER,
+                        format!("Playing: {playing_name}"),
+                        theme::body(),
+                        theme::TEXT,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
+                        Align2::LEFT_CENTER,
+                        format!("Queued:  {queued_name}"),
+                        theme::small(),
+                        theme::DIM,
+                    );
+                    let mix_note = if state.layer_mix.is_bypassed(idx) {
+                        "Muted by Bypass"
+                    } else if state.layer_mix.has_solo() && !state.layer_mix.is_soloed(idx) {
+                        "Dimmed (another layer is soloed)"
+                    } else if state.layer_mix.is_soloed(idx) {
+                        "Solo active"
+                    } else {
+                        "Active in program mix"
+                    };
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 58.0),
+                        Align2::LEFT_CENTER,
+                        mix_note,
+                        theme::small(),
+                        theme::ACCENT,
+                    );
+
+                    if let Some(clip_id) = playing {
+                        ui.add_space(4.0);
+                        let (btn, _) =
+                            ui.allocate_exact_size(Vec2::new(150.0, 24.0), Sense::hover());
+                        if widgets::flat_button(ui, btn, "inspect_playing_clip", "Inspect Playing Clip", false)
+                            .clicked()
+                        {
+                            out.push(Command::SelectClip(Some(clip_id)));
+                            state.detail_tab = DetailTab::Clip;
+                        }
+                    }
+                });
+            });
+        });
+}
+
+/// Context tab 3: Master Output Mix + Resolume Stage Routing + Show summary.
+fn draw_master_tab(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    let status = model.status();
+    let project = model.project();
+
+    egui::ScrollArea::horizontal()
+        .id_salt("detail_master_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+
+                // Column 1: Master Mix controls
+                column(ui, 268.0, height, |ui| {
+                    heading(ui, "MASTER OUTPUT MIX");
+                    let mut changed = false;
+                    let (op_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 24.0), Sense::hover());
+                    if let Some(opacity) = value_bar(
+                        ui,
+                        op_rect,
+                        "master_tab_opacity",
+                        "Master Opacity",
+                        state.master.opacity,
+                        if state.master.blackout {
+                            theme::DANGER_DIM
+                        } else {
+                            theme::ACCENT_DIM
+                        },
+                        if state.master.blackout {
+                            theme::DANGER
+                        } else {
+                            theme::ACCENT
+                        },
+                        "master output dimmer applied after compositing",
+                    ) {
+                        state.master.opacity = opacity;
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (bo_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(126.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            bo_rect,
+                            "master_tab_bo",
+                            "Blackout (Shift+B)",
+                            state.master.blackout,
+                            theme::DANGER,
+                            theme::ON_ACCENT,
+                            "instant fade to black on stage and monitor",
+                        ) {
+                            state.master.blackout = !state.master.blackout;
+                            changed = true;
+                        }
+                        let (h_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(126.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            h_rect,
+                            "master_tab_hold",
+                            "Hold (Shift+H)",
+                            state.master.hold,
+                            theme::AMBER,
+                            theme::ON_ACCENT,
+                            "freeze current frame on output",
+                        ) {
+                            state.master.hold = !state.master.hold;
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    heading(ui, "MONITOR SOURCE");
+                    let (src_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 24.0), Sense::hover());
+                    let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        src_rect,
+                        "master_tab_monitor_src",
+                        &["Program Output", "Selected Clip"],
+                        sources
+                            .iter()
+                            .position(|s| *s == state.master.monitor_source),
+                        &[
+                            "show final composited program",
+                            "isolate the selected clip's layer in the internal monitor",
+                        ],
+                    ) {
+                        state.master.monitor_source = sources[i];
+                        changed = true;
+                    }
+
+                    if changed {
+                        state.actions.push(UiAction::SetMasterMix(state.master));
+                    }
+                });
+
+                // Column 2: Resolume-style Default Transition (scene/clip auto-transition)
+                column(ui, 248.0, height, |ui| {
+                    heading(ui, "DEFAULT TRANSITION");
+                    let def = project.session.default_transition;
+                    let tr_w = 240.0;
+                    let (kind_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 24.0), Sense::hover());
+                    let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
+                    if let Some(index) = widgets::segmented(
+                        ui,
+                        kind_rect,
+                        "master_default_transition_kind",
+                        &labels,
+                        TRANSITIONS.iter().position(|(kind, _)| *kind == def.kind),
+                        &[
+                            "default transition: instant hard cut between scenes/clips",
+                            "default transition: smooth crossfade between scenes/clips",
+                            "default transition: datamosh displacement between scenes/clips",
+                            "default transition: liquid melt between scenes/clips",
+                            "default transition: strobe flash between scenes/clips",
+                        ],
+                    ) {
+                        let kind = TRANSITIONS[index].0;
+                        let beats = if kind == TransitionKind::Cut {
+                            0.0
+                        } else if def.beats <= 0.0 {
+                            2.0
+                        } else {
+                            def.beats
+                        };
+                        out.push(Command::SetDefaultTransition { kind, beats });
+                    }
+
+                    ui.add_space(4.0);
+                    let (time_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
+                    if let Some(beats) = crate::editor::ui::monitor::transition_time_fader(
+                        ui,
+                        time_rect,
+                        "master_default_transition_time",
+                        def.beats,
+                        def.kind == TransitionKind::Cut,
+                    ) {
+                        let kind = if beats > 0.0 && def.kind == TransitionKind::Cut {
+                            TransitionKind::Crossfade
+                        } else {
+                            def.kind
+                        };
+                        out.push(Command::SetDefaultTransition { kind, beats });
+                    }
+
+                    ui.add_space(4.0);
+                    let presets: [(f32, &str); 5] = [
+                        (0.5, "0.5b"),
+                        (1.0, "1b"),
+                        (2.0, "2b"),
+                        (4.0, "4b"),
+                        (8.0, "8b"),
+                    ];
+                    let (preset_row, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
+                    let gap = 4.0;
+                    let chip_w = (tr_w - gap * (presets.len() as f32 - 1.0)) / presets.len() as f32;
+                    for (i, (beats, label)) in presets.iter().enumerate() {
+                        let chip = Rect::from_min_size(
+                            Pos2::new(preset_row.left() + i as f32 * (chip_w + gap), preset_row.top()),
+                            Vec2::new(chip_w, 22.0),
+                        );
+                        let active = def.kind != TransitionKind::Cut
+                            && (def.beats - *beats).abs() < 0.05;
+                        if widgets::flat_button(
+                            ui,
+                            chip,
+                            ("master_tr_preset", i),
+                            label,
+                            active,
+                        )
+                        .on_hover_text(format!("Set default transition duration to {beats} beats"))
+                        .clicked()
+                        {
+                            let kind = if def.kind == TransitionKind::Cut {
+                                TransitionKind::Crossfade
+                            } else {
+                                def.kind
+                            };
+                            out.push(Command::SetDefaultTransition {
+                                kind,
+                                beats: *beats,
+                            });
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Applies to all scenes & clips unless overridden in the Clip tab.",
+                        )
+                        .font(theme::small())
+                        .color(theme::FAINT),
+                    );
+                });
+
+                // Column 3: Stage Output Routing (Resolume targets)
+                column(ui, 268.0, height, |ui| {
+                    heading(ui, "STAGE OUTPUT ROUTING");
+                    let mode = state.stage.output_mode;
+                    let btn_w = 260.0;
+
+                    let (off_rect, _) = ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
+                    if widgets::flat_button(
+                        ui,
+                        off_rect,
+                        "route_off",
+                        "Off  (Internal Monitor Only)",
+                        mode == OutputMode::Off,
+                    )
+                    .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
+                    }
+
+                    let win_mode = OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    };
+                    let (win_rect, _) = ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
+                    if widgets::flat_button(
+                        ui,
+                        win_rect,
+                        "route_win",
+                        "Windowed Stage  (1280x720)",
+                        matches!(mode, OutputMode::Windowed { .. }),
+                    )
+                    .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(win_mode));
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("master_displays_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for display in &state.stage.displays {
+                                let target = OutputMode::Fullscreen {
+                                    monitor_index: display.index,
+                                };
+                                let tag = if display.primary { " · Primary" } else { "" };
+                                let label = format!(
+                                    "Display {} — {}x{}{tag}",
+                                    display.index + 1,
+                                    display.width,
+                                    display.height
+                                );
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::new(btn_w - 6.0, 24.0), Sense::hover());
+                                if widgets::flat_button(
+                                    ui,
+                                    r,
+                                    ("route_disp", display.index),
+                                    &label,
+                                    mode == target,
+                                )
+                                .clicked()
+                                {
+                                    state.actions.push(UiAction::SetOutputMode(target));
+                                }
+                            }
+                        });
+                });
+
+                // Column 4: Engine & Show Summary
+                column(ui, 218.0, height, |ui| {
+                    heading(ui, "ENGINE & SHOW");
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(210.0, 82.0), Sense::hover());
+                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
+                    ui.painter()
+                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
+                        Align2::LEFT_CENTER,
+                        format!("Mode: {:?}  ·  {:.1} BPM", project.mode, status.tempo_bpm),
+                        theme::body(),
+                        theme::TEXT,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "Intensity L{}  ·  GPU {:.1} ms",
+                            status.level.clamp(1, 4),
+                            status.gpu_ms
+                        ),
+                        theme::small(),
+                        theme::DIM,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 60.0),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "Layers: {}  ·  Clips: {}",
+                            project.session.layers.len(),
+                            project.clips.len()
+                        ),
+                        theme::small(),
+                        theme::FAINT,
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (lock_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(100.0, 24.0), Sense::hover());
+                        if widgets::flat_button(
+                            ui,
+                            lock_rect,
+                            "master_lock",
+                            if status.locked { "Unlock (L)" } else { "Lock (L)" },
+                            status.locked,
+                        )
+                        .clicked()
+                        {
+                            out.push(Command::Lock(!status.locked));
+                        }
+                        let (bta_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(102.0, 24.0), Sense::hover());
+                        if widgets::flat_button(ui, bta_rect, "master_bta", "Back to Arr", false)
+                            .clicked()
+                        {
+                            out.push(Command::BackToArrangement);
+                        }
+                    });
+                });
+            });
+        });
+}
+
+/// Horizontal studio value bar with label on the left and percentage readout on the right.
+#[allow(clippy::too_many_arguments)]
+fn value_bar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    value: f32,
+    fill_color: Color32,
+    edge_color: Color32,
+    tip: &str,
+) -> Option<f32> {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
+        .on_hover_text(tip);
+    let painter = ui.painter();
+    let v = value.clamp(0.0, 1.0);
+    painter.rect_filled(rect, 3.0, theme::BG);
+    let fill_w = (rect.width() * v).round();
+    if fill_w > 0.5 {
+        let filled = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(filled, 3.0, fill_color);
+        painter.vline(filled.right(), rect.y_range(), Stroke::new(1.5, edge_color));
+    }
+    painter.rect_stroke(
+        rect,
+        3.0,
+        if response.hovered() || response.dragged() {
+            Stroke::new(1.0, edge_color)
+        } else {
+            theme::line()
+        },
+        StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::small(),
+        theme::TEXT,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 6.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{}%", (v * 100.0).round() as u32),
+        theme::small(),
+        theme::DIM,
+    );
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        return Some(((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    active: bool,
+    active_bg: Color32,
+    active_fg: Color32,
+    tip: &str,
+) -> bool {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_text(tip);
+    let fill = if active {
+        active_bg
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::RAISED
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::small(),
+        if active { active_fg } else { theme::TEXT },
+    );
+    response.clicked()
 }

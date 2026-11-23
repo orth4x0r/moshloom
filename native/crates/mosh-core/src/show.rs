@@ -95,6 +95,9 @@ pub struct Clip {
     pub pulse_depth: [f32; 4],
     pub effects: Vec<EffectSlot>,
     pub transition_in: Transition,
+    /// When `true`, this clip's `transition_in` overrides `SessionGrid::default_transition`.
+    #[serde(default)]
+    pub custom_transition: bool,
     pub follow: FollowAction,
     pub follow_after_bars: u16,
     /// Fire the follow action on LEVEL_UP / DROP at the next downbeat.
@@ -157,6 +160,12 @@ pub struct SessionGrid {
     pub layers: Vec<Layer>,
     pub scenes: Vec<SceneRow>,
     pub quantize: LaunchQuantize,
+    /// Show-level Resolume-style default transition used between scenes and clips.
+    #[serde(default)]
+    pub default_transition: Transition,
+    /// When `true`, clips without `custom_transition` inherit `default_transition`.
+    #[serde(default)]
+    pub use_default_transition: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]

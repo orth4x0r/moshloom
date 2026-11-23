@@ -160,6 +160,7 @@ fn clip_project() -> Project {
                 cells: vec![Some(7)],
             }],
             quantize: LaunchQuantize::Bar,
+            ..SessionGrid::default()
         },
         ..Project::default()
     }

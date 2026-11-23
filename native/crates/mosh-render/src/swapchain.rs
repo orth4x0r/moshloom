@@ -439,6 +439,18 @@ impl Stage {
         recorder: crate::pipeline::FrameRecorder<'_>,
         capture: Option<(&LayerTarget, u64)>,
     ) -> PresentResult {
+        self.present_with_sources(recorder, capture, None)
+    }
+
+    /// Like [`Self::present_with_capture`], with an optional `preview_source` layer target to tap
+    /// into the preview readback instead of the composited program output (for the monitor's
+    /// Selected Clip mode).
+    pub fn present_with_sources(
+        &mut self,
+        recorder: crate::pipeline::FrameRecorder<'_>,
+        capture: Option<(&LayerTarget, u64)>,
+        preview_source: Option<&LayerTarget>,
+    ) -> PresentResult {
         let gpu = recorder.gpu();
         let layers: Vec<(&LayerTarget, BlendMode, f32)> = recorder.layers().to_vec();
         let ticket = recorder.submit();
@@ -471,7 +483,7 @@ impl Stage {
             }
         };
 
-        if let Err(error) = self.present_image(image_index, &layers, capture) {
+        if let Err(error) = self.present_image(image_index, &layers, capture, preview_source) {
             self.last_error = Some(error.to_string());
         }
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
@@ -711,6 +723,7 @@ impl Stage {
         image_index: u32,
         layers: &[(&LayerTarget, BlendMode, f32)],
         capture: Option<(&LayerTarget, u64)>,
+        preview_source: Option<&LayerTarget>,
     ) -> Result<(), RenderError> {
         let transfer_src = self
             .swapchain
@@ -788,14 +801,27 @@ impl Stage {
         }
 
         // The control window's pictures ride in this submission: a thumbnail's layer target,
-        // and the presented image itself on its way to the present layout.
+        // and the presented image (or a selected layer target) on its way to the present layout.
         if let (Some(readback), Some((target, tag))) = (self.capture.as_mut(), capture) {
             readback.record(self.cmd, crate::readback::target_source(target), tag);
             target.set_front_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
-        let wants_preview = std::mem::take(&mut self.preview_requested) && transfer_src;
-        match self.preview.as_mut() {
-            Some(readback) if wants_preview => {
+        let wants_preview = std::mem::take(&mut self.preview_requested);
+        let to_present = Barrier {
+            old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+            src_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            src_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            dst_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            dst_access: vk::AccessFlags::empty(),
+        };
+        match (self.preview.as_mut(), wants_preview, preview_source) {
+            (Some(readback), true, Some(override_target)) => {
+                readback.record(self.cmd, crate::readback::target_source(override_target), 0);
+                override_target.set_front_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                cmd_barrier(&self.device, self.cmd, image, to_present);
+            }
+            (Some(readback), true, None) if transfer_src => {
                 let source = crate::readback::ReadbackSource {
                     image,
                     extent,
@@ -820,19 +846,7 @@ impl Stage {
                 };
                 readback.record(self.cmd, source, 0);
             }
-            _ => cmd_barrier(
-                &self.device,
-                self.cmd,
-                image,
-                Barrier {
-                    old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-                    src_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    src_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    dst_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    dst_access: vk::AccessFlags::empty(),
-                },
-            ),
+            _ => cmd_barrier(&self.device, self.cmd, image, to_present),
         }
         unsafe {
             self.device.end_command_buffer(self.cmd)?;

@@ -1,0 +1,709 @@
+//! Top-right attached Output Monitor dock: always-on internal stage preview, master output
+//! controls (Program/Clip source, Blackout, Hold, Master Opacity), stage routing card, and
+//! live 24-band Mel audio reactivity spectrum.
+//!
+//! Automatically docks on windows at least [`MIN_WINDOW_WIDTH`] points wide (1280px+ laptops and
+//! studio monitors) and collapses cleanly on narrow split-screen windows so the Session grid keeps
+//! all four default layers visible without horizontal scroll.
+
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use mosh_core::TransitionKind;
+
+use crate::editor::model::{Command, EditorModel};
+use crate::editor::theme;
+use crate::editor::ui::widgets::{self, caption, clipped_text};
+use crate::editor::ui::{EditorUi, UiAction};
+use crate::monitor::{MonitorSource, OutputMode};
+use crate::preview::fit;
+
+/// Width of the docked Output Monitor panel.
+pub const WIDTH: f32 = 268.0;
+/// Minimum control-window width before the Output Monitor auto-docks on the right.
+pub const MIN_WINDOW_WIDTH: f32 = 1020.0;
+
+const TRANSITIONS: [(TransitionKind, &str); 5] = [
+    (TransitionKind::Cut, "Cut"),
+    (TransitionKind::Crossfade, "Fade"),
+    (TransitionKind::Datamosh, "Mosh"),
+    (TransitionKind::Melt, "Melt"),
+    (TransitionKind::Strobe, "Strobe"),
+];
+
+/// Maximum beat duration represented on the Resolume-style transition time fader.
+pub const MAX_TRANSITION_BEATS: f32 = 16.0;
+
+/// Effective width reserved by the Output Monitor dock for a window of `window_width`.
+pub fn dock_width(window_width: f32, open: bool) -> f32 {
+    if open && window_width >= MIN_WINDOW_WIDTH {
+        WIDTH
+    } else {
+        0.0
+    }
+}
+
+pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    let outer = ui.max_rect();
+    ui.painter().vline(outer.left(), outer.y_range(), theme::line());
+
+    let avail_h = outer.height().max(120.0);
+    let avail_w = outer.width().max(100.0);
+    let pad = 10.0;
+    let inner_w = (avail_w - pad * 2.0).max(80.0);
+    let max_vp_h = (avail_h * 0.42).clamp(96.0, 260.0);
+    let vp_h = (inner_w * 9.0 / 16.0).round().min(max_vp_h);
+
+    // Compute total natural height: if the dock has room, the audio spectrum absorbs spare space;
+    // if the window is short or detail was dragged tall, the scroll area prevents any clipping.
+    let fixed_h = 8.0 + 24.0 + (vp_h + 6.0) + 28.0 + 26.0 + 64.0 + 54.0 + 8.0;
+    let audio_h = (avail_h - fixed_h).clamp(84.0, 140.0);
+    let total_h = (fixed_h + audio_h).max(avail_h);
+
+    egui::ScrollArea::vertical()
+        .id_salt("monitor_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+            let painter = ui.painter().clone();
+            let status = *model.status();
+            let mut y = rect.top() + 8.0;
+            let inner_left = rect.left() + pad;
+
+            // 1. Header: title, live GPU ms readout, close button.
+            let header_h = 18.0;
+            caption(&painter, Pos2::new(inner_left, y + 2.0), "OUTPUT MONITOR");
+            let close_rect = Rect::from_min_size(
+                Pos2::new(inner_left + inner_w - 18.0, y),
+                Vec2::new(18.0, 18.0),
+            );
+            if widgets::flat_button(ui, close_rect, "close_monitor", "x", false)
+                .on_hover_text("hide Output Monitor dock")
+                .clicked()
+            {
+                out.push(Command::SetMonitor(false));
+            }
+            let perf = format!("GPU {:.1}ms", status.gpu_ms);
+            painter.text(
+                Pos2::new(close_rect.left() - 8.0, y + 9.0),
+                Align2::RIGHT_CENTER,
+                perf,
+                theme::small(),
+                theme::FAINT,
+            );
+            y += header_h + 6.0;
+
+            // 2. 16:9 Live Preview Viewport (grows smoothly when monitor dock is widened).
+            let vp = Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, vp_h));
+            let on = state.preview_enabled();
+            let vp_resp = ui
+                .interact(vp, ui.scope_id().with("monitor_viewport"), Sense::click())
+                .on_hover_text(if on {
+                    "live internal output monitor (click or P to pause preview)"
+                } else {
+                    "preview paused (click or P to resume)"
+                });
+            painter.rect_filled(vp, 4.0, Color32::from_rgb(8, 9, 12));
+            match state.preview.as_ref() {
+                Some((texture, aspect)) if on => {
+                    let (dx, dy, width, height) = fit(*aspect, (vp.width(), vp.height()));
+                    let picture = Rect::from_min_size(
+                        vp.min + Vec2::new(dx, dy),
+                        Vec2::new(width, height),
+                    );
+                    painter.image(
+                        texture.id(),
+                        picture,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                _ => {
+                    let mid_x = vp.center().x;
+                    let mid_y = vp.center().y;
+                    painter.vline(
+                        mid_x,
+                        vp.y_range(),
+                        Stroke::new(1.0, Color32::from_rgb(20, 22, 28)),
+                    );
+                    painter.hline(
+                        vp.x_range(),
+                        mid_y,
+                        Stroke::new(1.0, Color32::from_rgb(20, 22, 28)),
+                    );
+                    painter.text(
+                        vp.center(),
+                        Align2::CENTER_CENTER,
+                        if on { "OFFSCREEN LIVE" } else { "PREVIEW PAUSED (P)" },
+                        theme::small(),
+                        theme::FAINT,
+                    );
+                }
+            }
+            if state.master.blackout {
+                painter.rect_filled(vp, 4.0, theme::alpha(Color32::BLACK, 0.78));
+                painter.text(
+                    vp.center(),
+                    Align2::CENTER_CENTER,
+                    "BLACKOUT",
+                    theme::strong(),
+                    theme::DANGER,
+                );
+            }
+
+            // Viewport overlay pills: source (top-left) and state (top-right).
+            let src_text = match state.master.monitor_source {
+                MonitorSource::Program => "PROGRAM",
+                MonitorSource::SelectedClip => "CLIP",
+            };
+            let src_pill =
+                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(62.0, 16.0));
+            painter.rect_filled(src_pill, 3.0, theme::alpha(Color32::BLACK, 0.72));
+            painter.text(
+                src_pill.center(),
+                Align2::CENTER_CENTER,
+                src_text,
+                egui::FontId::proportional(9.5),
+                if state.master.monitor_source == MonitorSource::Program {
+                    theme::ACCENT
+                } else {
+                    theme::PURPLE
+                },
+            );
+
+            let (badge_text, badge_color) = if state.master.blackout {
+                ("BO", theme::DANGER)
+            } else if state.master.hold {
+                ("HOLD", theme::AMBER)
+            } else if state.stage.output_mode.is_active() {
+                ("STAGE LIVE", theme::ACCENT)
+            } else {
+                ("INTERNAL", theme::DIM)
+            };
+            let badge_w = if badge_text.len() > 4 { 66.0 } else { 42.0 };
+            let badge_pill = Rect::from_min_size(
+                Pos2::new(vp.right() - badge_w - 6.0, vp.top() + 6.0),
+                Vec2::new(badge_w, 16.0),
+            );
+            painter.rect_filled(badge_pill, 3.0, theme::alpha(Color32::BLACK, 0.72));
+            painter.text(
+                badge_pill.center(),
+                Align2::CENTER_CENTER,
+                badge_text,
+                egui::FontId::proportional(9.5),
+                badge_color,
+            );
+
+            let vp_stroke = if state.master.blackout {
+                Stroke::new(1.5, theme::DANGER)
+            } else if state.master.hold {
+                Stroke::new(1.5, theme::AMBER)
+            } else if vp_resp.hovered() {
+                Stroke::new(1.0, theme::FAINT)
+            } else {
+                theme::line()
+            };
+            painter.rect_stroke(vp, 4.0, vp_stroke, StrokeKind::Inside);
+            if vp_resp.clicked() {
+                state.preview_on = Some(!on);
+            }
+            state.preview_shown = on;
+            y += vp_h + 6.0;
+
+            // 3. Controls row: [Prog | Clip]  [BO]  [HOLD]
+            let mut master_changed = false;
+            let ctrl_h = 22.0;
+            let bo_w = 40.0;
+            let hold_w = 48.0;
+            let gap = 6.0;
+            let src_w = (inner_w - bo_w - hold_w - gap * 2.0).max(80.0);
+
+            let src_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(src_w, ctrl_h));
+            let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
+            if let Some(index) = widgets::segmented(
+                ui,
+                src_rect,
+                "monitor_source",
+                &["Prog", "Clip"],
+                sources
+                    .iter()
+                    .position(|s| *s == state.master.monitor_source),
+                &[
+                    "show the composited stage program output",
+                    "preview the currently selected clip's layer",
+                ],
+            ) {
+                state.master.monitor_source = sources[index];
+                master_changed = true;
+            }
+
+            let bo_rect = Rect::from_min_size(
+                Pos2::new(src_rect.right() + gap, y),
+                Vec2::new(bo_w, ctrl_h),
+            );
+            if pill_toggle(
+                ui,
+                bo_rect,
+                "master_bo",
+                "BO",
+                state.master.blackout,
+                theme::DANGER,
+                theme::ON_ACCENT,
+                "instant master blackout (Shift+B)",
+            ) {
+                state.master.blackout = !state.master.blackout;
+                master_changed = true;
+            }
+
+            let hold_rect = Rect::from_min_size(
+                Pos2::new(bo_rect.right() + gap, y),
+                Vec2::new(hold_w, ctrl_h),
+            );
+            if pill_toggle(
+                ui,
+                hold_rect,
+                "master_hold",
+                "HOLD",
+                state.master.hold,
+                theme::AMBER,
+                theme::ON_ACCENT,
+                "freeze visual output on current frame (Shift+H)",
+            ) {
+                state.master.hold = !state.master.hold;
+                master_changed = true;
+            }
+            y += ctrl_h + 6.0;
+
+            // 4. Master Opacity fader bar.
+            let fader_h = 20.0;
+            let fader_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, fader_h));
+            if let Some(opacity) =
+                master_fader(ui, fader_rect, state.master.opacity, state.master.blackout)
+            {
+                state.master.opacity = opacity;
+                master_changed = true;
+            }
+            if master_changed {
+                state.actions.push(UiAction::SetMasterMix(state.master));
+            }
+            y += fader_h + 8.0;
+
+            // 5. Resolume-style Auto Scene Transition (default transition type + beat timing).
+            let session = &model.project().session;
+            let def = session.default_transition;
+            let def_name = TRANSITIONS
+                .iter()
+                .find(|(k, _)| *k == def.kind)
+                .map_or("Cut", |(_, n)| *n);
+            caption(&painter, Pos2::new(inner_left, y), "SCENE TRANSITION");
+            let summary = if def.kind == TransitionKind::Cut || def.beats <= 0.0 {
+                "Cut".to_string()
+            } else {
+                format!("{def_name} · {:.2}b", def.beats)
+            };
+            painter.text(
+                Pos2::new(inner_left + inner_w, y),
+                Align2::RIGHT_TOP,
+                summary,
+                theme::small(),
+                if session.use_default_transition && def.kind != TransitionKind::Cut {
+                    theme::ACCENT
+                } else {
+                    theme::DIM
+                },
+            );
+            y += 14.0;
+
+            let kind_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 20.0));
+            let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
+            if let Some(index) = widgets::segmented(
+                ui,
+                kind_rect,
+                "monitor_default_transition_kind",
+                &labels,
+                TRANSITIONS.iter().position(|(kind, _)| *kind == def.kind),
+                &[
+                    "default transition: instant hard cut between scenes/clips",
+                    "default transition: smooth crossfade between scenes/clips",
+                    "default transition: datamosh displacement between scenes/clips",
+                    "default transition: liquid melt between scenes/clips",
+                    "default transition: strobe flash between scenes/clips",
+                ],
+            ) {
+                let kind = TRANSITIONS[index].0;
+                let beats = if kind == TransitionKind::Cut {
+                    0.0
+                } else if def.beats <= 0.0 {
+                    2.0
+                } else {
+                    def.beats
+                };
+                out.push(Command::SetDefaultTransition { kind, beats });
+            }
+            y += 24.0;
+
+            let time_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 18.0));
+            if let Some(beats) = transition_time_fader(
+                ui,
+                time_rect,
+                "monitor_default_transition_time",
+                def.beats,
+                def.kind == TransitionKind::Cut,
+            ) {
+                let kind = if beats > 0.0 && def.kind == TransitionKind::Cut {
+                    TransitionKind::Crossfade
+                } else {
+                    def.kind
+                };
+                out.push(Command::SetDefaultTransition { kind, beats });
+            }
+            y += 26.0;
+
+            // 6. Stage Routing status card.
+            let route_h = 46.0;
+            let route_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, route_h));
+            painter.rect_filled(route_rect, 4.0, theme::SLOT);
+            painter.rect_stroke(route_rect, 4.0, theme::line(), StrokeKind::Inside);
+
+            let mode = state.stage.output_mode;
+            let (dot, title, subtitle) = match mode {
+                OutputMode::Off => (
+                    theme::FAINT,
+                    "Stage Output: Off".to_string(),
+                    "Internal monitor only".to_string(),
+                ),
+                OutputMode::Windowed { width, height } => (
+                    theme::ACCENT,
+                    "Windowed Stage".to_string(),
+                    format!("{width}x{height}  (Esc to detach)"),
+                ),
+                OutputMode::Fullscreen { monitor_index } => {
+                    let info = state
+                        .stage
+                        .displays
+                        .iter()
+                        .find(|d| d.index == monitor_index);
+                    let sub = match info {
+                        Some(d) => format!("{}x{} fullscreen", d.width, d.height),
+                        None => "Fullscreen stage".to_string(),
+                    };
+                    (
+                        theme::ACCENT,
+                        format!("Display {}", monitor_index + 1),
+                        sub,
+                    )
+                }
+            };
+            painter.circle_filled(
+                Pos2::new(route_rect.left() + 12.0, route_rect.top() + 15.0),
+                4.0,
+                dot,
+            );
+            let text_right = route_rect.right() - 72.0;
+            clipped_text(
+                &painter,
+                Rect::from_min_max(
+                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 4.0),
+                    Pos2::new(text_right, route_rect.top() + 24.0),
+                ),
+                Align2::LEFT_CENTER,
+                &title,
+                theme::strong(),
+                theme::TEXT,
+            );
+            clipped_text(
+                &painter,
+                Rect::from_min_max(
+                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 24.0),
+                    Pos2::new(text_right, route_rect.bottom() - 4.0),
+                ),
+                Align2::LEFT_CENTER,
+                &subtitle,
+                theme::small(),
+                theme::FAINT,
+            );
+
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(route_rect.right() - 66.0, route_rect.center().y - 11.0),
+                Vec2::new(58.0, 22.0),
+            );
+            let (btn_label, btn_action, btn_tip) = if mode.is_active() {
+                (
+                    "Detach",
+                    OutputMode::Off,
+                    "close stage window and return to internal monitor only",
+                )
+            } else if let Some(second) = state.stage.displays.iter().find(|d| !d.primary) {
+                (
+                    "Stage",
+                    OutputMode::Fullscreen {
+                        monitor_index: second.index,
+                    },
+                    "open fullscreen stage on secondary display",
+                )
+            } else {
+                (
+                    "Window",
+                    OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    },
+                    "open a 1280x720 zero-GUI stage window",
+                )
+            };
+            if widgets::flat_button(
+                ui,
+                btn_rect,
+                "monitor_route_quick",
+                btn_label,
+                mode.is_active(),
+            )
+            .on_hover_text(btn_tip)
+            .clicked()
+            {
+                state.actions.push(UiAction::SetOutputMode(btn_action));
+            }
+            y += route_h + 8.0;
+
+            // 7. Audio Reactivity: 24-band Mel spectrum + event lamps.
+            caption(&painter, Pos2::new(inner_left, y), "AUDIO REACTIVITY");
+            painter.text(
+                Pos2::new(inner_left + inner_w, y),
+                Align2::RIGHT_TOP,
+                format!("LVL {}", status.level.clamp(1, 4)),
+                theme::small(),
+                theme::ACCENT,
+            );
+            y += 15.0;
+
+            let lamp_h = 18.0;
+            let spec_h = (rect.bottom() - y - lamp_h - 14.0).clamp(36.0, 96.0);
+            let spec_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, spec_h));
+            painter.rect_filled(spec_rect, 4.0, theme::SLOT);
+
+            let bands = status.mel.len();
+            let bar_gap = 2.0;
+            let bar_w =
+                ((spec_rect.width() - 8.0 - bar_gap * (bands as f32 - 1.0)) / bands as f32)
+                    .max(2.0);
+            for (i, &val) in status.mel.iter().enumerate() {
+                let norm = (f32::from(val) / 255.0).clamp(0.0, 1.0);
+                let h = (norm * (spec_rect.height() - 8.0)).max(2.0);
+                let x0 = spec_rect.left() + 4.0 + i as f32 * (bar_w + bar_gap);
+                let bar = Rect::from_min_max(
+                    Pos2::new(x0, spec_rect.bottom() - 4.0 - h),
+                    Pos2::new(x0 + bar_w, spec_rect.bottom() - 4.0),
+                );
+                let color = if norm > 0.78 {
+                    theme::AMBER
+                } else if norm > 0.42 {
+                    theme::ACCENT
+                } else {
+                    theme::ACCENT_DIM
+                };
+                painter.rect_filled(bar, 1.0, color);
+            }
+            painter.rect_stroke(spec_rect, 4.0, theme::line(), StrokeKind::Inside);
+            y += spec_h + 6.0;
+
+            let lamp_names = ["BUILD", "DROP", "BREAK"];
+            let lw = (inner_w - 8.0) / 3.0;
+            for (i, name) in lamp_names.iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    Pos2::new(inner_left + (lw + 4.0) * i as f32, y),
+                    Vec2::new(lw, lamp_h),
+                );
+                let level = status.lamps[i].clamp(0.0, 1.0);
+                painter.rect_filled(cell, theme::RADIUS, theme::RAISED);
+                if level > 0.0 {
+                    let tint = if i == 1 { theme::AMBER } else { theme::ACCENT };
+                    painter.rect_filled(cell, theme::RADIUS, theme::alpha(tint, level));
+                }
+                painter.text(
+                    cell.center(),
+                    Align2::CENTER_CENTER,
+                    *name,
+                    egui::FontId::proportional(9.5),
+                    if level > 0.5 {
+                        theme::ON_ACCENT
+                    } else {
+                        theme::DIM
+                    },
+                );
+            }
+        });
+}
+
+/// Resolume-style horizontal transition duration slider (`0.0..=16.0` beats, quarter-beat steps).
+pub fn transition_time_fader(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: &str,
+    beats: f32,
+    is_cut: bool,
+) -> Option<f32> {
+    let response = ui
+        .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
+        .on_hover_text(
+            "Default transition time in beats (0..16 beats, 0.25-beat steps)\ndrag left/right, double-click to reset to 2.0 beats",
+        );
+    let painter = ui.painter();
+    let norm = (beats / MAX_TRANSITION_BEATS).clamp(0.0, 1.0);
+    painter.rect_filled(
+        rect,
+        theme::RADIUS,
+        if response.hovered() || response.dragged() {
+            theme::HOVER
+        } else {
+            theme::SLOT
+        },
+    );
+    let fill_w = (rect.width() * norm).round();
+    if fill_w > 0.5 && !is_cut {
+        let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill, theme::RADIUS, theme::PURPLE_DIM);
+        painter.vline(fill.right(), rect.y_range(), Stroke::new(1.5, theme::PURPLE));
+    }
+    painter.rect_stroke(
+        rect,
+        theme::RADIUS,
+        if response.hovered() || response.dragged() {
+            Stroke::new(1.0, theme::PURPLE)
+        } else {
+            theme::line()
+        },
+        StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "TIME",
+        egui::FontId::proportional(9.5),
+        theme::DIM,
+    );
+    let readout = if is_cut || beats <= 0.0 {
+        "Instant".to_string()
+    } else {
+        format!("{beats:.2} beats")
+    };
+    painter.text(
+        Pos2::new(rect.right() - 7.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        readout,
+        theme::small(),
+        if is_cut { theme::FAINT } else { theme::TEXT },
+    );
+    if response.double_clicked() {
+        return Some(2.0);
+    }
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let raw =
+            ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * MAX_TRANSITION_BEATS;
+        let snapped = (raw * 4.0).round() / 4.0;
+        if (snapped - beats).abs() > 0.01 {
+            return Some(snapped);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_toggle(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: &str,
+    label: &str,
+    active: bool,
+    active_bg: Color32,
+    active_fg: Color32,
+    tip: &str,
+) -> bool {
+    let response = ui
+        .interact(rect, ui.scope_id().with(salt), Sense::click())
+        .on_hover_text(tip);
+    let fill = if active {
+        active_bg
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::RAISED
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::strong(),
+        if active { active_fg } else { theme::TEXT },
+    );
+    response.clicked()
+}
+
+fn master_fader(ui: &mut egui::Ui, rect: Rect, opacity: f32, blackout: bool) -> Option<f32> {
+    let response = ui
+        .interact(rect, ui.scope_id().with("master_opacity"), Sense::click_and_drag())
+        .on_hover_text(format!(
+            "Master Opacity {:.0}%\ndrag left/right, double-click to reset to 100%",
+            opacity * 100.0
+        ));
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        theme::RADIUS,
+        if response.hovered() || response.dragged() {
+            theme::HOVER
+        } else {
+            theme::SLOT
+        },
+    );
+    let fill = Rect::from_min_max(
+        rect.min,
+        Pos2::new(
+            rect.left() + rect.width() * opacity.clamp(0.0, 1.0),
+            rect.bottom(),
+        ),
+    );
+    painter.rect_filled(
+        fill,
+        theme::RADIUS,
+        if blackout {
+            theme::DANGER_DIM
+        } else {
+            theme::ACCENT_DIM
+        },
+    );
+    painter.rect_stroke(rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "MASTER",
+        theme::small(),
+        theme::DIM,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format!("{:.0}%", opacity * 100.0),
+        theme::strong(),
+        theme::TEXT,
+    );
+    if response.double_clicked() {
+        return Some(1.0);
+    }
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let v = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        if (v - opacity).abs() > 0.002 {
+            return Some(v);
+        }
+    }
+    None
+}

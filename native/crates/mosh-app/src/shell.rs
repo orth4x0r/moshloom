@@ -26,17 +26,18 @@
 //! keeps ticking and tries again a second later. No dialog, no exit, no panic: a set must survive
 //! a monitor unplug, a device reset or a driver restart.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mosh_core::{
-    AnalysisFrame, BlendMode, Clip, ControlEvent, Layer, LayerKind, Project, RenderPlan, ShowMode,
+    AnalysisFrame, BlendMode, Clip, ClipId, ControlEvent, Layer, LayerKind, Project, RenderPlan,
+    ShowMode,
 };
 use mosh_render::{
-    BlockFormat, CompositeTarget, FramePacer, FrameRecorder, Gpu, GpuPreference, LayerTarget,
-    RenderError, Stage, WaitTimer,
+    AsyncReadback, BlockFormat, CompositeTarget, Compositor, FramePacer, FrameRecorder, Gpu,
+    GpuPreference, LayerTarget, OutputImage, Readback, RenderError, Stage, WaitTimer,
 };
 use mosh_video::hap::HapTextureFormat;
 use mosh_visuals::stack::{Stack, StackLayer};
@@ -54,11 +55,12 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::budget::{BudgetWatch, WARMUP_FRAMES};
 use crate::core::{AppCore, Lamps, Status, default_project, window_title};
 use crate::editor::model::Command as EditorCommand;
-use crate::editor::ui::{StageInfo, UiAction};
+use crate::editor::ui::{StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
-    Area, Chrome, MonitorInfo, SavedLayout, SavedWindow, StageWindow, WindowPlan, format_layouts,
-    parse_layouts, recall, remember, setup_key, usable, window_plan,
+    Area, Chrome, LayerMix, MasterMix, MonitorInfo, MonitorSource, OutputMode, SavedLayout,
+    SavedWindow, StageWindow, control_plan_standalone, format_layouts, parse_layouts, recall,
+    remember, setup_key, stage_window_for_mode, usable,
 };
 use crate::preview::{
     PREVIEW_FPS, PREVIEW_WIDTH, Picture, PreviewClock, THUMB_SIZE, ThumbQueue, ThumbRequest,
@@ -80,6 +82,8 @@ const RETRY_AFTER: Duration = Duration::from_millis(500);
 const ERROR_REPEAT: Duration = Duration::from_secs(10);
 /// The tick when there is nothing to present, in place of a vsync wait.
 const IDLE_TICK: Duration = Duration::from_millis(16);
+/// Default offscreen render resolution when no secondary stage window is attached.
+const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
 
 /// The renderer and every target it needs, rebuilt as a unit.
 ///
@@ -87,6 +91,12 @@ const IDLE_TICK: Duration = Duration::from_millis(16);
 /// clone of the device handle and must be dropped before the `Gpu`, so the device is last.
 struct Scene {
     stage: Option<Stage>,
+    /// Offscreen composite + async readbacks used when `stage` is `None` (`OutputMode::Off`).
+    offscreen_compositor: Option<Compositor>,
+    offscreen_out: Option<OutputImage>,
+    offscreen_preview: Option<AsyncReadback>,
+    offscreen_capture: Option<AsyncReadback>,
+    offscreen_capture_ready: VecDeque<Readback>,
     /// The whole stack composited, when the show has an Adjustment or a Mask layer: the stack
     /// writes it and the stage presents it as one layer. Output-sized; dropped on a resize.
     stacked: Option<LayerTarget>,
@@ -125,6 +135,11 @@ impl Scene {
         let visuals = Visuals::new(&gpu, w, h)?;
         let mut scene = Scene {
             stage: None,
+            offscreen_compositor: None,
+            offscreen_out: None,
+            offscreen_preview: None,
+            offscreen_capture: None,
+            offscreen_capture_ready: VecDeque::new(),
             stacked: None,
             stack: Stack::new(),
             slots: Vec::with_capacity(layers.len()),
@@ -184,6 +199,7 @@ impl Scene {
             self.visuals_size = (w, h);
         }
         self.out = out;
+        self.offscreen_out = None;
         self.stacked = None;
         self.rebuild_slots(layers);
         if let Some(stage) = self.stage.as_mut() {
@@ -283,8 +299,9 @@ struct Pictures {
     thumb: Option<ThumbRequest>,
 }
 
-/// Draw every layer of `plan` and present the result. `frame_start` is when the frame's CPU work
-/// began, so `cpu_ms` covers analysis, the show and the recording but not the vsync wait.
+/// Draw every layer of `plan` and present the result (either to the attached stage swapchain or
+/// to the offscreen composite image when `OutputMode::Off`). `frame_start` is when the frame's
+/// CPU work began, so `cpu_ms` covers analysis, the show and the recording but not the vsync wait.
 #[allow(clippy::too_many_arguments)]
 fn render_frame(
     scene: &mut Scene,
@@ -295,15 +312,19 @@ fn render_frame(
     videos: &mut VideoBank,
     project: &Project,
     pictures: Pictures,
+    master: MasterMix,
+    layer_mix: LayerMix,
+    selected_clip: Option<ClipId>,
 ) -> Result<Outcome, RenderError> {
     let Some(gpu) = scene.gpu.as_ref() else {
         return Err(RenderError::Stage("no device".into()));
     };
 
     // Media goes into a layer before the layer is drawn: a video clip's frame, the camera a
-    // camera clip names, a text clip's words. Each kind reads only its own clips, so a
-    // `camera:` or `text:` source is never opened as a video file.
-    if let Some(visuals) = scene.visuals.as_mut() {
+    // camera clip names, a text clip's words. Frozen while Master HOLD is active.
+    if !master.hold
+        && let Some(visuals) = scene.visuals.as_mut()
+    {
         for (index, state) in plan.layers.iter().enumerate() {
             let Some(clip_id) = state.clip else { continue };
             let Some(clip) = project.clips.iter().find(|clip| clip.id == clip_id) else {
@@ -316,8 +337,6 @@ fn render_frame(
                         continue;
                     };
                     match video.hap() {
-                        // HAP: the compressed blocks go straight to the GPU, no CPU decode. A
-                        // device without block compression leaves the layer transparent.
                         Some(hap) => {
                             let Some(format) = hap.format.map(block_format) else {
                                 continue;
@@ -338,14 +357,12 @@ fn render_frame(
                     }
                 }
                 Some("camera") => {
-                    // `camera:` alone is the default camera; naming the same one again is free.
                     let device = media.strip_prefix("camera:").unwrap_or("").trim();
                     visuals
                         .camera
                         .set_source(index, (!device.is_empty()).then_some(device));
                 }
                 Some("text") => {
-                    // The same words again are free: glyphs are laid out on a change only.
                     let words = media.strip_prefix("text:").unwrap_or("");
                     visuals.text.set_text(gpu, index, words);
                 }
@@ -377,22 +394,35 @@ fn render_frame(
         .iter()
         .any(|kind| matches!(kind, LayerKind::Adjustment | LayerKind::Mask));
 
+    let master_alpha = if master.blackout {
+        0.0
+    } else {
+        master.opacity.clamp(0.0, 1.0)
+    };
+
     let mut recorder = FrameRecorder::new(gpu);
     {
         let Some(visuals) = scene.visuals.as_mut() else {
             return Err(RenderError::Stage("no visuals".into()));
         };
-        for (index, state) in plan.layers.iter().enumerate() {
-            // An Adjustment layer draws nothing of its own: the stack applies its clip's effects
-            // to the layers below it.
-            if kinds[index] == LayerKind::Adjustment {
-                continue;
+        if !master.hold {
+            for (index, state) in plan.layers.iter().enumerate() {
+                // An Adjustment layer draws nothing of its own: the stack applies its clip's effects
+                // to the layers below it.
+                if kinds[index] == LayerKind::Adjustment {
+                    continue;
+                }
+                visuals.draw_layer(&mut recorder, &mut scene.slots[index], state, analysis, t)?;
             }
-            visuals.draw_layer(&mut recorder, &mut scene.slots[index], state, analysis, t)?;
         }
         if !stacked {
             for (index, state) in plan.layers.iter().enumerate() {
-                recorder.layer(scene.slots[index].output(), state.blend, state.opacity);
+                let opacity = if layer_mix.is_active(index) {
+                    (state.opacity * master_alpha).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                recorder.layer(scene.slots[index].output(), state.blend, opacity);
             }
         }
     }
@@ -400,54 +430,71 @@ fn render_frame(
     // the adjustment's own passes): it is counted as GPU time, not as render-thread work.
     let mut stack_ms = 0.0f32;
     if stacked {
-        // A stack with an Adjustment or a Mask is composited by `mosh_visuals::stack` into an
-        // output-sized target, and the stage presents that as one layer. A plain stack never
-        // comes here: it stays one composite pass straight into the swapchain image.
         let out = scene.out;
+        let frozen = master.hold && scene.stacked.is_some();
         let target = scene
             .stacked
             .get_or_insert_with(|| LayerTarget::new(gpu, out.0, out.1));
-        let flow = scene
-            .visuals
-            .as_ref()
-            .and_then(|visuals| visuals.fluid.velocity());
-        let layers: Vec<StackLayer<'_>> = plan
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, state)| {
-                StackLayer::new(
-                    &scene.slots[index],
-                    kinds[index],
-                    state.blend,
-                    state.opacity,
-                    state,
-                )
-            })
-            .collect();
-        let composed = Instant::now();
-        scene.stack.compose(
-            recorder,
-            flow,
-            &layers,
-            CompositeTarget::Layer(target),
-            analysis,
-            t,
-        )?;
-        stack_ms = composed.elapsed().as_secs_f32() * 1_000.0;
-        recorder = FrameRecorder::new(gpu);
-        recorder.layer(target, BlendMode::Normal, 1.0);
+        if !frozen {
+            let flow = scene
+                .visuals
+                .as_ref()
+                .and_then(|visuals| visuals.fluid.velocity());
+            let layers: Vec<StackLayer<'_>> = plan
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(index, state)| {
+                    let opacity = if layer_mix.is_active(index) {
+                        state.opacity
+                    } else {
+                        0.0
+                    };
+                    StackLayer::new(
+                        &scene.slots[index],
+                        kinds[index],
+                        state.blend,
+                        opacity,
+                        state,
+                    )
+                })
+                .collect();
+            let composed = Instant::now();
+            scene.stack.compose(
+                recorder,
+                flow,
+                &layers,
+                CompositeTarget::Layer(target),
+                analysis,
+                t,
+            )?;
+            stack_ms = composed.elapsed().as_secs_f32() * 1_000.0;
+            recorder = FrameRecorder::new(gpu);
+        }
+        recorder.layer(target, BlendMode::Normal, master_alpha);
     }
 
-    // A clip thumbnail, when this frame carries one: one more scene pass at the end of the
-    // frame's own recorder, into a small target of its own. It is drawn after the layers, with
-    // the frame's clock and spectrum, so the tables the scenes share are left as the stage's
-    // own draws left them. A scene that fails to draw costs the thumbnail, never the frame.
+    // Selected-clip monitor tap: if the monitor is in SelectedClip mode and the selected clip is
+    // live on a visual layer, tap that layer's target directly instead of the final Program mix.
+    let preview_source: Option<&LayerTarget> =
+        if master.monitor_source == MonitorSource::SelectedClip {
+            selected_clip.and_then(|clip_id| {
+                plan.layers
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, state)| {
+                        state.clip == Some(clip_id) && kinds[*idx] != LayerKind::Adjustment
+                    })
+                    .map(|(idx, _)| scene.slots[idx].output())
+            })
+        } else {
+            None
+        };
+
+    // A clip thumbnail, when this frame carries one: works both with a stage and offscreen.
     let mut capture = None;
     let mut thumb_failed = None;
-    if let Some(request) = pictures.thumb.as_ref()
-        && scene.stage.is_some()
-    {
+    if let Some(request) = pictures.thumb.as_ref() {
         let target = scene
             .thumb
             .get_or_insert_with(|| LayerTarget::new_single(gpu, THUMB_SIZE.0, THUMB_SIZE.1));
@@ -466,49 +513,121 @@ fn render_frame(
             Ok(()) => capture = Some((&*target, request.key)),
             Err(_) => thumb_failed = Some(request.key),
         }
-    } else if let Some(request) = pictures.thumb.as_ref() {
-        thumb_failed = Some(request.key);
     }
 
     let cpu_ms = (frame_start.elapsed().as_secs_f32() * 1_000.0 - stack_ms).max(0.0);
-    let Some(stage) = scene.stage.as_mut() else {
-        // No window to present in: the layers were still drawn, so the next monitor that appears
-        // shows a current frame instead of a black one.
-        drop(recorder);
+    if let Some(stage) = scene.stage.as_mut() {
+        let extent = stage.extent();
+        let preview_ready = stage
+            .set_preview_size(
+                gpu,
+                Some(preview_size((extent[0], extent[1]), PREVIEW_WIDTH)),
+            )
+            .is_ok();
+        if pictures.preview && preview_ready {
+            stage.request_preview();
+        }
+        if capture.is_some() && stage.set_capture_size(gpu, THUMB_SIZE.0, THUMB_SIZE.1).is_err() {
+            thumb_failed = capture.take().map(|(_, key)| key);
+        }
+        let present = stage.present_with_sources(recorder, capture, preview_source);
+        let preview = stage.take_preview().map(Picture::from);
+        let mut thumbs = Vec::new();
+        while let Some(picture) = stage.take_capture() {
+            thumbs.push((picture.tag, Picture::from(picture)));
+        }
         return Ok(Outcome {
             cpu_ms,
-            gpu_ms: stack_ms,
-            surface_lost: false,
-            preview: None,
-            thumbs: Vec::new(),
+            gpu_ms: stage.timings().frame_ms + stack_ms,
+            surface_lost: present.surface_lost,
+            preview,
+            thumbs,
             thumb_failed,
         });
+    }
+
+    // Offscreen path (`OutputMode::Off`): submit layers, harvest ready readbacks, composite into
+    // `offscreen_out`, and record any due preview/thumbnail readback inside the same submission.
+    let layers: Vec<(&LayerTarget, BlendMode, f32)> = recorder.layers().to_vec();
+    let ticket = recorder.submit();
+    let layer_timings = gpu.wait_frame(ticket);
+
+    let preview = scene
+        .offscreen_preview
+        .as_mut()
+        .and_then(AsyncReadback::begin_frame)
+        .map(Picture::from);
+    if let Some(picture) = scene
+        .offscreen_capture
+        .as_mut()
+        .and_then(AsyncReadback::begin_frame)
+    {
+        if scene.offscreen_capture_ready.len() >= 8 {
+            scene.offscreen_capture_ready.pop_front();
+        }
+        scene.offscreen_capture_ready.push_back(picture);
+    }
+
+    if scene.offscreen_compositor.is_none() {
+        scene.offscreen_compositor = Some(Compositor::new(gpu)?);
+    }
+    let out_size = (scene.out.0.max(1), scene.out.1.max(1));
+    let out_image = scene
+        .offscreen_out
+        .get_or_insert_with(|| OutputImage::new(gpu, out_size.0, out_size.1));
+
+    let want_preview = preview_size(out_size, PREVIEW_WIDTH);
+    let preview_arg = if pictures.preview {
+        let rebuild = scene
+            .offscreen_preview
+            .as_ref()
+            .is_none_or(|rb| rb.size() != want_preview);
+        if rebuild {
+            scene.offscreen_preview = AsyncReadback::new(gpu, want_preview.0, want_preview.1).ok();
+        }
+        scene
+            .offscreen_preview
+            .as_mut()
+            .map(|rb| (rb, preview_source))
+    } else {
+        None
     };
-    // The pictures are copied out inside the present submission and picked up two presents
-    // later; neither size call does anything unless the size changed.
-    let extent = stage.extent();
-    let preview_ready = stage
-        .set_preview_size(
-            gpu,
-            Some(preview_size((extent[0], extent[1]), PREVIEW_WIDTH)),
-        )
-        .is_ok();
-    if pictures.preview && preview_ready {
-        stage.request_preview();
-    }
-    if capture.is_some() && stage.set_capture_size(gpu, THUMB_SIZE.0, THUMB_SIZE.1).is_err() {
-        thumb_failed = capture.take().map(|(_, key)| key);
-    }
-    let present = stage.present_with_capture(recorder, capture);
-    let preview = stage.take_preview().map(Picture::from);
+
+    let capture_arg = if let Some((target, key)) = capture {
+        let rebuild = scene
+            .offscreen_capture
+            .as_ref()
+            .is_none_or(|rb| rb.size() != THUMB_SIZE);
+        if rebuild {
+            scene.offscreen_capture = AsyncReadback::new(gpu, THUMB_SIZE.0, THUMB_SIZE.1).ok();
+        }
+        match scene.offscreen_capture.as_mut() {
+            Some(rb) => Some((rb, target, key)),
+            None => {
+                thumb_failed = Some(key);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let compositor = scene
+        .offscreen_compositor
+        .as_mut()
+        .ok_or_else(|| RenderError::Stage("no offscreen compositor".into()))?;
+    compositor.composite_with_readback(&layers, out_image, preview_arg, capture_arg)?;
+    let composite_ms = compositor.timings().frame_ms;
+
     let mut thumbs = Vec::new();
-    while let Some(picture) = stage.take_capture() {
+    while let Some(picture) = scene.offscreen_capture_ready.pop_front() {
         thumbs.push((picture.tag, Picture::from(picture)));
     }
+
     Ok(Outcome {
         cpu_ms,
-        gpu_ms: stage.timings().frame_ms + stack_ms,
-        surface_lost: present.surface_lost,
+        gpu_ms: layer_timings.frame_ms + composite_ms + stack_ms,
+        surface_lost: false,
         preview,
         thumbs,
         thumb_failed,
@@ -524,13 +643,19 @@ enum Command {
         size: (u32, u32),
         monitor: Option<u32>,
     },
-    /// There is no stage window: keep the show running, present nothing.
+    /// There is no stage window: keep the show running offscreen.
     DetachSurface,
     SetMode(ShowMode),
     /// An edited project from the control window: applied on the next bar line.
     SetProject(Project),
     /// A control event from the control window (a launch, a stop, a live parameter).
     Control(ControlEvent),
+    /// Live master output controls (opacity, blackout, hold, monitor source).
+    SetMasterMix(MasterMix),
+    /// Per-layer performance mix overrides (bypass, solo).
+    SetLayerMix(LayerMix),
+    /// Currently selected clip in the editor, for MonitorSource::SelectedClip.
+    SetSelectedClip(Option<ClipId>),
     /// Send preview frames of the stage, or stop sending them.
     SetPreview(bool),
     /// Draw one clip thumbnail.
@@ -568,23 +693,23 @@ struct RenderThread {
     handle: Option<WindowHandle>,
     monitor: Option<u32>,
     size: (u32, u32),
+    master: MasterMix,
+    layer_mix: LayerMix,
+    selected_clip: Option<ClipId>,
     rx: Receiver<Command>,
     proxy: EventLoopProxy<UserEvent>,
     budget: BudgetWatch,
-    /// `ILANAVISUAL_BUDGET_LOG=1`: log every budget window's averages, not only an exceed (for
-    /// measuring a steady state; the exceed line is latched and says nothing after the first).
+    /// `ILANAVISUAL_BUDGET_LOG=1`: log every budget window's averages, not only an exceed.
     budget_log: Option<Instant>,
-    /// The frame rate cap: the stage renders at most this many frames a second whatever the
-    /// display's refresh is (the reference panel is 120 Hz).
+    /// The frame rate cap: renders at most this many frames a second.
     pacer: FramePacer,
-    /// The wait the pacer's deadlines use: a high-resolution waitable timer, because the system
-    /// tick would turn a 16.6 ms wait into 31 ms.
+    /// High-resolution waitable timer for frame pacing.
     timer: WaitTimer,
     paced_frames: u64,
-    /// The control window is showing the stage preview.
+    /// The control window is showing the output monitor / preview.
     preview_on: bool,
     preview_clock: PreviewClock,
-    /// Clip thumbnails waiting for a frame: one per stage frame, none while the renderer warms up.
+    /// Clip thumbnails waiting for a frame: one per frame, none while the renderer warms up.
     thumb_queue: ThumbQueue,
     lamps: Lamps,
     started: Instant,
@@ -613,6 +738,9 @@ impl RenderThread {
             handle,
             monitor,
             size,
+            master: MasterMix::default(),
+            layer_mix: LayerMix::default(),
+            selected_clip: None,
             rx,
             proxy,
             budget: BudgetWatch::new(),
@@ -673,16 +801,13 @@ impl RenderThread {
             }
             Command::DetachSurface => {
                 self.handle = None;
+                self.monitor = None;
                 if let Some(scene) = self.scene.as_mut() {
                     scene.detach_stage();
                 }
             }
             Command::SetMode(mode) => self.core.set_mode(mode),
             Command::SetProject(project) => {
-                // A layer stack that changed shape (how many layers, how large each renders)
-                // needs its targets rebuilt. A clip edit does not, and neither does an opacity,
-                // a blend mode or a layer kind: those must not touch the GPU at all, or dragging
-                // an opacity would reallocate every target on every tick.
                 let shape = |layers: &[Layer]| -> Vec<f32> {
                     layers.iter().map(|layer| layer.internal_scale).collect()
                 };
@@ -696,13 +821,21 @@ impl RenderThread {
                 self.core.queue_project(project);
             }
             Command::Control(event) => self.core.queue_control(event),
+            Command::SetMasterMix(master) => self.master = master,
+            Command::SetLayerMix(layer_mix) => {
+                if self.layer_mix != layer_mix {
+                    self.layer_mix = layer_mix;
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.stacked = None;
+                    }
+                }
+            }
+            Command::SetSelectedClip(selected) => self.selected_clip = selected,
             Command::SetPreview(on) => self.preview_on = on,
             Command::Thumb(request) => {
                 if !has_thumbnail(&request.visualizer) {
                     self.send_thumb(request.key, None);
                 } else if let Some(dropped) = self.thumb_queue.push(request) {
-                    // The queue was full: the control window is told, and asks again if the
-                    // clip is still on screen.
                     let _ = self.proxy.send_event(UserEvent::ThumbRetry(dropped.key));
                 }
             }
@@ -710,12 +843,7 @@ impl RenderThread {
         }
     }
 
-    /// One frame: wait for its slot, analyse, decide, draw, present, report.
-    ///
-    /// The wait is the frame rate cap. `Stage::present` presents in FIFO, so the display paces
-    /// the loop: at 120 Hz a free-running loop draws 120 frames a second, twice the rate the
-    /// budget is written for and twice the GPU time per second. The pacer waits out the rest of
-    /// the frame's interval (16.67 ms at 60 fps) with a high-resolution timer, never a spin.
+    /// One frame: wait for its slot, analyse, decide, draw, present (or composite offscreen), report.
     fn frame(&mut self) {
         if self.pacer.is_capped() {
             let wait = self.pacer.wait_for(Instant::now());
@@ -729,16 +857,10 @@ impl RenderThread {
         let frame = self.core.step(frame_start);
         self.lamps.note(frame.analysis.events, frame_start);
 
-        // Building the renderer (a device, every pipeline) is not a frame: it happens before
-        // the first one and after a device loss, takes as long as it takes, and is logged on its
-        // own line. The frame's CPU time is counted from after it, so the 2 ms budget line means
-        // "a frame's work", not "the frame in which the app started".
         let mut work_start = frame_start;
         if self.scene.is_none() && self.retry_at.is_none_or(|at| frame_start >= at) {
             self.build();
             self.thumb_queue.renderer_rebuilt();
-            // The frames that follow a build pay for first uses; they are reported as warm-up,
-            // and the budget's window starts after them.
             self.budget.warm_up(WARMUP_FRAMES);
             self.note(format!(
                 "renderer built in {:.0} ms (not a frame: the budget counts from the next one)",
@@ -746,8 +868,6 @@ impl RenderThread {
             ));
             work_start = Instant::now();
         }
-        // A window that exists without a stage (a failed surface, a monitor change) gets its
-        // stage rebuilt on the retry interval.
         let wants_stage = self.scene.as_ref().is_some_and(|scene| scene.stage.is_none());
         if wants_stage && self.handle.is_some() && self.retry_at.is_none_or(|at| frame_start >= at) {
             self.attach_stage();
@@ -757,9 +877,7 @@ impl RenderThread {
         let mut cpu_ms = 0.0;
         let mut gpu_ms = 0.0;
         let has_stage = self.scene.as_ref().is_some_and(|scene| scene.stage.is_some());
-        if has_stage {
-            // The control window's pictures ride in this frame: the preview when one is due and
-            // wanted, and at most one clip thumbnail (none while the renderer warms up).
+        if self.scene.is_some() {
             let pictures = Pictures {
                 preview: self.preview_on && self.preview_clock.due(frame_start),
                 thumb: self.thumb_queue.next_frame(),
@@ -776,6 +894,9 @@ impl RenderThread {
                     &mut self.videos,
                     self.core.show().project(),
                     pictures,
+                    self.master,
+                    self.layer_mix,
+                    self.selected_clip,
                 ) {
                     Ok(outcome) => {
                         cpu_ms = outcome.cpu_ms;
@@ -802,14 +923,15 @@ impl RenderThread {
                     Err(error) => self.recover(&error),
                 }
             }
-            // A picture that never came back (its frame was not presented): the control window
-            // asks again instead of waiting for it for ever.
             for key in self.thumb_queue.lost() {
                 let _ = self.proxy.send_event(UserEvent::ThumbRetry(key));
             }
+            if !has_stage && !self.pacer.is_capped() {
+                // Without vsync or a frame cap, yield briefly so offscreen mode never spins hot.
+                std::thread::sleep(IDLE_TICK);
+            }
         } else {
-            // Nothing to present: the show keeps its clock, and the loop sleeps instead of
-            // spinning on an acquire that can never succeed.
+            // No GPU device yet: keep the clock running without spinning.
             std::thread::sleep(IDLE_TICK);
         }
 
@@ -851,8 +973,6 @@ impl RenderThread {
                 {
                     self.note_once(format!("stage could not be built: {error}"));
                 }
-                // The swapchain may have picked its own extent; size the layer stack to the
-                // window the app placed.
                 if let Err(error) = scene.rescale(self.size, &self.project_layers) {
                     self.note_once(format!("layer stack could not be built: {error}"));
                 }
@@ -881,7 +1001,7 @@ impl RenderThread {
         }
     }
 
-    /// Rebuild after a render error: the stage first, the device and the visuals if that fails.
+    /// Rebuild after a render error: the stage first (when attached), then the device and visuals.
     fn recover(&mut self, error: &RenderError) {
         let now = Instant::now();
         self.note_once(format!("render error: {error}; rebuilding"));
@@ -890,7 +1010,7 @@ impl RenderThread {
         }
         self.retry_at = Some(now + RETRY_AFTER);
 
-        if self.scene.is_some() {
+        if self.scene.is_some() && self.handle.is_some() {
             let stage_step = match (self.scene.as_mut(), self.handle) {
                 (Some(scene), Some(handle)) => scene.attach_stage(handle, self.monitor),
                 _ => Err(RenderError::Stage("no surface".into())),
@@ -905,14 +1025,11 @@ impl RenderThread {
                     return;
                 }
             }
-            // The surface could not be rebuilt on this device: assume the device is gone too.
-            self.scene = None;
         }
+        self.scene = None;
         self.build();
     }
 
-    /// One terminal line per distinct failure per [`ERROR_REPEAT`], so a rebuild loop cannot bury
-    /// the first message in per-frame noise.
     fn note_once(&mut self, text: String) {
         let now = Instant::now();
         let repeat = self
@@ -931,9 +1048,6 @@ impl RenderThread {
 }
 
 /// Run one frame loop until the window thread asks it to stop.
-///
-/// A panic in one frame must not end a set: the renderer is dropped, rebuilt and the loop
-/// continues. (A driver that aborts the process cannot be caught; nothing can.)
 fn render_main(mut thread: RenderThread) {
     loop {
         let mut quit = false;
@@ -965,31 +1079,28 @@ struct Shell {
     note: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
     stage_window: Option<Window>,
-    /// The control window and its OpenGL context. Absent when it could not be built: the show
-    /// keeps running, because a set does not end because an editor window failed.
+    /// The control window and its OpenGL context.
     editor: Option<EditorWindow>,
     monitors: Vec<MonitorHandle>,
     monitor_list: Vec<MonitorInfo>,
-    /// Where the two windows are, as last applied.
-    plan: Option<WindowPlan>,
-    /// The performer's `F11` choice; `None` until they make one (fullscreen on a second
-    /// monitor, a window beside the controls on a single one).
-    fullscreen: Option<bool>,
+    /// Resolume-style output routing: always starts [`OutputMode::Off`] (internal monitor only).
+    output_mode: OutputMode,
+    /// Deferred output-mode request from UI widgets, applied on `about_to_wait` with event loop.
+    pending_output_mode: Option<OutputMode>,
+    /// Last applied OS stage placement, so unchanged monitor polls do nothing.
+    stage_applied: StageWindow,
+    /// Last selected clip forwarded to the render thread (for MonitorSource::SelectedClip).
+    last_selected: Option<ClipId>,
     render: Option<RenderHandle>,
-    /// The stage's frame rate cap (`--fps`, default 60): a 120 Hz panel would otherwise draw
-    /// twice the frames the budget is written for.
+    /// The frame rate cap (`--fps`, default 60).
     fps: u32,
     title: Option<String>,
     last_status_paint: Option<Instant>,
     next_monitor_check: Option<Instant>,
     /// Whether the render thread was last told to send preview frames.
     preview_sent: bool,
-    /// What a window frame adds to a client area: a guess from the display's scale until the
-    /// control window exists, then its measured frame.
     chrome: Chrome,
-    /// Where the performer left the windows, per monitor setup (`windows.txt`).
     layouts: Vec<(String, SavedLayout)>,
-    /// A window was moved or resized since the layouts were last written.
     layout_dirty: bool,
     started: bool,
 }
@@ -1022,8 +1133,10 @@ impl Shell {
             editor: None,
             monitors: Vec::new(),
             monitor_list: Vec::new(),
-            plan: None,
-            fullscreen: None,
+            output_mode: OutputMode::Off,
+            pending_output_mode: None,
+            stage_applied: StageWindow::Hidden,
+            last_selected: None,
             render: None,
             fps,
             title: None,
@@ -1037,12 +1150,10 @@ impl Shell {
         }
     }
 
-    /// The saved layout for the monitors that are plugged in now.
     fn saved_layout(&self) -> Option<SavedLayout> {
         recall(&self.layouts, &setup_key(&self.monitor_list))
     }
 
-    /// A planned outer rectangle on a monitor, as a desktop position and a client size.
     fn planned(&self, monitor: u32, area: Area) -> Option<SavedWindow> {
         let info = self.monitor_list.iter().find(|info| info.index == monitor)?;
         let (width, height) = area.inner(self.chrome);
@@ -1054,20 +1165,18 @@ impl Shell {
         })
     }
 
-    /// Where the control window goes: where the performer left it on this monitor setup, if
-    /// that is still on a screen, and the plan's place otherwise.
+    /// Control window placement: saved position if still on screen, else full primary work area.
     fn control_place(&self) -> Option<SavedWindow> {
         let saved = self
             .saved_layout()
             .and_then(|layout| layout.control)
             .filter(|window| usable(*window, &self.monitor_list, self.chrome));
         saved.or_else(|| {
-            let (monitor, area) = self.plan?.control?;
+            let (monitor, area) = control_plan_standalone(&self.monitor_list)?;
             self.planned(monitor, area)
         })
     }
 
-    /// Where a windowed stage goes, the same way.
     fn stage_place(&self, monitor: u32, area: Area) -> Option<SavedWindow> {
         let saved = self
             .saved_layout()
@@ -1076,7 +1185,6 @@ impl Shell {
         saved.or_else(|| self.planned(monitor, area))
     }
 
-    /// Remember where the windows are now, for this monitor setup, and write the file.
     fn save_layout(&mut self) {
         if !std::mem::take(&mut self.layout_dirty) {
             return;
@@ -1085,10 +1193,7 @@ impl Shell {
         if let Some(place) = self.editor.as_ref().and_then(EditorWindow::placement) {
             layout.control = Some(place);
         }
-        let windowed = matches!(
-            self.plan.map(|plan| plan.stage),
-            Some(StageWindow::Windowed { .. })
-        );
+        let windowed = matches!(self.stage_applied, StageWindow::Windowed { .. });
         if windowed
             && let Some(window) = self.stage_window.as_ref()
             && !window.is_minimized().unwrap_or(false)
@@ -1125,7 +1230,7 @@ impl Shell {
         for (index, monitor) in event_loop.available_monitors().enumerate() {
             let size = monitor.size();
             let position = monitor.position();
-            let name = monitor.name().unwrap_or_else(|| format!("monitor {index}"));
+            let name = monitor.name().unwrap_or_else(|| format!("Display {}", index + 1));
             let is_primary = match primary.as_ref() {
                 Some(primary) => same_monitor(primary, &monitor),
                 None => index == 0,
@@ -1138,7 +1243,6 @@ impl Shell {
                 size.height,
             )
             .at(position.x, position.y);
-            // The work area is what windows are placed in: the desktop without the taskbar.
             if let Some((x, y, width, height)) = crate::win::work_area(monitor.hmonitor()) {
                 info = info.with_work(Area {
                     x,
@@ -1152,8 +1256,19 @@ impl Shell {
         }
     }
 
-    /// The scale of the monitor the control window opens on, for the first guess at a window
-    /// frame's size.
+    fn stage_displays(&self) -> Vec<StageDisplay> {
+        self.monitor_list
+            .iter()
+            .map(|m| StageDisplay {
+                index: m.index,
+                name: m.name.clone(),
+                width: m.width,
+                height: m.height,
+                primary: m.primary,
+            })
+            .collect()
+    }
+
     fn control_scale(&self) -> f64 {
         let index = self
             .monitor_list
@@ -1176,9 +1291,6 @@ impl Shell {
             .saved_layout()
             .and_then(|layout| layout.control)
             .is_some_and(|window| Some(window) == place);
-        // Building a GL context is the one place the window thread talks to a driver that may be
-        // absent or broken. A panic there must not take the show with it: the stage keeps running
-        // on the render thread and the app logs one line.
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             EditorWindow::new(event_loop, &title, place)
         }));
@@ -1189,12 +1301,9 @@ impl Shell {
                     editor.window().inner_size().width,
                     editor.window().inner_size().height
                 ));
-                // The frame was a guess until now. With the real one, a planned place is planned
-                // again (a remembered place is already exact: it was saved as it is restored).
                 let measured = editor.chrome();
                 if measured != self.chrome && measured.height > 0 {
                     self.chrome = measured;
-                    self.plan = Some(window_plan(&self.monitor_list, self.fullscreen, measured));
                     if !remembered && let Some(place) = self.control_place() {
                         editor.place(place);
                     }
@@ -1212,18 +1321,30 @@ impl Shell {
 
     /// Paint the control window if it asked for a frame, and apply what the performer did.
     fn paint_editor(&mut self, now: Instant) {
+        if !self.editor.as_ref().is_some_and(|e| e.wants_paint(now)) {
+            return;
+        }
+        let primary_idx = self
+            .monitor_list
+            .iter()
+            .find(|m| m.primary)
+            .map(|m| m.index)
+            .unwrap_or(0);
+        let shared = match self.output_mode {
+            OutputMode::Fullscreen { monitor_index } => monitor_index == primary_idx,
+            OutputMode::Windowed { .. } => self.monitor_list.len() <= 1,
+            OutputMode::Off => false,
+        };
+        let displays = self.stage_displays();
+        self.editor_ui.stage = StageInfo {
+            output_mode: self.output_mode,
+            displays,
+            fullscreen: self.output_mode.is_fullscreen(),
+            shared_monitor: shared,
+        };
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        if !editor.wants_paint(now) {
-            return;
-        }
-        self.editor_ui.stage = StageInfo {
-            fullscreen: self.plan.is_some_and(|plan| plan.stage.is_fullscreen()),
-            shared_monitor: self.plan.is_some_and(|plan| plan.shared_monitor),
-        };
-        // A panic in the UI (or in the driver, on the paint path) must not take the show with it:
-        // the stage is on the render thread, and the editor is the part that can be given up.
         let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let commands = editor.draw(&mut self.editor_ui, &self.model);
             (commands, editor.take_error())
@@ -1247,11 +1368,9 @@ impl Shell {
         }
     }
 
-    /// Apply one frame's worth of editor commands and hand the result to the show.
     fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) {
         let mut applied = false;
         for command in commands {
-            // The file a command opens or saves, for the recent list.
             let file = match &command {
                 EditorCommand::OpenProject { path } | EditorCommand::SaveProject { path } => {
                     Some(path.clone())
@@ -1260,11 +1379,9 @@ impl Shell {
                 _ => None,
             };
             applied = true;
-            // An error is already in the status strip: the model put it there.
             let Ok(outcome) = self.model.apply(command) else {
                 continue;
             };
-            // The mode is a show-level action: the stage hears it now, not at the next bar.
             if let Some(mode) = outcome.set_mode {
                 self.send(Command::SetMode(mode));
             }
@@ -1286,27 +1403,71 @@ impl Shell {
         if applied {
             self.update_title();
             if let Some(editor) = self.editor.as_mut() {
-                // An applied edit changes what the views show: paint it, at the 30 fps ceiling.
                 editor.request_paint(Instant::now());
             }
         }
     }
 
-    /// What the widgets asked of the shell this frame: the stage window, thumbnails, the preview.
     fn run_ui_requests(&mut self) {
+        let mut changed_output = false;
         for action in std::mem::take(&mut self.editor_ui.actions) {
             match action {
-                UiAction::ToggleStageFullscreen => self.toggle_fullscreen(),
+                UiAction::SetOutputMode(mode) => {
+                    self.pending_output_mode = Some(mode);
+                    changed_output = true;
+                }
+                UiAction::ToggleStageFullscreen => {
+                    let next = self.next_toggled_output_mode();
+                    self.pending_output_mode = Some(next);
+                    changed_output = true;
+                }
+                UiAction::SetMasterMix(mix) => self.send(Command::SetMasterMix(mix)),
+                UiAction::SetLayerMix(mix) => self.send(Command::SetLayerMix(mix)),
             }
+        }
+        let selected = self.model.selected();
+        if selected != self.last_selected {
+            self.last_selected = selected;
+            self.send(Command::SetSelectedClip(selected));
         }
         for request in self.editor_ui.thumbs.take_requests() {
             self.send(Command::Thumb(request));
         }
         self.sync_preview();
+        if changed_output
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.request_paint(Instant::now());
+        }
     }
 
-    /// Tell the render thread whether anyone is looking at the preview: it is drawn only while
-    /// the control window is on screen and showing it.
+    fn next_toggled_output_mode(&self) -> OutputMode {
+        let preferred_fullscreen = self
+            .monitor_list
+            .iter()
+            .find(|m| !m.primary)
+            .or_else(|| self.monitor_list.first())
+            .map(|m| OutputMode::Fullscreen {
+                monitor_index: m.index,
+            });
+        match self.output_mode {
+            OutputMode::Off => {
+                if let Some(second) = self.monitor_list.iter().find(|m| !m.primary) {
+                    OutputMode::Fullscreen {
+                        monitor_index: second.index,
+                    }
+                } else {
+                    OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    }
+                }
+            }
+            OutputMode::Windowed { .. } => preferred_fullscreen.unwrap_or(OutputMode::Off),
+            OutputMode::Fullscreen { .. } => OutputMode::Off,
+        }
+    }
+
     fn sync_preview(&mut self) {
         let visible = self
             .editor
@@ -1319,7 +1480,6 @@ impl Shell {
         }
     }
 
-    /// The control window's title: the show's file, and a star while it has unsaved edits.
     fn update_title(&mut self) {
         let title = window_title(self.model.path(), self.model.modified());
         if self.title.as_deref() == Some(title.as_str()) {
@@ -1331,81 +1491,120 @@ impl Shell {
         self.title = Some(title);
     }
 
-    /// `F11`: the stage in and out of fullscreen. Leaving fullscreen on a shared screen brings
-    /// the control window back in front, which is the whole point of the key.
-    fn toggle_fullscreen(&mut self) {
-        let now = self.plan.is_some_and(|plan| plan.stage.is_fullscreen());
-        self.fullscreen = Some(!now);
-        self.apply_plan();
-        if now {
-            if let Some(editor) = self.editor.as_ref() {
-                editor.bring_to_front();
-            }
-        } else if let Some(stage) = self.stage_window.as_ref() {
-            // Going fullscreen: the stage comes to the front and takes the keyboard, so that
-            // `Esc` and `F11` reach it when it covers the controls.
-            stage.focus_window();
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor.request_paint(Instant::now());
-        }
-    }
-
-    /// Leave fullscreen (if the stage is in it) and bring the control window to the front.
-    fn back_to_controls(&mut self) {
-        if self.plan.is_some_and(|plan| plan.stage.is_fullscreen())
-            && self.plan.is_some_and(|plan| plan.shared_monitor)
-        {
-            self.fullscreen = Some(false);
-            self.apply_plan();
-        }
+    /// Detach the secondary stage window and revert to `OutputMode::Off` without quitting.
+    fn detach_stage_to_off(&mut self) {
+        self.output_mode = OutputMode::Off;
+        self.pending_output_mode = None;
+        self.stage_window = None;
+        self.stage_applied = StageWindow::Hidden;
+        self.send(Command::DetachSurface);
+        self.log("stage output off (internal monitor only)".to_string());
         if let Some(editor) = self.editor.as_mut() {
             editor.bring_to_front();
             editor.request_paint(Instant::now());
         }
     }
 
-    /// Create the stage window for the current plan, if there is anything to present on.
-    fn create_stage(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(plan) = self.plan else {
-            self.send(Command::DetachSurface);
+    /// Synchronise the OS stage window with `self.output_mode` (hot-spawn, reconfigure, or drop).
+    fn sync_stage_window(&mut self, event_loop: &ActiveEventLoop) {
+        let target = stage_window_for_mode(self.output_mode, &self.monitor_list, self.chrome);
+        if target == StageWindow::Hidden && self.output_mode != OutputMode::Off {
+            self.output_mode = OutputMode::Off;
+        }
+        if target == self.stage_applied && (target == StageWindow::Hidden) == self.stage_window.is_none()
+        {
             return;
-        };
-        self.log(stage_label(plan.stage, &self.monitor_list));
-        let Some(monitor) = plan.stage.monitor().and_then(|index| self.monitor(index)) else {
-            // No monitor at all: leave the stage absent and keep the show running.
-            self.send(Command::DetachSurface);
-            return;
-        };
-        let attributes = Window::default_attributes()
-            .with_title("ilanaVisual - stage (F11 fullscreen, Esc back to the controls)")
-            .with_visible(true);
-        let attributes = match plan.stage {
-            StageWindow::Fullscreen { .. } => attributes
-                .with_decorations(false)
-                .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor)))),
-            StageWindow::Windowed { monitor, area } => match self.stage_place(monitor, area) {
-                Some(place) => attributes
-                    .with_decorations(true)
-                    .with_inner_size(PhysicalSize::new(place.width, place.height))
-                    .with_position(PhysicalPosition::new(place.x, place.y)),
-                None => attributes.with_decorations(true),
-            },
-            StageWindow::Hidden => attributes,
-        };
-        match event_loop.create_window(attributes) {
-            Ok(window) => {
-                self.stage_window = Some(window);
-                self.send_replace_surface();
-            }
-            Err(error) => {
-                self.log(format!("stage window could not be created: {error}"));
+        }
+        match target {
+            StageWindow::Hidden => {
+                self.stage_window = None;
+                self.stage_applied = StageWindow::Hidden;
                 self.send(Command::DetachSurface);
+                self.log("stage output off (internal monitor only)".to_string());
+                if let Some(editor) = self.editor.as_ref() {
+                    editor.bring_to_front();
+                }
             }
+            StageWindow::Fullscreen { monitor } => {
+                let Some(handle) = self.monitor(monitor) else {
+                    self.detach_stage_to_off();
+                    return;
+                };
+                self.log(stage_label(target, &self.monitor_list));
+                if let Some(window) = self.stage_window.as_ref() {
+                    window.set_visible(true);
+                    window.set_decorations(false);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                    window.focus_window();
+                    self.stage_applied = target;
+                    self.send_replace_surface(Some(monitor));
+                } else {
+                    let attributes = Window::default_attributes()
+                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_visible(true)
+                        .with_decorations(false)
+                        .with_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                    match event_loop.create_window(attributes) {
+                        Ok(window) => {
+                            window.focus_window();
+                            self.stage_window = Some(window);
+                            self.stage_applied = target;
+                            self.send_replace_surface(Some(monitor));
+                        }
+                        Err(error) => {
+                            self.log(format!("stage window could not be created: {error}"));
+                            self.detach_stage_to_off();
+                        }
+                    }
+                }
+            }
+            StageWindow::Windowed { monitor, area } => {
+                let place = self.stage_place(monitor, area);
+                self.log(stage_label(target, &self.monitor_list));
+                if let Some(window) = self.stage_window.as_ref() {
+                    window.set_visible(true);
+                    window.set_fullscreen(None);
+                    window.set_decorations(true);
+                    if let Some(place) = place {
+                        window.set_outer_position(PhysicalPosition::new(place.x, place.y));
+                        let _ =
+                            window.request_inner_size(PhysicalSize::new(place.width, place.height));
+                    }
+                    self.stage_applied = target;
+                    self.send_replace_surface(Some(monitor));
+                } else {
+                    let mut attributes = Window::default_attributes()
+                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_visible(true)
+                        .with_decorations(true);
+                    if let Some(place) = place {
+                        attributes = attributes
+                            .with_inner_size(PhysicalSize::new(place.width, place.height))
+                            .with_position(PhysicalPosition::new(place.x, place.y));
+                    }
+                    match event_loop.create_window(attributes) {
+                        Ok(window) => {
+                            self.stage_window = Some(window);
+                            self.stage_applied = target;
+                            self.send_replace_surface(Some(monitor));
+                            if let Some(editor) = self.editor.as_ref() {
+                                editor.bring_to_front();
+                            }
+                        }
+                        Err(error) => {
+                            self.log(format!("stage window could not be created: {error}"));
+                            self.detach_stage_to_off();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
         }
     }
 
-    fn send_replace_surface(&mut self) {
+    fn send_replace_surface(&mut self, monitor: Option<u32>) {
         let Some(window) = self.stage_window.as_ref() else {
             self.send(Command::DetachSurface);
             return;
@@ -1423,7 +1622,7 @@ impl Shell {
         self.send(Command::ReplaceSurface {
             handle,
             size: (size.width.max(1), size.height.max(1)),
-            monitor: self.plan.and_then(|plan| plan.stage.monitor()),
+            monitor,
         });
     }
 
@@ -1431,26 +1630,22 @@ impl Shell {
         if self.render.is_some() {
             return;
         }
-        let (handle, size) = match self.stage_window.as_ref() {
-            Some(window) => {
-                let handle = window
-                    .window_handle()
-                    .ok()
-                    .and_then(|handle| WindowHandle::from_raw(handle.as_raw()));
-                let size = window.inner_size();
-                (handle, (size.width.max(1), size.height.max(1)))
-            }
-            None => (None, (1920, 1080)),
-        };
         let (tx, rx) = channel();
         let project = self.model.project().clone();
-        let monitor = self.plan.and_then(|plan| plan.stage.monitor());
         let proxy = self.proxy.clone();
         let fps = self.fps;
         match std::thread::Builder::new()
             .name("mosh-render".into())
             .spawn(move || {
-                render_main(RenderThread::new(project, handle, size, monitor, rx, proxy, fps))
+                render_main(RenderThread::new(
+                    project,
+                    None,
+                    OFFSCREEN_SIZE,
+                    None,
+                    rx,
+                    proxy,
+                    fps,
+                ))
             }) {
             Ok(thread) => {
                 self.render = Some(RenderHandle {
@@ -1460,45 +1655,6 @@ impl Shell {
             }
             Err(error) => self.log(format!("render thread could not start: {error}")),
         }
-    }
-
-    /// Work out where the windows go now and move the stage there if that changed.
-    fn apply_plan(&mut self) {
-        let plan = window_plan(&self.monitor_list, self.fullscreen, self.chrome);
-        let previous = self.plan.replace(plan);
-        if previous.map(|plan| plan.stage) == Some(plan.stage) {
-            return;
-        }
-        let Some(window) = self.stage_window.as_ref() else {
-            return;
-        };
-        self.log(stage_label(plan.stage, &self.monitor_list));
-        match plan.stage {
-            StageWindow::Hidden => {
-                window.set_visible(false);
-                self.send(Command::DetachSurface);
-                return;
-            }
-            StageWindow::Fullscreen { monitor } => {
-                let Some(monitor) = self.monitor(monitor) else {
-                    return;
-                };
-                window.set_visible(true);
-                window.set_decorations(false);
-                window.set_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
-            }
-            StageWindow::Windowed { monitor, area } => {
-                let Some(place) = self.stage_place(monitor, area) else {
-                    return;
-                };
-                window.set_visible(true);
-                window.set_fullscreen(None);
-                window.set_decorations(true);
-                window.set_outer_position(PhysicalPosition::new(place.x, place.y));
-                let _ = window.request_inner_size(PhysicalSize::new(place.width, place.height));
-            }
-        }
-        self.send_replace_surface();
     }
 
     fn log(&self, text: String) {
@@ -1526,15 +1682,15 @@ fn stage_label(stage: StageWindow, monitors: &[MonitorInfo]) -> String {
     };
     match stage {
         StageWindow::Fullscreen { monitor } => {
-            format!("stage on {} (fullscreen; F11 or Esc leaves it)", name_of(monitor))
+            format!("stage on {} (fullscreen; Esc detaches output)", name_of(monitor))
         }
         StageWindow::Windowed { monitor, area } => format!(
-            "stage on {} (window {}x{} beside the controls; F11 for fullscreen)",
+            "stage on {} (window {}x{}; F11 fullscreen, Esc detaches)",
             name_of(monitor),
             area.width,
             area.height
         ),
-        StageWindow::Hidden => "stage hidden (no monitor)".to_string(),
+        StageWindow::Hidden => "stage output off (internal monitor only)".to_string(),
     }
 }
 
@@ -1558,7 +1714,6 @@ fn read_recent() -> Vec<String> {
         return Vec::new();
     };
     let mut recent = Vec::new();
-    // The file is newest first; `push_recent` puts each path first, so feed it oldest first.
     for line in text.lines().rev() {
         crate::editor::ui::push_recent(&mut recent, line);
     }
@@ -1577,7 +1732,6 @@ fn read_layouts() -> Vec<(String, SavedLayout)> {
         .unwrap_or_default()
 }
 
-/// Best effort, like the recent list.
 fn write_layouts(layouts: &[(String, SavedLayout)]) {
     let Some(path) = layouts_file() else {
         return;
@@ -1588,7 +1742,6 @@ fn write_layouts(layouts: &[(String, SavedLayout)]) {
     let _ = std::fs::write(path, format_layouts(layouts));
 }
 
-/// Best effort: a list that cannot be written is not worth a line during a rehearsal.
 fn write_recent(recent: &[String]) {
     let Some(path) = recent_file() else {
         return;
@@ -1617,13 +1770,12 @@ impl ApplicationHandler<UserEvent> for Shell {
                 mosh_render::DEFAULT_MAX_FPS
             )
         });
+        self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
         self.refresh_monitors(event_loop);
         self.chrome = Chrome::estimate(self.control_scale());
-        self.plan = Some(window_plan(&self.monitor_list, self.fullscreen, self.chrome));
+        // Resolume startup default: only open the control window; never auto-open a stage window.
         self.create_control_window(event_loop);
-        self.create_stage(event_loop);
         self.start_render();
-        // The stage was created last and took the focus: the performer works in the controls.
         if let Some(editor) = self.editor.as_ref() {
             editor.bring_to_front();
         }
@@ -1644,8 +1796,6 @@ impl ApplicationHandler<UserEvent> for Shell {
             == Some(window_id);
         let is_stage = self.stage_window.as_ref().map(Window::id) == Some(window_id);
 
-        // The control window's keys, clicks and scrolls all go to egui: every shortcut is handled
-        // in `editor::ui`, where a key typed into a text field is known not to be one.
         if is_control
             && let Some(editor) = self.editor.as_mut()
         {
@@ -1655,10 +1805,11 @@ impl ApplicationHandler<UserEvent> for Shell {
         match event {
             WindowEvent::CloseRequested => {
                 if is_control {
-                    // The human closed the window they drive the app from: that is a quit.
                     event_loop.exit();
+                } else if is_stage {
+                    // Closing the secondary stage window detaches output back to Off; never quits.
+                    self.detach_stage_to_off();
                 }
-                // A stage window close request is never a reason to end a set: it is ignored.
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -1669,15 +1820,13 @@ impl ApplicationHandler<UserEvent> for Shell {
                         ..
                     },
                 ..
-            } if is_stage => {
-                // The stage has the keyboard when it is fullscreen over the controls: these two
-                // keys are the way back.
-                match logical_key {
-                    Key::Named(NamedKey::Escape) => self.back_to_controls(),
-                    Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
-                    _ => {}
+            } if is_stage => match logical_key {
+                Key::Named(NamedKey::Escape) => self.detach_stage_to_off(),
+                Key::Named(NamedKey::F11) => {
+                    self.pending_output_mode = Some(self.next_toggled_output_mode());
                 }
-            }
+                _ => {}
+            },
             WindowEvent::Moved(_) => {
                 if is_stage || is_control {
                     self.layout_dirty = true;
@@ -1691,14 +1840,12 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.send(Command::Resize(size.width, size.height));
                 }
                 if is_control {
-                    // Minimised or restored: the preview follows the window.
                     self.sync_preview();
                 }
             }
             WindowEvent::Destroyed => {
                 if is_stage {
-                    self.stage_window = None;
-                    self.send(Command::DetachSurface);
+                    self.detach_stage_to_off();
                 } else if is_control {
                     self.editor = None;
                     self.send(Command::SetPreview(false));
@@ -1711,9 +1858,6 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Status(status) => {
-                // The top bar is part of the control window: a changed number is a reason to
-                // paint it, an unchanged one is not, and it is throttled so a running show paints
-                // the window ten times a second for its playhead, not sixty.
                 let changed = self.model.set_status(status);
                 let due = self
                     .last_status_paint
@@ -1740,11 +1884,11 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             UserEvent::ThumbRetry(key) => self.editor_ui.thumbs.retry(key),
             UserEvent::SurfaceLost => {
-                // The stage's surface went away (a monitor was unplugged): re-place the window
-                // where the monitors now say it goes, and rebuild the surface on its handle.
                 self.refresh_monitors(event_loop);
-                self.apply_plan();
-                self.send_replace_surface();
+                self.sync_stage_window(event_loop);
+                if self.stage_window.is_some() {
+                    self.send_replace_surface(self.stage_applied.monitor());
+                }
             }
             UserEvent::Note(text) => self.log(text),
         }
@@ -1752,25 +1896,23 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if let Some(mode) = self.pending_output_mode.take() {
+            self.output_mode = mode;
+            self.sync_stage_window(event_loop);
+        }
         if self.next_monitor_check.is_none_or(|at| now >= at) {
             self.next_monitor_check = Some(now + MONITOR_CHECK);
             self.refresh_monitors(event_loop);
-            self.apply_plan();
-            let hidden = self
-                .plan
-                .is_some_and(|plan| plan.stage == StageWindow::Hidden);
-            if self.stage_window.is_none() && !hidden {
-                // A monitor came back after the stage had no window at all.
-                self.create_stage(event_loop);
-                self.send_replace_surface();
-            }
+            self.sync_stage_window(event_loop);
             self.sync_preview();
-            // Where the performer put the windows, written at most this often.
             self.save_layout();
         }
-        // The control window paints on change only, so an idle app sleeps until the next monitor
-        // check (or the next frame the editor asked for).
         self.paint_editor(now);
+        // Apply any output mode requested during this paint immediately on the same tick.
+        if let Some(mode) = self.pending_output_mode.take() {
+            self.output_mode = mode;
+            self.sync_stage_window(event_loop);
+        }
         let mut next = self.next_monitor_check.unwrap_or(now + MONITOR_CHECK);
         if let Some(editor) = self.editor.as_ref()
             && let Some(at) = editor.next_paint_at()

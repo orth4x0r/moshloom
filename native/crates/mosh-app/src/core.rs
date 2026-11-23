@@ -1091,6 +1091,7 @@ pub fn default_project() -> Project {
                     param: 0.0,
                 }],
                 transition_in: default_transition(row, visualizer),
+                custom_transition: false,
                 follow: FollowAction::None,
                 follow_after_bars: 8,
                 react_to_events: true,
@@ -1111,6 +1112,11 @@ pub fn default_project() -> Project {
             layers,
             scenes,
             quantize: LaunchQuantize::Bar,
+            default_transition: Transition {
+                kind: TransitionKind::Datamosh,
+                beats: 2.0,
+            },
+            use_default_transition: true,
         },
         ..Project::default()
     }
@@ -1186,6 +1192,7 @@ pub fn simple_clip(id: u32, visualizer: &str) -> Clip {
         pulse_depth: [0.0; 4],
         effects: Vec::new(),
         transition_in: Transition::default(),
+        custom_transition: false,
         follow: FollowAction::None,
         follow_after_bars: 4,
         react_to_events: false,
@@ -1222,6 +1229,7 @@ pub fn arrangement_project(spans: &[(u32, f64, f64)], songs: &[(&str, f64)]) -> 
             layers: vec![Layer::default()],
             scenes: Vec::new(),
             quantize: LaunchQuantize::Bar,
+            ..SessionGrid::default()
         },
         ..Project::default()
     }
@@ -1283,6 +1291,8 @@ pub struct Status {
     pub locked: bool,
     /// An APC mini is attached.
     pub pads: bool,
+    /// 24-band Mel spectrum quantized to 32 steps (0..=248), so silent/idle frames compare equal.
+    pub mel: [u8; 24],
 }
 
 impl Status {
@@ -1291,6 +1301,10 @@ impl Status {
     /// compare equal and the control window is left alone.
     pub fn from_frame(frame: &Frame, gpu_ms: f32, cpu_ms: f32, lamps: [f32; 3]) -> Status {
         let round = |value: f32, steps: f32| (value * steps).round() / steps;
+        let mel = frame
+            .analysis
+            .mel
+            .map(|band| ((band.clamp(0.0, 1.0) * 31.0).round() as u8) * 8);
         Status {
             mode: frame.mode.into(),
             source: SourceName(frame.source),
@@ -1311,6 +1325,7 @@ impl Status {
             stopping: frame.grid.stopping,
             locked: frame.locked,
             pads: frame.pads,
+            mel,
         }
     }
 }

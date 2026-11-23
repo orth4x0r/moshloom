@@ -501,6 +501,26 @@ impl Compositor {
         self.segment(None, &layers, CompositeTarget::Output(out))
     }
 
+    /// Composites `layers` into `out`, bottom layer first, and optionally records a preview and
+    /// thumbnail [`AsyncReadback`](crate::AsyncReadback) inside the same submission.
+    ///
+    /// This is the offscreen counterpart of `Stage::present_with_capture` when no secondary stage
+    /// window is attached (`OutputMode::Off`): the internal monitor and clip thumbnails stay live
+    /// without opening a swapchain.
+    pub fn composite_with_readback(
+        &mut self,
+        layers: &[(&LayerTarget, BlendMode, f32)],
+        out: &OutputImage,
+        preview: Option<(&mut crate::AsyncReadback, Option<&LayerTarget>)>,
+        capture: Option<(&mut crate::AsyncReadback, &LayerTarget, u64)>,
+    ) -> Result<(), RenderError> {
+        let layers: Vec<StackInput<'_>> = layers
+            .iter()
+            .map(|(target, blend, opacity)| StackInput::new(target, *blend, *opacity))
+            .collect();
+        self.segment_with_readback(None, &layers, CompositeTarget::Output(out), preview, capture)
+    }
+
     /// Composites `layers` over `base` into `out`: the layers above an `Adjustment` layer drawn
     /// over the adjusted group, or a whole stack that has a `Mask` layer in it.
     ///
@@ -543,6 +563,17 @@ impl Compositor {
         base: Option<&LayerTarget>,
         layers: &[StackInput<'_>],
         target: CompositeTarget<'_>,
+    ) -> Result<(), RenderError> {
+        self.segment_with_readback(base, layers, target, None, None)
+    }
+
+    fn segment_with_readback(
+        &mut self,
+        base: Option<&LayerTarget>,
+        layers: &[StackInput<'_>],
+        target: CompositeTarget<'_>,
+        preview: Option<(&mut crate::AsyncReadback, Option<&LayerTarget>)>,
+        capture: Option<(&mut crate::AsyncReadback, &LayerTarget, u64)>,
     ) -> Result<(), RenderError> {
         if layers.len() > MAX_LAYERS {
             return Err(RenderError::TooManyLayers {
@@ -800,9 +831,30 @@ impl Compositor {
                 | vk::PipelineStageFlags::TRANSFER,
             dst_access: vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
         };
+        if let Some((readback, cap_target, tag)) = capture {
+            readback.record(self.cmd, crate::readback::target_source(cap_target), tag);
+            cap_target.set_front_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+        let mut preview_consumed_output = false;
+        if let Some((readback, override_target)) = preview {
+            match override_target {
+                Some(override_target) => {
+                    readback.record(self.cmd, crate::readback::target_source(override_target), 0);
+                    override_target.set_front_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                }
+                None => {
+                    if let CompositeTarget::Output(out) = &target {
+                        readback.record(self.cmd, crate::readback::output_source(out), 0);
+                        preview_consumed_output = true;
+                    }
+                }
+            }
+        }
         match &target {
             CompositeTarget::Output(out) => {
-                cmd_barrier(&self.device, self.cmd, out.image(), output_barrier());
+                if !preview_consumed_output {
+                    cmd_barrier(&self.device, self.cmd, out.image(), output_barrier());
+                }
             }
             CompositeTarget::Layer(layer) => {
                 cmd_barrier(

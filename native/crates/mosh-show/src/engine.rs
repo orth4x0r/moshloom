@@ -15,7 +15,8 @@
 
 use mosh_core::{
     ActiveTransition, AnalysisFrame, Clip, ClipId, ClipParams, ControlEvent, EventFlags,
-    FollowAction, LaunchQuantize, LayerState, Project, RenderPlan, ShowMode, TransitionKind,
+    FollowAction, LaunchQuantize, LayerState, Project, RenderPlan, ShowMode, Transition,
+    TransitionKind,
 };
 use rand_pcg::Pcg64;
 use rand_pcg::rand_core::{Rng, SeedableRng};
@@ -85,6 +86,8 @@ struct LayerRt {
     /// The procedural seed behind `base` (`Clip.params.seed` for a fixed look).
     seed: u64,
     transition: Option<ActiveTransition>,
+    /// Beat duration of the active transition (resolved at launch from clip or default transition).
+    transition_beats: f32,
     /// Bar boundaries the clip has been playing.
     bars_playing: u32,
     /// A Session launch holds this layer against the arrangement.
@@ -101,6 +104,7 @@ impl Default for LayerRt {
             base: [0.0; 8],
             seed: 0,
             transition: None,
+            transition_beats: 0.0,
             bars_playing: 0,
             overridden: false,
             manual_p: [None; 8],
@@ -436,13 +440,17 @@ impl Show {
         } else {
             (clip.params.seed, authored_positions(&clip))
         };
-        let transition = match self.layers[layer].clip {
-            Some(from) if cuts_into(&clip) => Some(ActiveTransition {
-                kind: clip.transition_in.kind,
-                progress: 0.0,
-                from: Some(from),
-            }),
-            _ => None,
+        let tr = self.effective_transition(&clip);
+        let (transition, transition_beats) = match self.layers[layer].clip {
+            Some(from) if cuts_into(tr) => (
+                Some(ActiveTransition {
+                    kind: tr.kind,
+                    progress: 0.0,
+                    from: Some(from),
+                }),
+                tr.beats,
+            ),
+            _ => (None, 0.0),
         };
         if transition.is_some_and(|t| t.kind == TransitionKind::Strobe) {
             self.flash = true;
@@ -454,6 +462,7 @@ impl Show {
         state.base = base;
         state.seed = seed;
         state.transition = transition;
+        state.transition_beats = transition_beats;
         state.bars_playing = 0;
         state.manual_p = [None; 8];
         state.overridden = state.overridden || (manual && self.mode == ShowMode::Arrangement);
@@ -469,6 +478,7 @@ impl Show {
         state.base = [0.0; 8];
         state.seed = 0;
         state.transition = None;
+        state.transition_beats = 0.0;
         state.bars_playing = 0;
         state.manual_p = [None; 8];
         state.overridden = state.overridden || (manual && self.mode == ShowMode::Arrangement);
@@ -645,11 +655,7 @@ impl Show {
             if self.layers[layer].transition.is_none() {
                 continue;
             }
-            let beats = self.layers[layer]
-                .clip
-                .and_then(|id| self.project.clips.iter().find(|c| c.id == id))
-                .map(|c| c.transition_in.beats)
-                .unwrap_or(0.0);
+            let beats = self.layers[layer].transition_beats;
             let done = if beats <= 0.0 {
                 true
             } else {
@@ -664,7 +670,19 @@ impl Show {
             };
             if done {
                 self.layers[layer].transition = None;
+                self.layers[layer].transition_beats = 0.0;
             }
+        }
+    }
+
+    /// Resolve which transition applies when `clip` enters: its per-clip override when
+    /// `custom_transition` is set (or when show default transitions are disabled), otherwise the
+    /// Resolume-style show `default_transition`.
+    fn effective_transition(&self, clip: &Clip) -> Transition {
+        if clip.custom_transition || !self.project.session.use_default_transition {
+            clip.transition_in
+        } else {
+            self.project.session.default_transition
         }
     }
 
@@ -713,7 +731,7 @@ fn authored_positions(clip: &Clip) -> [f32; 8] {
     clip.params.p.map(|value| value.clamp(0.0, 1.0))
 }
 
-/// Does this clip's `transition_in` ask for something to cross from?
-fn cuts_into(clip: &Clip) -> bool {
-    clip.transition_in.kind != TransitionKind::Cut && clip.transition_in.beats > 0.0
+/// Does this transition ask for something to cross from?
+fn cuts_into(tr: Transition) -> bool {
+    tr.kind != TransitionKind::Cut && tr.beats > 0.0
 }

@@ -65,6 +65,7 @@ mod tests {
             pulse_depth: [0.5; 4],
             effects: Vec::new(),
             transition_in: Transition::default(),
+            custom_transition: false,
             follow: FollowAction::RandomProcedural,
             follow_after_bars: 4,
             react_to_events: false,

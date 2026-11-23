@@ -226,6 +226,164 @@ impl StageWindow {
     }
 }
 
+/// Where the show's output is sent.
+///
+/// Startup always defaults to [`OutputMode::Off`] (Resolume behavior: internal monitor only,
+/// never hijacking a connected display until the performer explicitly routes output).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    /// Internal Output Monitor only; no secondary OS stage window.
+    #[default]
+    Off,
+    /// Bordered, resizable stage window at the given client dimensions.
+    Windowed { width: u32, height: u32 },
+    /// Borderless fullscreen stage window on the display at `monitor_index`.
+    Fullscreen { monitor_index: u32 },
+}
+
+impl OutputMode {
+    pub fn is_active(self) -> bool {
+        !matches!(self, OutputMode::Off)
+    }
+
+    pub fn is_fullscreen(self) -> bool {
+        matches!(self, OutputMode::Fullscreen { .. })
+    }
+
+    pub fn monitor_index(self) -> Option<u32> {
+        match self {
+            OutputMode::Fullscreen { monitor_index } => Some(monitor_index),
+            OutputMode::Off | OutputMode::Windowed { .. } => None,
+        }
+    }
+}
+
+/// What the top-right Output Monitor viewport displays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorSource {
+    /// Final composited stage output (after master opacity / blackout / solo / bypass).
+    #[default]
+    Program,
+    /// The currently selected clip's layer output, if that clip is live on a layer.
+    SelectedClip,
+}
+
+/// Live master output controls applied immediately in the render thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterMix {
+    pub opacity: f32,
+    pub blackout: bool,
+    pub hold: bool,
+    pub monitor_source: MonitorSource,
+}
+
+impl Default for MasterMix {
+    fn default() -> MasterMix {
+        MasterMix {
+            opacity: 1.0,
+            blackout: false,
+            hold: false,
+            monitor_source: MonitorSource::Program,
+        }
+    }
+}
+
+/// Per-layer performance mix overrides (Bypass / Solo) applied immediately in the render thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerMix {
+    pub bypass: [bool; 8],
+    pub solo: [bool; 8],
+}
+
+impl LayerMix {
+    /// Whether `layer` contributes to the composite under current Bypass/Solo state.
+    pub fn is_active(&self, layer: usize) -> bool {
+        if layer >= 8 {
+            return true;
+        }
+        if self.bypass[layer] {
+            return false;
+        }
+        let any_solo = self.solo.iter().any(|&s| s);
+        !any_solo || self.solo[layer]
+    }
+
+    pub fn is_bypassed(&self, layer: usize) -> bool {
+        layer < 8 && self.bypass[layer]
+    }
+
+    pub fn is_soloed(&self, layer: usize) -> bool {
+        layer < 8 && self.solo[layer]
+    }
+
+    pub fn has_solo(&self) -> bool {
+        self.solo.iter().any(|&s| s)
+    }
+
+    pub fn toggle_bypass(&mut self, layer: usize) {
+        if layer < 8 {
+            self.bypass[layer] = !self.bypass[layer];
+        }
+    }
+
+    pub fn toggle_solo(&mut self, layer: usize) {
+        if layer < 8 {
+            self.solo[layer] = !self.solo[layer];
+        }
+    }
+}
+
+/// Resolve an explicit [`OutputMode`] into a concrete [`StageWindow`] placement.
+pub fn stage_window_for_mode(
+    mode: OutputMode,
+    monitors: &[MonitorInfo],
+    chrome: Chrome,
+) -> StageWindow {
+    match mode {
+        OutputMode::Off => StageWindow::Hidden,
+        OutputMode::Fullscreen { monitor_index } => {
+            if monitors.iter().any(|m| m.index == monitor_index) {
+                StageWindow::Fullscreen {
+                    monitor: monitor_index,
+                }
+            } else {
+                StageWindow::Hidden
+            }
+        }
+        OutputMode::Windowed { width, height } => {
+            let target = monitors
+                .iter()
+                .find(|m| !m.primary)
+                .or_else(|| monitors.iter().find(|m| m.primary))
+                .or_else(|| monitors.first());
+            let Some(info) = target else {
+                return StageWindow::Hidden;
+            };
+            let outer_w = (width + chrome.width).min(info.work.width).max(320);
+            let outer_h = (height + chrome.height).min(info.work.height).max(200);
+            let area = Area {
+                x: info.work.x + (info.work.width as i32 - outer_w as i32) / 2,
+                y: info.work.y + (info.work.height as i32 - outer_h as i32) / 2,
+                width: outer_w,
+                height: outer_h,
+            };
+            StageWindow::Windowed {
+                monitor: info.index,
+                area,
+            }
+        }
+    }
+}
+
+/// Full-work-area placement for the control window when running standalone (`OutputMode::Off`).
+pub fn control_plan_standalone(monitors: &[MonitorInfo]) -> Option<(u32, Area)> {
+    let primary = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())?;
+    Some((primary.index, primary.work))
+}
+
 /// Where both windows go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowPlan {
@@ -795,5 +953,57 @@ mod tests {
         assert!(!usable(window(100, -400, 800, 450), &alone, chrome));
         // Hanging off the right edge with a sliver showing: not enough to grab.
         assert!(!usable(window(2500, 100, 800, 450), &alone, chrome));
+    }
+
+    #[test]
+    fn output_mode_defaults_off_and_routes_cleanly() {
+        assert_eq!(OutputMode::default(), OutputMode::Off);
+        assert!(!OutputMode::Off.is_active());
+        let monitors = [
+            MonitorInfo::new(0, "Laptop", true, 2560, 1600),
+            MonitorInfo::new(1, "Projector", false, 1920, 1080).at(2560, 0),
+        ];
+        let chrome = Chrome::estimate(1.0);
+        // Resolume default: even with 2 monitors plugged in, Off produces StageWindow::Hidden.
+        assert_eq!(stage_window_for_mode(OutputMode::Off, &monitors, chrome), StageWindow::Hidden);
+        assert_eq!(
+            stage_window_for_mode(OutputMode::Fullscreen { monitor_index: 1 }, &monitors, chrome),
+            StageWindow::Fullscreen { monitor: 1 }
+        );
+        // Unplugged monitor index reverts cleanly to Hidden.
+        assert_eq!(
+            stage_window_for_mode(OutputMode::Fullscreen { monitor_index: 5 }, &monitors, chrome),
+            StageWindow::Hidden
+        );
+        // Windowed stage centers on external monitor if available.
+        match stage_window_for_mode(OutputMode::Windowed { width: 1280, height: 720 }, &monitors, chrome) {
+            StageWindow::Windowed { monitor, area } => {
+                assert_eq!(monitor, 1);
+                assert!(area.width >= 1280 && area.height >= 720);
+            }
+            other => panic!("expected windowed stage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn layer_mix_bypass_and_solo_semantics() {
+        let mut mix = LayerMix::default();
+        for i in 0..8 {
+            assert!(mix.is_active(i));
+        }
+        mix.bypass[1] = true;
+        assert!(mix.is_active(0));
+        assert!(!mix.is_active(1));
+        assert!(mix.is_active(2));
+
+        // Soloing layer 2 mutes 0 and 3, keeps 2; bypass still overrides solo.
+        mix.solo[2] = true;
+        assert!(!mix.is_active(0));
+        assert!(!mix.is_active(1));
+        assert!(mix.is_active(2));
+        assert!(!mix.is_active(3));
+
+        mix.bypass[2] = true;
+        assert!(!mix.is_active(2));
     }
 }

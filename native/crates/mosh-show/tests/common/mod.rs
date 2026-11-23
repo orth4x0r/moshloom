@@ -46,6 +46,7 @@ pub fn clip(id: ClipId) -> Clip {
         pulse_depth: [0.0; 4],
         effects: Vec::new(),
         transition_in: mosh_core::Transition::default(),
+        custom_transition: false,
         follow: FollowAction::None,
         follow_after_bars: 1,
         react_to_events: false,
@@ -76,6 +77,7 @@ pub fn grid(rows: &[&[Option<ClipId>]], quantize: LaunchQuantize) -> SessionGrid
             .map(|(i, cells)| SceneRow { name: format!("scene{i}"), cells: cells.to_vec() })
             .collect(),
         quantize,
+        ..SessionGrid::default()
     }
 }
 

@@ -20,9 +20,10 @@ use mosh_core::{BlendMode, Layer, LayerKind};
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
-use crate::editor::ui::{DragPayload, EditorUi, clip_slot, thumb_params};
+use crate::editor::ui::{DragPayload, EditorUi, UiAction, clip_slot, thumb_params};
 
 const CELL: f32 = 46.0;
+const MIXER_H: f32 = 30.0;
 const ADD: f32 = 30.0;
 const LAUNCH: f32 = 30.0;
 /// A column is never narrower than this: below it a clip's name is a few letters and the
@@ -222,6 +223,11 @@ pub(super) fn layer_header(
     let header = ui.interact(rect, ui.scope_id().with(("layer_menu", index)), Sense::click());
     ui.painter().rect_filled(rect, 0.0, theme::PANEL);
     widgets::kind_texture(ui.painter(), rect, layer.kind);
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
+        0.0,
+        theme::kind_color(layer.kind),
+    );
     let rects = header_layout(rect);
 
     ui.painter().rect_filled(
@@ -375,213 +381,330 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let scenes_w = scene_width(area.width());
     let narrow = scenes_w < 130.0;
 
+    let footer_h = MIXER_H + 6.0;
+    let scroll_h = (area.height() - footer_h).max(60.0);
+    let scenes_x = (area.left() + columns_width).min(area.right() - scenes_w);
+    let mut horiz_offset = 0.0_f32;
+
     // The rows scroll up and down as one. The layer columns scroll sideways on their own when
     // there are more of them than fit, so the scene column (the launch buttons) stays in view.
-    egui::ScrollArea::vertical()
-        .id_salt("session_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let height = header_h + CELL * grid.scenes.len() as f32 + CELL + 20.0;
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-            let scenes_x = (rect.left() + columns_width).min(rect.right() - scenes_w);
-            let columns = Rect::from_min_max(
-                rect.min,
-                Pos2::new(scenes_x - 4.0, rect.top() + header_h + CELL * grid.scenes.len() as f32 + 12.0),
-            );
-            ui.scope_builder(UiBuilder::new().max_rect(columns).id_salt("columns"), |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("session_columns")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(columns_width, columns.height() - 12.0),
-                            Sense::hover(),
-                        );
-                        let column_x = |layer: usize| rect.left() + column * layer as f32;
-                        // Column headers.
-                        for (index, layer) in grid.layers.iter().enumerate() {
-                            let header = Rect::from_min_size(
-                                Pos2::new(column_x(index), rect.top()),
-                                Vec2::new(column - 2.0, header_h - 2.0),
+    let grid_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), scroll_h));
+    ui.scope_builder(UiBuilder::new().max_rect(grid_rect).id_salt("session_grid"), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("session_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let slots_bottom = header_h + CELL * grid.scenes.len() as f32;
+                let height = slots_bottom + 12.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+                let columns = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(scenes_x - 4.0, rect.top() + slots_bottom + 8.0),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(columns).id_salt("columns"), |ui| {
+                    let h_out = egui::ScrollArea::horizontal()
+                        .id_salt("session_columns")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(columns_width, columns.height() - 4.0),
+                                Sense::hover(),
                             );
-                            layer_header(
-                                ui,
-                                header,
-                                index,
-                                layer,
-                                model,
-                                &mut state.header_probe,
-                                out,
-                            );
-                        }
-                        if can_add {
-                            let plus = Rect::from_min_size(
-                                Pos2::new(column_x(layers) + 2.0, rect.top() + 6.0),
-                                Vec2::splat(ADD - 6.0),
-                            );
-                            if widgets::icon_button(
-                                ui,
-                                plus,
-                                "add_layer",
-                                theme::RAISED,
-                                theme::DIM,
-                                widgets::plus_icon,
-                            )
-                            .on_hover_text("add a layer on top")
-                            .clicked()
-                            {
-                                out.push(Command::AddLayer);
-                            }
-                        }
-                        // The slots.
-                        for (scene, row) in grid.scenes.iter().enumerate() {
-                            let y = rect.top() + header_h + CELL * scene as f32;
-                            for layer in 0..layers {
-                                let cell = Rect::from_min_size(
-                                    Pos2::new(column_x(layer), y),
-                                    Vec2::new(column - 2.0, CELL - 2.0),
+                            let column_x = |layer: usize| rect.left() + column * layer as f32;
+                            // Column headers.
+                            for (index, layer) in grid.layers.iter().enumerate() {
+                                let header = Rect::from_min_size(
+                                    Pos2::new(column_x(index), rect.top()),
+                                    Vec2::new(column - 2.0, header_h - 2.0),
                                 );
-                                if !ui.is_rect_visible(cell) {
-                                    continue;
-                                }
-                                let clip = row.cells.get(layer).copied().flatten();
-                                slot(ui, state, model, cell, layer, scene, clip, out);
+                                layer_header(
+                                    ui,
+                                    header,
+                                    index,
+                                    layer,
+                                    model,
+                                    &mut state.header_probe,
+                                    out,
+                                );
                             }
-                        }
-                    });
-            });
-            ui.painter().text(
-                Pos2::new(scenes_x + 8.0, rect.top() + header_h - 12.0),
-                Align2::LEFT_BOTTOM,
-                if narrow {
-                    "SCENES  1-9"
-                } else {
-                    "SCENES   keys 1-9 launch"
-                },
-                theme::small(),
-                theme::FAINT,
-            );
-
-            // The scene column.
-            for (scene, row) in grid.scenes.iter().enumerate() {
-                let y = rect.top() + header_h + CELL * scene as f32;
-                // The scene's launch button.
-                let button = Rect::from_min_size(
-                    Pos2::new(scenes_x, y),
-                    Vec2::new(scenes_w - 2.0, CELL - 2.0),
-                );
-                if !ui.is_rect_visible(button) {
-                    continue;
-                }
-                let response =
-                    ui.interact(button, ui.scope_id().with(("scene", scene)), Sense::click());
-                let on = (0..layers.min(8)).any(|layer| {
-                    status.scene[layer] == Some(scene as u16) && status.playing[layer].is_some()
+                            if can_add {
+                                let plus = Rect::from_min_size(
+                                    Pos2::new(column_x(layers) + 2.0, rect.top() + 6.0),
+                                    Vec2::splat(ADD - 6.0),
+                                );
+                                if widgets::icon_button(
+                                    ui,
+                                    plus,
+                                    "add_layer",
+                                    theme::RAISED,
+                                    theme::DIM,
+                                    widgets::plus_icon,
+                                )
+                                .on_hover_text("add a layer on top")
+                                .clicked()
+                                {
+                                    out.push(Command::AddLayer);
+                                }
+                            }
+                            // The slots.
+                            for (scene, row) in grid.scenes.iter().enumerate() {
+                                let y = rect.top() + header_h + CELL * scene as f32;
+                                for layer in 0..layers {
+                                    let cell = Rect::from_min_size(
+                                        Pos2::new(column_x(layer), y),
+                                        Vec2::new(column - 2.0, CELL - 2.0),
+                                    );
+                                    if !ui.is_rect_visible(cell) {
+                                        continue;
+                                    }
+                                    let clip = row.cells.get(layer).copied().flatten();
+                                    slot(ui, state, model, cell, layer, scene, clip, out);
+                                }
+                            }
+                        });
+                    horiz_offset = h_out.state.clamped_offset().x;
                 });
-                let queued =
-                    (0..layers.min(8)).any(|layer| status.queued[layer] == Some(scene as u16));
-                let lit = on || (queued && blink(ui));
-                ui.painter().rect_filled(
-                    button,
-                    theme::RADIUS,
-                    if response.hovered() {
-                        theme::HOVER
-                    } else {
-                        theme::RAISED
-                    },
-                );
-                let launch = Rect::from_min_size(button.min, Vec2::new(LAUNCH, button.height()));
-                if lit {
-                    ui.painter().rect_filled(launch, theme::RADIUS, theme::ACCENT);
-                }
-                widgets::play_icon(
-                    ui.painter(),
-                    launch,
-                    if lit { theme::ON_ACCENT } else { theme::TEXT },
-                );
-                let label = Rect::from_min_max(
-                    Pos2::new(launch.right() + 6.0, button.top()),
-                    Pos2::new(button.right() - 6.0, button.bottom()),
-                );
-                clipped_text(
-                    ui.painter(),
-                    label,
-                    Align2::LEFT_CENTER,
-                    &format!("{}   {}", scene + 1, row.name),
-                    theme::body(),
-                    if model.selected_scene() == Some(scene) {
-                        theme::TEXT
-                    } else {
-                        theme::DIM
-                    },
-                );
-                if response.clicked() {
-                    out.push(Command::LaunchScene(scene));
-                    out.push(Command::SelectScene(scene));
-                }
-                response
-                    .on_hover_text("launch every clip of this row (right-click: rename, remove)")
-                    .context_menu(|ui| {
-                        ui.label("scene name");
-                        if let Some(name) = widgets::text_field(
-                            ui,
-                            &mut state.draft,
-                            widgets::field_key(("scene_name", scene)),
-                            &row.name,
-                            140.0,
-                            "name",
-                            1,
-                        ) {
-                            out.push(Command::RenameScene { scene, name });
-                        }
-                        if ui.button("Remove this scene").clicked() {
-                            out.push(Command::RemoveScene(scene));
-                            ui.close();
-                        }
-                    });
-            }
-
-            // Under the scene column: stop everything, and a new scene (side by side where the
-            // column is wide enough for both labels, one under the other where it is not).
-            let y = rect.top() + header_h + CELL * grid.scenes.len() as f32 + 4.0;
-            let (stop_all, add_scene) = if narrow {
-                let size = Vec2::new(scenes_w - 2.0, 24.0);
-                (
-                    Rect::from_min_size(Pos2::new(scenes_x, y), size),
-                    Rect::from_min_size(Pos2::new(scenes_x, y + 28.0), size),
-                )
-            } else {
-                let size = Vec2::new((scenes_w - 6.0) * 0.5, CELL - 12.0);
-                (
-                    Rect::from_min_size(Pos2::new(scenes_x, y), size),
-                    Rect::from_min_size(Pos2::new(scenes_x + size.x + 4.0, y), size),
-                )
-            };
-            if widgets::flat_button(ui, stop_all, "stop_all", "Stop all", false)
-                .on_hover_text("stop every layer (0)")
-                .clicked()
-            {
-                for layer in 0..layers {
-                    out.push(Command::StopLayer(layer));
-                }
-            }
-            if widgets::flat_button(ui, add_scene, "add_scene", "+ Scene", false)
-                .on_hover_text("add a scene row")
-                .clicked()
-            {
-                out.push(Command::AddScene);
-            }
-            if grid.scenes.is_empty() || project.clips.is_empty() {
                 ui.painter().text(
-                    Pos2::new(rect.left() + 8.0, y + 6.0),
-                    Align2::LEFT_TOP,
-                    "Drag a visualizer from the browser onto a slot to make a clip.",
-                    theme::body(),
-                    theme::DIM,
+                    Pos2::new(scenes_x + 8.0, rect.top() + header_h - 12.0),
+                    Align2::LEFT_BOTTOM,
+                    if narrow {
+                        "SCENES  1-9"
+                    } else {
+                        "SCENES   keys 1-9 launch"
+                    },
+                    theme::small(),
+                    theme::FAINT,
                 );
+
+                // The scene column.
+                for (scene, row) in grid.scenes.iter().enumerate() {
+                    let y = rect.top() + header_h + CELL * scene as f32;
+                    // The scene's launch button.
+                    let button = Rect::from_min_size(
+                        Pos2::new(scenes_x, y),
+                        Vec2::new(scenes_w - 2.0, CELL - 2.0),
+                    );
+                    if !ui.is_rect_visible(button) {
+                        continue;
+                    }
+                    let response =
+                        ui.interact(button, ui.scope_id().with(("scene", scene)), Sense::click());
+                    let on = (0..layers.min(8)).any(|layer| {
+                        status.scene[layer] == Some(scene as u16) && status.playing[layer].is_some()
+                    });
+                    let queued =
+                        (0..layers.min(8)).any(|layer| status.queued[layer] == Some(scene as u16));
+                    let lit = on || (queued && blink(ui));
+                    ui.painter().rect_filled(
+                        button,
+                        theme::RADIUS,
+                        if response.hovered() {
+                            theme::HOVER
+                        } else {
+                            theme::RAISED
+                        },
+                    );
+                    let launch = Rect::from_min_size(button.min, Vec2::new(LAUNCH, button.height()));
+                    if lit {
+                        ui.painter().rect_filled(launch, theme::RADIUS, theme::ACCENT);
+                    }
+                    widgets::play_icon(
+                        ui.painter(),
+                        launch,
+                        if lit { theme::ON_ACCENT } else { theme::TEXT },
+                    );
+                    let label = Rect::from_min_max(
+                        Pos2::new(launch.right() + 6.0, button.top()),
+                        Pos2::new(button.right() - 6.0, button.bottom()),
+                    );
+                    clipped_text(
+                        ui.painter(),
+                        label,
+                        Align2::LEFT_CENTER,
+                        &format!("{}   {}", scene + 1, row.name),
+                        theme::body(),
+                        if model.selected_scene() == Some(scene) {
+                            theme::TEXT
+                        } else {
+                            theme::DIM
+                        },
+                    );
+                    if response.clicked() {
+                        out.push(Command::LaunchScene(scene));
+                        out.push(Command::SelectScene(scene));
+                    }
+                    response
+                        .on_hover_text("launch every clip of this row (right-click: rename, remove)")
+                        .context_menu(|ui| {
+                            ui.label("scene name");
+                            if let Some(name) = widgets::text_field(
+                                ui,
+                                &mut state.draft,
+                                widgets::field_key(("scene_name", scene)),
+                                &row.name,
+                                140.0,
+                                "name",
+                                1,
+                            ) {
+                                out.push(Command::RenameScene { scene, name });
+                            }
+                            if ui.button("Remove this scene").clicked() {
+                                out.push(Command::RemoveScene(scene));
+                                ui.close();
+                            }
+                        });
+                }
+
+                if grid.scenes.is_empty() || project.clips.is_empty() {
+                    let y = rect.top() + header_h + CELL * grid.scenes.len() as f32 + 4.0;
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 8.0, y + 6.0),
+                        Align2::LEFT_TOP,
+                        "Drag a visualizer from the browser onto a slot to make a clip.",
+                        theme::body(),
+                        theme::DIM,
+                    );
+                }
+            });
+    });
+
+    // Pinned Ableton-style mixer footer: per-layer Bypass (B), Solo (S), Stop + Stop all / + Scene.
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(area.left(), area.bottom() - footer_h),
+        area.max,
+    );
+    ui.painter().rect_filled(footer_rect, 0.0, theme::BG);
+    ui.painter()
+        .hline(footer_rect.x_range(), footer_rect.top(), theme::line());
+
+    let mixer_clip = Rect::from_min_max(
+        Pos2::new(footer_rect.left(), footer_rect.top() + 1.0),
+        Pos2::new((scenes_x - 4.0).max(footer_rect.left()), footer_rect.bottom()),
+    );
+    let mut mix_changed = false;
+    ui.scope_builder(UiBuilder::new().max_rect(mixer_clip).id_salt("session_mixer_footer"), |ui| {
+        ui.set_clip_rect(mixer_clip.intersect(ui.clip_rect()));
+        for layer in 0..layers {
+            let x = footer_rect.left() + column * layer as f32 - horiz_offset;
+            let strip = Rect::from_min_size(
+                Pos2::new(x, footer_rect.top() + 4.0),
+                Vec2::new(column - 2.0, MIXER_H - 2.0),
+            );
+            if strip.right() <= mixer_clip.left() || strip.left() >= mixer_clip.right() {
+                continue;
             }
-        });
+            ui.painter().rect_filled(strip, theme::RADIUS, theme::PANEL);
+            ui.painter().rect_stroke(
+                strip,
+                theme::RADIUS,
+                theme::line(),
+                StrokeKind::Inside,
+            );
+            let idx = layer.min(7);
+            let pad = 3.0;
+            let gap = 3.0;
+            let btn_h = strip.height() - pad * 2.0;
+            let btn_w = ((strip.width() - pad * 2.0 - gap * 2.0) / 3.0).max(22.0);
+            let b_rect = Rect::from_min_size(
+                Pos2::new(strip.left() + pad, strip.top() + pad),
+                Vec2::new(btn_w, btn_h),
+            );
+            let s_rect = Rect::from_min_size(
+                Pos2::new(b_rect.right() + gap, strip.top() + pad),
+                Vec2::new(btn_w, btn_h),
+            );
+            let x_rect = Rect::from_min_size(
+                Pos2::new(s_rect.right() + gap, strip.top() + pad),
+                Vec2::new(
+                    (strip.right() - pad - (s_rect.right() + gap)).max(20.0),
+                    btn_h,
+                ),
+            );
+            let bypassed = state.layer_mix.bypass[idx];
+            if mix_pill(
+                ui,
+                b_rect,
+                ("layer_bypass", layer),
+                "B",
+                bypassed,
+                theme::AMBER,
+                "Bypass / mute this layer immediately",
+            ) {
+                state.layer_mix.bypass[idx] = !bypassed;
+                state.selected_layer = layer;
+                mix_changed = true;
+            }
+            let soloed = state.layer_mix.solo[idx];
+            if mix_pill(
+                ui,
+                s_rect,
+                ("layer_solo", layer),
+                "S",
+                soloed,
+                theme::ACCENT,
+                "Solo this layer immediately",
+            ) {
+                state.layer_mix.solo[idx] = !soloed;
+                state.selected_layer = layer;
+                mix_changed = true;
+            }
+            if widgets::icon_button(
+                ui,
+                x_rect,
+                ("footer_stop", layer),
+                theme::RAISED,
+                theme::DIM,
+                widgets::stop_icon,
+            )
+            .on_hover_text("stop clip on this layer")
+            .clicked()
+            {
+                state.selected_layer = layer;
+                out.push(Command::StopLayer(layer));
+            }
+        }
+    });
+    if mix_changed {
+        state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+    }
+
+    // Scene footer buttons: Stop all & + Scene pinned on the right.
+    let btn_y = footer_rect.top() + 4.0;
+    let btn_h = MIXER_H - 2.0;
+    let half_w = ((scenes_w - 6.0) * 0.5).max(40.0);
+    let stop_all = Rect::from_min_size(Pos2::new(scenes_x, btn_y), Vec2::new(half_w, btn_h));
+    let add_scene = Rect::from_min_size(
+        Pos2::new(stop_all.right() + 4.0, btn_y),
+        Vec2::new((scenes_x + scenes_w - 2.0 - (stop_all.right() + 4.0)).max(36.0), btn_h),
+    );
+    if widgets::flat_button(
+        ui,
+        stop_all,
+        "stop_all",
+        if narrow { "Stop" } else { "Stop all" },
+        false,
+    )
+    .on_hover_text("stop every layer (0)")
+    .clicked()
+    {
+        for layer in 0..layers {
+            out.push(Command::StopLayer(layer));
+        }
+    }
+    if widgets::flat_button(
+        ui,
+        add_scene,
+        "add_scene",
+        if narrow { "+ Scn" } else { "+ Scene" },
+        false,
+    )
+    .on_hover_text("add a scene row")
+    .clicked()
+    {
+        out.push(Command::AddScene);
+    }
 }
 
 /// One slot of the grid.
@@ -743,7 +866,11 @@ fn slot(
             Stroke::new(
                 if dropping { 2.0 } else { 1.0 },
                 if playing || dropping {
-                    theme::ACCENT
+                    if state.layer_mix.is_active(column) {
+                        theme::ACCENT
+                    } else {
+                        theme::AMBER
+                    }
                 } else {
                     theme::TEXT
                 },
@@ -752,11 +879,31 @@ fn slot(
         );
     }
 
+    if playing {
+        let bar_w = (rect.width() - LAUNCH - 2.0).max(0.0);
+        let phase = status.bar_phase.clamp(0.0, 1.0);
+        let prog_bg = Rect::from_min_size(
+            Pos2::new(launch.right() + 1.0, rect.bottom() - 3.0),
+            Vec2::new(bar_w, 2.0),
+        );
+        painter.rect_filled(prog_bg, 0.0, theme::SLOT);
+        painter.rect_filled(
+            Rect::from_min_size(prog_bg.min, Vec2::new(bar_w * phase, 2.0)),
+            0.0,
+            if state.layer_mix.is_active(column) {
+                theme::ACCENT
+            } else {
+                theme::AMBER
+            },
+        );
+    }
+
     // Click the triangle to launch; click the rest to select; double-click launches too.
     let on_launch = response
         .interact_pointer_pos()
         .is_some_and(|pos| launch.contains(pos));
     if response.clicked() {
+        state.selected_layer = layer;
         out.push(Command::SelectClip(Some(clip.id)));
         out.push(Command::SelectScene(scene));
         if on_launch {
@@ -780,6 +927,36 @@ fn slot(
             ui.close();
         }
     });
+}
+
+fn mix_pill(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: (&'static str, usize),
+    label: &str,
+    active: bool,
+    active_bg: egui::Color32,
+    tip: &str,
+) -> bool {
+    let response = ui
+        .interact(rect, ui.scope_id().with(salt), Sense::click())
+        .on_hover_text(tip);
+    let fill = if active {
+        active_bg
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::RAISED
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::strong(),
+        if active { theme::ON_ACCENT } else { theme::DIM },
+    );
+    response.clicked()
 }
 
 /// Something dragged was released on this slot.

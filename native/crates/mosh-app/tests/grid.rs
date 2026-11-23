@@ -99,6 +99,7 @@ fn project() -> Project {
                 },
             ],
             quantize: LaunchQuantize::Bar,
+            ..SessionGrid::default()
         },
         ..Project::default()
     }

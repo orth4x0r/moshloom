@@ -12,144 +12,291 @@
 //! * **Show**: the project file (new, open, save, the recent list) and the Live-set import.
 
 use egui::{Align2, Pos2, Rect, Sense, Vec2};
+use mosh_core::EffectKind;
 
 use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
 use crate::editor::theme;
-use crate::editor::ui::widgets::clipped_text;
-use crate::editor::ui::{DragPayload, EditorUi, thumb_params};
+use crate::editor::ui::widgets::{self, clipped_text};
+use crate::editor::ui::{BrowserTab, DragPayload, EditorUi, thumb_params};
 
 pub const WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
 /// Thumbnail slots of browser rows live far above any clip id.
 const SLOT_BASE: u64 = 1 << 40;
 
+const FX_CATALOG: [(EffectKind, &str, &str); 9] = [
+    (EffectKind::Mosh, "Mosh", "P-frame datamosh + bloom"),
+    (EffectKind::Echo, "Echo", "Temporal feedback trail"),
+    (EffectKind::Mirror, "Mirror", "Kaleidoscopic symmetry"),
+    (EffectKind::Fold, "Fold", "Recursive UV folding"),
+    (EffectKind::Streak, "Streak", "Directional pixel smear"),
+    (EffectKind::Crush, "Crush", "Bit-depth & posterize"),
+    (EffectKind::Zoom, "Zoom", "Radial tunnel feedback"),
+    (EffectKind::Spin, "Spin", "Angular vortex rotation"),
+    (EffectKind::Negative, "Negative", "Chromatic invert & flash"),
+];
+
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let tabs = [
+        BrowserTab::Visuals,
+        BrowserTab::Fx,
+        BrowserTab::Presets,
+        BrowserTab::Show,
+    ];
+    let (tab_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    if let Some(index) = widgets::segmented(
+        ui,
+        tab_rect,
+        "browser_tabs",
+        &["Visuals", "FX", "Presets", "Show"],
+        tabs.iter().position(|t| *t == state.browser_tab),
+        &[
+            "Visualizers and shader packs (drag to slot or lane)",
+            "Post-processing FX devices (click to add to selected clip)",
+            "Saved clip look presets",
+            "Project file, recent shows, and Ableton Live (.als) import",
+        ],
+    ) {
+        state.browser_tab = tabs[index];
+    }
+
+    if state.browser_tab != BrowserTab::Show {
+        let hint_text = match state.browser_tab {
+            BrowserTab::Visuals => "filter visualizers & packs",
+            BrowserTab::Fx => "filter FX devices",
+            BrowserTab::Presets => "filter presets",
+            BrowserTab::Show => "",
+        };
+        ui.add(
+            egui::TextEdit::singleline(&mut state.filter)
+                .hint_text(hint_text)
+                .desired_width(f32::INFINITY),
+        );
+    }
     ui.spacing_mut().item_spacing.y = 2.0;
-    ui.add(
-        egui::TextEdit::singleline(&mut state.filter)
-            .hint_text("filter visualizers and presets")
-            .desired_width(f32::INFINITY),
-    );
-    ui.add_space(theme::GAP);
     let filter = state.filter.trim().to_lowercase();
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
 
     egui::ScrollArea::vertical()
         .id_salt("browser_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if section(ui, &mut state.sections[0], "VISUALIZERS", "drag to a slot or a lane") {
-                let mut group = "";
-                for (index, entry) in catalog().iter().enumerate() {
-                    if !matches(entry.name) && !matches(entry.group) {
-                        continue;
-                    }
-                    if entry.group != group {
-                        group = entry.group;
-                        let count = catalog()
-                            .iter()
-                            .filter(|other| other.group == group)
-                            .filter(|other| matches(other.name) || matches(other.group))
-                            .count();
-                        let folded = filter.is_empty() && state.folded.iter().any(|name| name == group);
-                        if group_heading(ui, group, count, !folded) {
-                            if folded {
-                                state.folded.retain(|name| name != group);
-                            } else if filter.is_empty() {
-                                state.folded.push(group.to_string());
-                            }
-                        }
-                    }
-                    // A folded group shows its heading only (a filter unfolds everything).
-                    if filter.is_empty() && state.folded.iter().any(|name| name == group) {
-                        continue;
-                    }
-                    let sample = new_clip(0, entry.id);
-                    let texture = state.thumbs.get(
-                        ui.ctx(),
-                        SLOT_BASE + index as u64,
-                        entry.id,
-                        &thumb_params(&sample),
-                    );
-                    let used = model
-                        .selected_clip()
-                        .is_some_and(|clip| clip.visualizer == entry.id);
-                    let response = row(ui, entry.id, entry.name, None, texture, used);
-                    if response.drag_started() {
-                        response.dnd_set_drag_payload(DragPayload::Source(
-                            ClipSource::Visualizer(entry.id.to_string()),
-                            entry.name.to_string(),
-                        ));
-                    }
-                    if response.double_clicked()
-                        && let Some(clip) = model.selected()
-                    {
-                        out.push(Command::SetVisualizer {
-                            clip,
-                            visualizer: entry.id.to_string(),
-                        });
-                    }
-                    response.on_hover_text(
-                        "drag to a slot or a lane to make a clip\ndouble-click: use it for the selected clip",
-                    );
-                }
-                ui.add_space(theme::GAP * 2.0);
-            }
+        .show(ui, |ui| match state.browser_tab {
+            BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, &matches, out),
+            BrowserTab::Fx => draw_fx(ui, model, &matches, out),
+            BrowserTab::Presets => draw_presets(ui, state, model, &matches, out),
+            BrowserTab::Show => show_file(ui, state, model, out),
+        });
+}
 
-            if section(ui, &mut state.sections[1], "PRESETS", "saved looks") {
-                let presets = &model.project().presets;
-                if presets.is_empty() {
-                    hint(ui, "Save a clip's look as a preset in the detail panel.");
+fn draw_visuals(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    filter: &str,
+    matches: &impl Fn(&str) -> bool,
+    out: &mut Vec<Command>,
+) {
+    let mut group = "";
+    for (index, entry) in catalog().iter().enumerate() {
+        if !matches(entry.name) && !matches(entry.group) {
+            continue;
+        }
+        if entry.group != group {
+            group = entry.group;
+            let count = catalog()
+                .iter()
+                .filter(|other| other.group == group)
+                .filter(|other| matches(other.name) || matches(other.group))
+                .count();
+            let folded = filter.is_empty() && state.folded.iter().any(|name| name == group);
+            if group_heading(ui, group, count, !folded) {
+                if folded {
+                    state.folded.retain(|name| name != group);
+                } else if filter.is_empty() {
+                    state.folded.push(group.to_string());
                 }
-                for (index, preset) in presets.iter().enumerate() {
-                    if !matches(&preset.name) {
-                        continue;
-                    }
-                    let name = catalog()
-                        .iter()
-                        .find(|entry| entry.id == preset.visualizer)
-                        .map_or(preset.visualizer.as_str(), |entry| entry.name);
-                    let texture = state.thumbs.get(
-                        ui.ctx(),
-                        SLOT_BASE * 2 + index as u64,
-                        &preset.visualizer,
-                        &preset.params,
-                    );
-                    let response = row(
-                        ui,
-                        &preset.visualizer,
-                        &preset.name,
-                        Some(name),
-                        texture,
-                        false,
-                    );
-                    if response.drag_started() {
-                        response.dnd_set_drag_payload(DragPayload::Source(
-                            ClipSource::Preset(index),
-                            preset.name.clone(),
-                        ));
-                    }
-                    if response.double_clicked() {
-                        out.push(Command::ApplyPreset { index });
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("Use for the selected clip").clicked() {
-                            out.push(Command::ApplyPreset { index });
-                            ui.close();
-                        }
-                        if ui.button("Delete preset").clicked() {
-                            out.push(Command::DeletePreset { index });
-                            ui.close();
-                        }
-                    });
-                }
-                ui.add_space(theme::GAP * 2.0);
             }
+        }
+        if filter.is_empty() && state.folded.iter().any(|name| name == group) {
+            continue;
+        }
+        let sample = new_clip(0, entry.id);
+        let texture = state.thumbs.get(
+            ui.ctx(),
+            SLOT_BASE + index as u64,
+            entry.id,
+            &thumb_params(&sample),
+        );
+        let used = model
+            .selected_clip()
+            .is_some_and(|clip| clip.visualizer == entry.id);
+        let response = row(ui, entry.id, entry.name, None, texture, used);
+        if response.drag_started() {
+            response.dnd_set_drag_payload(DragPayload::Source(
+                ClipSource::Visualizer(entry.id.to_string()),
+                entry.name.to_string(),
+            ));
+        }
+        if response.double_clicked()
+            && let Some(clip) = model.selected()
+        {
+            out.push(Command::SetVisualizer {
+                clip,
+                visualizer: entry.id.to_string(),
+            });
+        }
+        response.on_hover_text(
+            "drag to a slot or a lane to make a clip\ndouble-click: use it for the selected clip",
+        );
+    }
+}
 
-            if section(ui, &mut state.sections[2], "SHOW", "the project file") {
-                show_file(ui, state, model, out);
+fn draw_fx(
+    ui: &mut egui::Ui,
+    model: &EditorModel,
+    matches: &impl Fn(&str) -> bool,
+    out: &mut Vec<Command>,
+) {
+    let selected = model.selected_clip();
+    if selected.is_none() {
+        hint(ui, "Select a clip first to add or toggle FX devices.");
+        ui.add_space(4.0);
+    } else {
+        hint(ui, "Click a device to add/remove on selected clip:");
+        ui.add_space(4.0);
+    }
+    for (kind, name, desc) in FX_CATALOG {
+        if !matches(name) && !matches(desc) {
+            continue;
+        }
+        let active_idx = selected.and_then(|clip| clip.effects.iter().position(|s| s.kind == kind));
+        let active = active_idx.is_some();
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        let painter = ui.painter();
+        let fill = if active {
+            theme::PURPLE_DIM
+        } else if response.hovered() {
+            theme::HOVER
+        } else {
+            theme::RAISED
+        };
+        painter.rect_filled(rect, theme::RADIUS, fill);
+        let accent = if kind == EffectKind::Mosh {
+            theme::AMBER
+        } else {
+            theme::PURPLE
+        };
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+            theme::RADIUS,
+            if active { accent } else { theme::alpha(accent, 0.45) },
+        );
+        let text_area = Rect::from_min_max(
+            Pos2::new(rect.left() + 10.0, rect.top() + 3.0),
+            Pos2::new(rect.right() - 26.0, rect.bottom() - 3.0),
+        );
+        clipped_text(
+            painter,
+            text_area,
+            Align2::LEFT_TOP,
+            name,
+            theme::strong(),
+            theme::TEXT,
+        );
+        clipped_text(
+            painter,
+            text_area,
+            Align2::LEFT_BOTTOM,
+            desc,
+            theme::small(),
+            theme::DIM,
+        );
+        painter.text(
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            if active { "ON" } else { "+" },
+            theme::small(),
+            if active { theme::ACCENT } else { theme::FAINT },
+        );
+        if response
+            .on_hover_text(if active {
+                "click to remove this FX from the selected clip"
+            } else {
+                "click to add this FX to the selected clip"
+            })
+            .clicked()
+            && let Some(clip) = selected
+        {
+            match active_idx {
+                Some(index) => out.push(Command::RemoveEffect {
+                    clip: clip.id,
+                    index,
+                }),
+                None => out.push(Command::AddEffect {
+                    clip: clip.id,
+                    kind,
+                }),
+            }
+        }
+    }
+}
+
+fn draw_presets(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    matches: &impl Fn(&str) -> bool,
+    out: &mut Vec<Command>,
+) {
+    let presets = &model.project().presets;
+    if presets.is_empty() {
+        hint(ui, "Save a clip's look as a preset in the bottom inspector.");
+    }
+    for (index, preset) in presets.iter().enumerate() {
+        if !matches(&preset.name) {
+            continue;
+        }
+        let name = catalog()
+            .iter()
+            .find(|entry| entry.id == preset.visualizer)
+            .map_or(preset.visualizer.as_str(), |entry| entry.name);
+        let texture = state.thumbs.get(
+            ui.ctx(),
+            SLOT_BASE * 2 + index as u64,
+            &preset.visualizer,
+            &preset.params,
+        );
+        let response = row(
+            ui,
+            &preset.visualizer,
+            &preset.name,
+            Some(name),
+            texture,
+            false,
+        );
+        if response.drag_started() {
+            response.dnd_set_drag_payload(DragPayload::Source(
+                ClipSource::Preset(index),
+                preset.name.clone(),
+            ));
+        }
+        if response.double_clicked() {
+            out.push(Command::ApplyPreset { index });
+        }
+        response.context_menu(|ui| {
+            if ui.button("Use for the selected clip").clicked() {
+                out.push(Command::ApplyPreset { index });
+                ui.close();
+            }
+            if ui.button("Delete preset").clicked() {
+                out.push(Command::DeletePreset { index });
+                ui.close();
             }
         });
+    }
 }
 
 /// A group's heading inside the visualizer list: its name, how many it holds, and a marker
@@ -199,42 +346,6 @@ fn group_heading(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> boo
             "click to show this group"
         })
         .clicked()
-}
-
-/// A collapsible section header. Returns whether the section is open.
-fn section(ui: &mut egui::Ui, open: &mut bool, title: &str, about: &str) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
-    if response.clicked() {
-        *open = !*open;
-    }
-    let painter = ui.painter();
-    painter.hline(rect.x_range(), rect.top(), theme::line());
-    // An open section's marker points down, a closed one's to the right.
-    let c = Pos2::new(rect.left() + 6.0, rect.center().y + 1.0);
-    let points = if *open {
-        vec![c + Vec2::new(-4.0, -2.5), c + Vec2::new(4.0, -2.5), c + Vec2::new(0.0, 3.0)]
-    } else {
-        vec![c + Vec2::new(-2.5, -4.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.5, 4.0)]
-    };
-    painter.add(egui::Shape::convex_polygon(
-        points,
-        theme::DIM,
-        egui::Stroke::NONE,
-    ));
-    painter.text(
-        Pos2::new(rect.left() + 16.0, rect.center().y + 1.0),
-        Align2::LEFT_CENTER,
-        title,
-        theme::small(),
-        if response.hovered() {
-            theme::TEXT
-        } else {
-            theme::DIM
-        },
-    );
-    response.on_hover_text(about);
-    *open
 }
 
 /// One draggable row: a swatch or thumbnail, a name, an optional second word.

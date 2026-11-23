@@ -109,10 +109,12 @@ impl View {
 /// The panels around the main view, and the shortcuts overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Panels {
-    /// The browser on the left: visualizers, presets, the project file.
+    /// The browser on the left: visualizers, effects, presets, the project file.
     pub browser: bool,
-    /// The detail panel at the bottom: the selected clip.
+    /// The detail panel at the bottom: the selected clip / layer / master.
     pub detail: bool,
+    /// The top-right attached Output Monitor dock.
+    pub monitor: bool,
     /// The `?` shortcuts overlay.
     pub help: bool,
 }
@@ -122,6 +124,7 @@ impl Default for Panels {
         Panels {
             browser: true,
             detail: true,
+            monitor: true,
             help: false,
         }
     }
@@ -157,6 +160,7 @@ pub enum Command {
     ToggleView,
     SetBrowser(bool),
     SetDetail(bool),
+    SetMonitor(bool),
     SetHelp(bool),
     SelectClip(Option<ClipId>),
     SelectScene(usize),
@@ -217,6 +221,15 @@ pub enum Command {
     },
     SetTransition {
         clip: ClipId,
+        kind: TransitionKind,
+        beats: f32,
+    },
+    /// Clear a clip's per-clip transition override so it follows the show's default transition.
+    UseDefaultTransition {
+        clip: ClipId,
+    },
+    /// Configure the Resolume-style show default transition used between clips and scenes.
+    SetDefaultTransition {
         kind: TransitionKind,
         beats: f32,
     },
@@ -718,6 +731,10 @@ impl EditorModel {
                 self.panels.detail = open;
                 Ok(EditorOutcome::default())
             }
+            Command::SetMonitor(open) => {
+                self.panels.monitor = open;
+                Ok(EditorOutcome::default())
+            }
             Command::SetHelp(open) => {
                 self.panels.help = open;
                 Ok(EditorOutcome::default())
@@ -848,10 +865,24 @@ impl EditorModel {
                 Ok(EditorOutcome::changed())
             }
             Command::SetTransition { clip, kind, beats } => {
-                self.clip_mut(clip)?.transition_in = Transition {
+                let clip = self.clip_mut(clip)?;
+                clip.transition_in = Transition {
                     kind,
                     beats: beats.max(0.0),
                 };
+                clip.custom_transition = true;
+                Ok(EditorOutcome::changed())
+            }
+            Command::UseDefaultTransition { clip } => {
+                self.clip_mut(clip)?.custom_transition = false;
+                Ok(EditorOutcome::changed())
+            }
+            Command::SetDefaultTransition { kind, beats } => {
+                self.project.session.default_transition = Transition {
+                    kind,
+                    beats: beats.max(0.0),
+                };
+                self.project.session.use_default_transition = true;
                 Ok(EditorOutcome::changed())
             }
             Command::SetFollow {
@@ -1315,6 +1346,11 @@ impl EditorModel {
                             cells: vec![None],
                         }],
                         quantize: LaunchQuantize::Bar,
+                        default_transition: Transition {
+                            kind: TransitionKind::Datamosh,
+                            beats: 2.0,
+                        },
+                        use_default_transition: true,
                     },
                     arrangement: mosh_core::Arrangement {
                         lanes: vec![Vec::new()],
@@ -1634,6 +1670,7 @@ fn undo_key(command: &Command) -> Option<UndoKey> {
         Command::SetVideo { clip, .. } => (10, *clip, 0),
         Command::RenameScene { scene, .. } => (11, *scene as u32, 0),
         Command::RenameMarker { index, .. } => (12, *index as u32, 0),
+        Command::SetDefaultTransition { kind, .. } => (13, *kind as u32, 0),
         _ => return None,
     })
 }
@@ -1693,6 +1730,7 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
         pulse_depth: [0.25; 4],
         effects,
         transition_in,
+        custom_transition: false,
         follow: FollowAction::None,
         follow_after_bars: 8,
         react_to_events: true,

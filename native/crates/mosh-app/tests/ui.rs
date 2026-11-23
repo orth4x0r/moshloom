@@ -170,6 +170,10 @@ fn busy_status(model: &EditorModel, ppq: f64) -> Status {
         transport: true,
         intensity: 0.68,
         lamps: [0.8, 0.0, 0.0],
+        mel: [
+            224, 240, 208, 192, 168, 152, 184, 176, 144, 128, 160, 148, 112, 96, 120, 104, 88, 72,
+            96, 80, 64, 56, 40, 32,
+        ],
         song: Some(0),
         pads: true,
         ..Status::default()
@@ -461,13 +465,13 @@ fn a_click_on_a_slot_selects_it_and_its_triangle_launches_it() {
     harness.idle(&model);
     harness.idle(&model);
 
-    // Layout, from the constants the views use: browser 212 wide, top bar 56 tall, the grid's
-    // header 58, rows of 46, a 30 px launch button at the left of each slot.
-    // Four layers share what is left of 1280 after the browser, the scene column (148), the
-    // add-layer button (30) and a margin (8).
-    let column = (1280.0 - 212.0 - 148.0 - 30.0 - 8.0) / 4.0;
+    // Layout, from the constants the views use: browser 212 wide, Output Monitor dock 268 wide,
+    // top bar 56 tall, the grid's header 58, rows of 46, a 30 px launch button at the left of each slot.
+    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
+    let column = ui::column_width(central, 4, true);
+    let header_h = ui::header_height(column - 2.0);
     let slot = |layer: f32, scene: f32, dx: f32| {
-        Pos2::new(212.0 + column * layer + dx, 56.0 + 58.0 + 46.0 * scene + 22.0)
+        Pos2::new(212.0 + column * layer + dx, 56.0 + header_h + 46.0 * scene + 22.0)
     };
     let clip = model.project().session.scenes[2].cells[0].expect("a clip");
 
@@ -575,8 +579,10 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     let mut harness = Harness::new((1280.0, 800.0));
     harness.idle(&model);
     harness.idle(&model);
-    let column = (1280.0 - 212.0 - 148.0 - 30.0 - 8.0) / 4.0;
-    let slot = Pos2::new(212.0 + column * 2.0 + 100.0, 56.0 + 58.0 + 22.0);
+    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
+    let column = ui::column_width(central, 4, true);
+    let header_h = ui::header_height(column - 2.0);
+    let slot = Pos2::new(212.0 + column * 2.0 + 70.0, 56.0 + header_h + 22.0);
     let commands = drag(&mut harness, &model, slot);
     assert_eq!(
         commands,
@@ -699,7 +705,8 @@ fn layer_headers_fit_their_columns_from_two_to_eight_layers() {
                 let drawn = harness.state.header_probe.clone();
                 assert_eq!(drawn.len(), layers, "{what}: one header per layer");
                 if view == View::Session {
-                    let column = column_width(width - 212.0, layers, layers < 8);
+                    let central = width - 212.0 - ui::monitor_dock_width(width, true);
+                    let column = column_width(central, layers, layers < 8);
                     assert!(column >= MIN_COLUMN, "{what}: column {column}");
                     assert!(
                         (drawn[0].column.width() - (column - 2.0)).abs() < 0.01,
@@ -958,6 +965,155 @@ fn a_frame_costs_a_number() {
     assert!(worst < 12.0, "one frame took {worst:.3} ms");
 }
 
+#[test]
+fn output_monitor_dock_and_master_shortcuts() {
+    use mosh_app::monitor::{MasterMix, OutputMode};
+
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+
+    // Resolume default: startup OutputMode is always Off (internal monitor only).
+    assert_eq!(harness.state.stage.output_mode, OutputMode::Off);
+    assert_eq!(harness.state.master, MasterMix::default());
+    assert!(ui::monitor_dock_width(1280.0, true) > 0.0);
+    assert_eq!(ui::monitor_dock_width(833.0, true), 0.0);
+
+    // Shift+B toggles Blackout, Shift+H toggles Hold, Alt+Enter cycles Stage output.
+    let out = harness.key(&model, Key::B, Modifiers::SHIFT);
+    assert!(out.commands.is_empty());
+    assert!(harness.state.master.blackout);
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::SetMasterMix(harness.state.master)]
+    );
+
+    let out = harness.key(&model, Key::H, Modifiers::SHIFT);
+    assert!(out.commands.is_empty());
+    assert!(harness.state.master.hold);
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::SetMasterMix(harness.state.master)]
+    );
+
+    let out = harness.key(&model, Key::Enter, Modifiers::ALT);
+    assert!(out.commands.is_empty());
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::ToggleStageFullscreen]
+    );
+
+    // Idle frame with blackout/hold + Mel spectrum still stays quiet (no unconditional repaint).
+    for _ in 0..10 {
+        harness.deliver_thumbs();
+        harness.idle(&model);
+    }
+    let out = harness.idle(&model);
+    assert!(
+        out.repaint_after >= std::time::Duration::from_secs(1),
+        "monitor dock must stay quiet when idle, got {:?}",
+        out.repaint_after
+    );
+}
+
+#[test]
+fn session_mixer_footer_toggles_bypass_and_solo() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.idle(&model);
+
+    // Pinned mixer footer sits at the bottom of the central Session panel (above the 268px detail
+    // panel and 26px status bar).
+    let central_bottom = 800.0 - 26.0 - 268.0;
+    let central_w = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
+    let col = ui::column_width(central_w, 4, true);
+    let footer_y = central_bottom - 18.0;
+    let strip_w = col - 2.0;
+    let btn_w = ((strip_w - 12.0) / 3.0).max(22.0);
+
+    // Click Bypass ("B") on layer 1.
+    let b_pos = Pos2::new(212.0 + 3.0 + btn_w * 0.5, footer_y);
+    harness.pointer(&model, b_pos, None);
+    harness.pointer(&model, b_pos, Some(true));
+    harness.pointer(&model, b_pos, Some(false));
+    assert!(harness.state.layer_mix.bypass[0], "B button toggles layer 1 bypass");
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::SetLayerMix(harness.state.layer_mix)]
+    );
+
+    // Click Solo ("S") on layer 1.
+    let s_pos = Pos2::new(212.0 + 3.0 + btn_w + 3.0 + btn_w * 0.5, footer_y);
+    harness.pointer(&model, s_pos, None);
+    harness.pointer(&model, s_pos, Some(true));
+    harness.pointer(&model, s_pos, Some(false));
+    assert!(harness.state.layer_mix.solo[0], "S button toggles layer 1 solo");
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::SetLayerMix(harness.state.layer_mix)]
+    );
+}
+
+#[test]
+fn tabbed_browser_fx_and_context_inspector_tabs() {
+    use mosh_app::editor::ui::{BrowserTab, DetailTab};
+
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+
+    // Exercise every BrowserTab and DetailTab combination: builds cleanly, stays inside screen,
+    // emits no spurious commands, and goes quiet when idle.
+    for browser_tab in [
+        BrowserTab::Visuals,
+        BrowserTab::Fx,
+        BrowserTab::Presets,
+        BrowserTab::Show,
+    ] {
+        for detail_tab in [DetailTab::Clip, DetailTab::Layer, DetailTab::Master] {
+            harness.state.browser_tab = browser_tab;
+            harness.state.detail_tab = detail_tab;
+            for _ in 0..8 {
+                harness.deliver_thumbs();
+                let out = harness.idle(&model);
+                assert!(
+                    out.commands.is_empty(),
+                    "{browser_tab:?}/{detail_tab:?}: unexpected {:?}",
+                    out.commands
+                );
+                assert!(!out.primitives.is_empty());
+            }
+            let out = harness.idle(&model);
+            assert!(
+                out.repaint_after >= std::time::Duration::from_secs(1),
+                "{browser_tab:?}/{detail_tab:?}: idle repaint {:?}",
+                out.repaint_after
+            );
+        }
+    }
+
+    // On the FX browser tab, clicking the first row ("Mosh", which is already active on the
+    // selected clip in demo_project) emits RemoveEffect for that clip.
+    harness.state.browser_tab = BrowserTab::Fx;
+    harness.state.detail_tab = DetailTab::Clip;
+    harness.idle(&model);
+    harness.idle(&model);
+    // Top bar (56) + inner margin (8) + tabs (22+4) + filter (~22+4) + hint (~20) + first FX row center (~17)
+    let fx_row = Pos2::new(100.0, 154.0);
+    harness.pointer(&model, fx_row, None);
+    harness.pointer(&model, fx_row, Some(true));
+    let out = harness.pointer(&model, fx_row, Some(false));
+    let clip = model.selected().expect("selected clip");
+    assert!(
+        out.commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::RemoveEffect { clip: c, .. } if *c == clip)),
+        "clicking Mosh in FX tab should toggle it off, got {:?}",
+        out.commands
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Screenshots without a window: rasterise egui's triangles on the CPU and write PNGs.
 // ---------------------------------------------------------------------------------------------
@@ -1118,11 +1274,12 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 9] = [
+    let shots: [Shot; 10] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280", (1280.0, 800.0), View::Arrangement, true, true, false),
         ("arrangement-1920", (1920.0, 1080.0), View::Arrangement, true, true, false),
         ("session-800", (800.0, 600.0), View::Session, false, false, false),
@@ -1139,6 +1296,9 @@ fn screenshots() {
         let mut harness = Harness::new(size);
         if name.ends_with("-effects") {
             harness.state.detail_page = mosh_app::editor::ui::DetailPage::Effects;
+        }
+        if name.ends_with("-master") {
+            harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
         }
         harness.state.recent = vec!["C:/shows/spring tour.ron".into(), "C:/shows/demo.ron".into()];
         let preview = synthetic_picture(96, 54, 0x5e_e6_c8_40_90_c0_11);
@@ -1164,3 +1324,150 @@ fn screenshots() {
         assert!(distinct.len() > 40, "{name}: only {} colours", distinct.len());
     }
 }
+
+#[test]
+fn resizable_sections_drag_smoothly_and_settle_idle() {
+    let mut model = demo_project();
+    let mut status = busy_status(&model, 16.0);
+    status.queued = [None; 8];
+    model.set_status(status);
+    let mut harness = Harness::new((1440.0, 900.0));
+    for _ in 0..4 {
+        harness.idle(&model);
+    }
+
+    let browser0 = harness.state.panel_rects[0].expect("browser rect");
+    let detail0 = harness.state.panel_rects[1].expect("detail rect");
+    let monitor0 = harness.state.panel_rects[2].expect("monitor rect");
+
+    // Drag a panel border from `from` to `to` in smooth pointer steps.
+    let drag = |h: &mut Harness, m: &EditorModel, from: Pos2, to: Pos2| {
+        h.frame(m, vec![Event::PointerMoved(from)], Modifiers::NONE);
+        h.frame(
+            m,
+            vec![Event::PointerButton {
+                pos: from,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            let p = Pos2::new(
+                from.x + (to.x - from.x) * t,
+                from.y + (to.y - from.y) * t,
+            );
+            h.frame(m, vec![Event::PointerMoved(p)], Modifiers::NONE);
+        }
+        h.frame(
+            m,
+            vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        h.idle(m);
+    };
+
+    // 1. Widen browser by +80px.
+    drag(
+        &mut harness,
+        &model,
+        Pos2::new(browser0.right() - 2.0, browser0.center().y),
+        Pos2::new(browser0.right() + 78.0, browser0.center().y),
+    );
+    let browser1 = harness.state.panel_rects[0].expect("browser resized");
+    assert!(
+        browser1.width() > browser0.width() + 40.0,
+        "browser did not widen: before={} after={}",
+        browser0.width(),
+        browser1.width()
+    );
+
+    // 2. Grow detail panel taller by dragging its top edge up by 90px.
+    drag(
+        &mut harness,
+        &model,
+        Pos2::new(detail0.center().x, detail0.top() + 2.0),
+        Pos2::new(detail0.center().x, detail0.top() - 88.0),
+    );
+    let detail1 = harness.state.panel_rects[1].expect("detail resized");
+    assert!(
+        detail1.height() > detail0.height() + 40.0,
+        "detail did not grow taller: before={} after={}",
+        detail0.height(),
+        detail1.height()
+    );
+
+    // 3. Widen output monitor dock by dragging its left edge left by 90px.
+    let monitor_before = harness.state.panel_rects[2].expect("monitor before drag");
+    drag(
+        &mut harness,
+        &model,
+        Pos2::new(monitor_before.left() + 2.0, monitor_before.center().y),
+        Pos2::new(monitor_before.left() - 88.0, monitor_before.center().y),
+    );
+    let monitor1 = harness.state.panel_rects[2].expect("monitor resized");
+    assert!(
+        monitor1.width() > monitor0.width() + 40.0,
+        "monitor dock did not widen: before={} after={}",
+        monitor0.width(),
+        monitor1.width()
+    );
+
+    // Idle repaint silence must still hold after resizing.
+    let mut idle_out = harness.idle(&model);
+    for _ in 0..10 {
+        harness.deliver_thumbs();
+        idle_out = harness.idle(&model);
+    }
+    assert!(
+        idle_out.repaint_after >= std::time::Duration::from_secs(1),
+        "repaint storm after resize: {:?}",
+        idle_out.repaint_after
+    );
+}
+
+#[test]
+fn default_transition_controls_emit_commands() {
+    let mut model = demo_project();
+    model.set_status(busy_status(&model, 16.0));
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
+    for _ in 0..4 {
+        harness.idle(&model);
+    }
+
+    // Find the Master tab's "DEFAULT TRANSITION" segmented "Fade" button by scanning text/pos
+    // inside the detail panel, or click the "4b" quick beat preset chip.
+    let detail = harness.state.panel_rects[1].expect("detail rect");
+    // Column 2 (DEFAULT TRANSITION) starts after Column 1 (266px + GAP 12px + margin 8px ≈ 286px).
+    // Click across the Column 2 segmented kind strip (Fade = 2nd of 5 segments) and verify command.
+    let mut saw_default_tr = false;
+    for y_off in (52..=82).step_by(4) {
+        let p = Pos2::new(detail.left() + 350.0, detail.top() + y_off as f32);
+        harness.pointer(&model, p, Some(true));
+        let out = harness.pointer(&model, p, Some(false));
+        if out
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::SetDefaultTransition { .. }))
+        {
+            saw_default_tr = true;
+            for cmd in out.commands {
+                model.apply(cmd).expect("apply default transition command");
+            }
+            break;
+        }
+    }
+    assert!(
+        saw_default_tr,
+        "clicking the Master tab Default Transition control did not emit Command::SetDefaultTransition"
+    );
+}
+

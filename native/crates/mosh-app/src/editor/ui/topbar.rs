@@ -17,6 +17,7 @@ use crate::editor::model::{Command, EditorModel, View, bar_len_at};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
 use crate::editor::ui::{EditorUi, UiAction};
+use crate::monitor::OutputMode;
 use crate::preview::fit;
 
 const BRAND: f32 = 104.0;
@@ -423,27 +424,103 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         Pos2::new(right - STAGE, control_top),
         Vec2::new(STAGE, control_h),
     );
-    caption(&painter, Pos2::new(stage.left(), top), "STAGE  (F11)");
-    let label = if state.stage.fullscreen {
-        "Window"
-    } else {
-        "Fullscreen"
+    caption(&painter, Pos2::new(stage.left(), top), "OUTPUT");
+    let mode = state.stage.output_mode;
+    let short_label = match mode {
+        OutputMode::Off => "Off".to_string(),
+        OutputMode::Windowed { .. } => "Window".to_string(),
+        OutputMode::Fullscreen { monitor_index } => format!("Disp {}", monitor_index + 1),
     };
-    if widgets::flat_button(ui, stage, "stage", label, state.stage.fullscreen)
-        .on_hover_text(if state.stage.fullscreen {
-            "put the stage back in a window (F11, or Esc on the stage)"
-        } else if state.stage.shared_monitor {
-            "stage fullscreen on this screen: Esc brings the controls back (F11)"
-        } else {
-            "stage fullscreen on its monitor (F11)"
-        })
-        .clicked()
-    {
-        state.actions.push(UiAction::ToggleStageFullscreen);
-    }
+    let dot_color = if mode.is_active() {
+        theme::ACCENT
+    } else {
+        theme::FAINT
+    };
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(stage).id_salt("output_dropdown"),
+        |ui| {
+            ui.spacing_mut().button_padding.x = 6.0;
+            if mode.is_active() {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::ACCENT_DIM;
+                ui.visuals_mut().widgets.hovered.weak_bg_fill = theme::ACCENT;
+            }
+            egui::ComboBox::from_id_salt("output_mode")
+                .width(stage.width())
+                .truncate()
+                .selected_text(short_label)
+                .show_ui(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("STAGE OUTPUT ROUTING")
+                            .font(theme::small())
+                            .color(theme::FAINT),
+                    );
+                    if ui
+                        .selectable_label(
+                            mode == OutputMode::Off,
+                            "Off (Internal Monitor Only)",
+                        )
+                        .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
+                    }
+                    let windowed = OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    };
+                    if ui
+                        .selectable_label(
+                            matches!(mode, OutputMode::Windowed { .. }),
+                            "Windowed Stage (1280x720)",
+                        )
+                        .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(windowed));
+                    }
+                    if !state.stage.displays.is_empty() {
+                        ui.separator();
+                        for display in &state.stage.displays {
+                            let target = OutputMode::Fullscreen {
+                                monitor_index: display.index,
+                            };
+                            let suffix = if display.primary { " (Primary)" } else { "" };
+                            let label = format!(
+                                "Display {}  —  {}x{}{}",
+                                display.index + 1,
+                                display.width,
+                                display.height,
+                                suffix
+                            );
+                            if ui.selectable_label(mode == target, label).clicked() {
+                                state.actions.push(UiAction::SetOutputMode(target));
+                            }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(match mode {
+                    OutputMode::Off => {
+                        "Output is Off (Internal Monitor Only). Choose Windowed or a Display to open a zero-GUI stage (F11 / Alt+Enter)."
+                    }
+                    OutputMode::Windowed { width, height } => {
+                        let _ = (width, height);
+                        "Windowed zero-GUI stage active. Press Esc on the stage or select Off to detach."
+                    }
+                    OutputMode::Fullscreen { .. } => {
+                        "Fullscreen zero-GUI stage active. Press Esc on the stage or select Off to detach."
+                    }
+                });
+        },
+    );
+    painter.circle_filled(
+        Pos2::new(stage.right() - 18.0, top + 5.0),
+        3.0,
+        dot_color,
+    );
     right = stage.left() - pad;
 
-    if plan.preview {
+    let dock_open =
+        crate::editor::ui::monitor_dock_width(rect.width(), model.panels().monitor) > 0.0;
+    if plan.preview && !dock_open {
         let slot = Rect::from_min_size(
             Pos2::new(right - PREVIEW, rect.top() + 4.0),
             Vec2::new(PREVIEW, rect.height() - 9.0),
@@ -452,7 +529,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let response = ui
             .interact(slot, ui.scope_id().with("preview"), egui::Sense::click())
             .on_hover_text(if on {
-                "what the stage shows, a few times a second (click or P: off)"
+                "what the stage shows (click or P: off)"
             } else {
                 "stage preview is off (click or P: on)"
             });
@@ -494,7 +571,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         if response.clicked() {
             state.preview_on = Some(!on);
         }
-        state.preview_shown = on;
+        state.preview_shown |= on;
     }
 }
 
