@@ -9,14 +9,18 @@
 //! offset  4..8   version = 1u32 (LE)
 //! offset  8..12  width   (u32 LE)
 //! offset 12..16  height  (u32 LE)
-//! offset 16..24  seq     (u64 LE, incremented on every completed frame write)
+//! offset 16..24  seq     (AtomicU64 LE seqlock: odd while pixels are being written, even when stable)
 //! offset 24..32  reserved (0)
 //! offset 32..    width * height * 4 bytes of top-down RGBA8 pixels
 //! ```
+//!
+//! External readers read `s1 = seq (Acquire)` (retry if odd), copy pixels, read `s2 = seq (Acquire)`,
+//! and accept the frame iff `s1 == s2`, guaranteeing zero frame tearing with zero OS mutexes.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 pub const SHM_NAME: &str = "Local\\ilanaVisual_Output";
 pub const HEADER_BYTES: usize = 32;
@@ -102,7 +106,7 @@ impl VirtualOutput {
             height,
             seq: 0,
         };
-        out.write_header(0);
+        out.init_header();
         Ok(out)
     }
 
@@ -110,11 +114,13 @@ impl VirtualOutput {
         (self.width, self.height)
     }
 
+    /// Number of completed frames published so far (`seq / 2`).
     pub fn frames_published(&self) -> u64 {
-        self.seq
+        self.seq / 2
     }
 
-    /// Publish one tightly packed RGBA8 frame (`w` x `h`).
+    /// Publish one tightly packed RGBA8 frame (`w` x `h`) under a lock-free seqlock:
+    /// `seq` becomes odd before the pixel copy and even once the copy completes.
     pub fn publish_rgba(&mut self, w: u32, h: u32, rgba: &[u8]) {
         if w != self.width || h != self.height {
             return;
@@ -123,23 +129,36 @@ impl VirtualOutput {
         if rgba.len() < need || HEADER_BYTES + need > self.capacity {
             return;
         }
+        // Begin write: publish odd sequence number so readers know a copy is in flight.
+        let writing_seq = self.seq.wrapping_add(1);
+        self.store_seq(writing_seq);
+        fence(Ordering::Release);
         unsafe {
             ptr::copy_nonoverlapping(rgba.as_ptr(), self.view.add(HEADER_BYTES), need);
         }
-        self.seq = self.seq.wrapping_add(1);
-        self.write_header(self.seq);
+        // End write: publish even sequence number after all pixels are visible.
+        let done_seq = writing_seq.wrapping_add(1);
+        fence(Ordering::Release);
+        self.store_seq(done_seq);
+        self.seq = done_seq;
     }
 
-    fn write_header(&mut self, seq: u64) {
+    fn init_header(&mut self) {
         let mut hdr = [0u8; HEADER_BYTES];
         hdr[0..4].copy_from_slice(MAGIC);
         hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
         hdr[8..12].copy_from_slice(&self.width.to_le_bytes());
         hdr[12..16].copy_from_slice(&self.height.to_le_bytes());
-        hdr[16..24].copy_from_slice(&seq.to_le_bytes());
         unsafe {
             ptr::copy_nonoverlapping(hdr.as_ptr(), self.view, HEADER_BYTES);
         }
+        self.store_seq(0);
+    }
+
+    fn store_seq(&self, seq: u64) {
+        // `MapViewOfFile` returns a page-aligned base pointer, so offset +16 is 8-byte aligned.
+        let seq_ptr = unsafe { self.view.add(16).cast::<AtomicU64>() };
+        unsafe { (*seq_ptr).store(seq, Ordering::Release) };
     }
 }
 
@@ -171,7 +190,10 @@ mod tests {
         assert_eq!(&hdr[0..4], MAGIC);
         assert_eq!(u32::from_le_bytes(hdr[8..12].try_into().unwrap()), 32);
         assert_eq!(u32::from_le_bytes(hdr[12..16].try_into().unwrap()), 18);
-        assert_eq!(u64::from_le_bytes(hdr[16..24].try_into().unwrap()), 1);
+        // Seqlock counter is even when quiescent (2 after 1 frame, 4 after 2 frames).
+        let seq = unsafe { (*out.view.add(16).cast::<AtomicU64>()).load(Ordering::Acquire) };
+        assert_eq!(seq, 2);
+        assert_eq!(seq % 2, 0);
         let first_px = unsafe { std::slice::from_raw_parts(out.view.add(HEADER_BYTES), 4) };
         assert_eq!(first_px, &[0xAB, 0xAB, 0xAB, 0xAB]);
     }

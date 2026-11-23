@@ -1529,7 +1529,23 @@ fn midi_learn_mode_tap_tempo_and_crossfader_ui() {
     harness.state.actions.clear();
 
     // Render one frame with MIDI Learn overlays active across Session + Monitor + Detail.
-    harness.idle(&model);
+    let midi_frame = harness.idle(&model);
+    assert!(
+        midi_frame.primitives.len() > 20,
+        "MIDI Learn mode must render overlays on top of visible controls"
+    );
+
+    // Clicking a MIDI-mapped control while in MIDI Learn mode arms it without toggling Blackout.
+    let mon = harness.state.panel_rects[2].expect("monitor rect");
+    let before_bo = harness.state.master.blackout;
+    // Click across the BO/HOLD row inside the Monitor dock; verify no blackout toggle occurs.
+    let bo_probe = Pos2::new(mon.right() - 78.0, mon.top() + 190.0);
+    harness.pointer(&model, bo_probe, Some(true));
+    harness.pointer(&model, bo_probe, Some(false));
+    assert_eq!(
+        harness.state.master.blackout, before_bo,
+        "MIDI Learn overlay must suppress normal Blackout toggle"
+    );
 
     let _exit = harness.frame(
         &model,

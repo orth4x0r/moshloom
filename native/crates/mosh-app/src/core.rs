@@ -98,6 +98,10 @@ pub trait ControlSource: Send {
     /// Replace the source's learned MIDI bindings (if this source supports MIDI Learn).
     fn set_midi_learn(&mut self, _bindings: &[MidiBinding]) {}
     fn label(&self) -> &'static str;
+    /// True only for a genuine pad controller (e.g. Akai APC mini) that supports grid LEDs.
+    fn is_pad_controller(&self) -> bool {
+        self.label() == "apc"
+    }
     /// Light a pad at `(x, y)`, `y` from the top row. Only a pad controller does anything here.
     fn set_pad(&mut self, _x: u8, _y: u8, _colour: mosh_midi::PadColor) {}
 }
@@ -242,6 +246,10 @@ impl ControlSource for ApcInput {
 
     fn label(&self) -> &'static str {
         "apc"
+    }
+
+    fn is_pad_controller(&self) -> bool {
+        self.controller.is_apc()
     }
 
     fn set_pad(&mut self, x: u8, y: u8, colour: mosh_midi::PadColor) {
@@ -605,7 +613,7 @@ impl Controls {
 
     /// Whether a pad controller (the APC mini) is attached.
     pub fn has_pads(&self) -> bool {
-        !self.missing("apc")
+        self.sources.iter().any(|source| source.is_pad_controller())
     }
 
     /// Light a pad on every pad controller.

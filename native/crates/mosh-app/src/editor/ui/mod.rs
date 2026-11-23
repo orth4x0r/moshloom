@@ -676,53 +676,19 @@ pub(crate) fn selected_cell(model: &EditorModel) -> Option<(usize, usize)> {
     Some((layer, scene))
 }
 
-/// Whether two `ControlEvent`s refer to the same MIDI-mappable control (ignoring continuous values).
-pub(crate) fn same_midi_target(a: ControlEvent, b: ControlEvent) -> bool {
-    match (a, b) {
-        (
-            ControlEvent::LaunchClip { layer: l1, scene: s1 },
-            ControlEvent::LaunchClip { layer: l2, scene: s2 },
-        ) => l1 == l2 && s1 == s2,
-        (ControlEvent::LaunchScene(a), ControlEvent::LaunchScene(b)) => a == b,
-        (ControlEvent::StopLayer(a), ControlEvent::StopLayer(b)) => a == b,
-        (ControlEvent::Lock(_), ControlEvent::Lock(_)) => true,
-        (ControlEvent::BackToArrangement, ControlEvent::BackToArrangement) => true,
-        (
-            ControlEvent::SetParam { layer: l1, index: i1, .. },
-            ControlEvent::SetParam { layer: l2, index: i2, .. },
-        ) => l1 == l2 && i1 == i2,
-        (ControlEvent::SetOpacity { layer: l1, .. }, ControlEvent::SetOpacity { layer: l2, .. }) => {
-            l1 == l2
-        }
-        (ControlEvent::IntensityBias(_), ControlEvent::IntensityBias(_)) => true,
-        (ControlEvent::SelectSong(a), ControlEvent::SelectSong(b)) => a == b,
-        (ControlEvent::SetCrossfader(_), ControlEvent::SetCrossfader(_)) => true,
-        (ControlEvent::SetMasterOpacity(_), ControlEvent::SetMasterOpacity(_)) => true,
-        (ControlEvent::ToggleBlackout, ControlEvent::ToggleBlackout) => true,
-        (ControlEvent::ToggleHold, ControlEvent::ToggleHold) => true,
-        (ControlEvent::ToggleBypass(a), ControlEvent::ToggleBypass(b)) => a == b,
-        (ControlEvent::ToggleSolo(a), ControlEvent::ToggleSolo(b)) => a == b,
-        (ControlEvent::TapTempo, ControlEvent::TapTempo) => true,
-        (ControlEvent::SetDefaultTransitionBeats(_), ControlEvent::SetDefaultTransitionBeats(_)) => {
-            true
-        }
-        _ => false,
-    }
-}
-
 /// Short MIDI badge (e.g. `Ch1 CC7`) if `target` already has a learned binding in the project.
 pub(crate) fn midi_badge(model: &EditorModel, target: ControlEvent) -> Option<String> {
     model
         .project()
         .midi_learn
         .iter()
-        .find(|b| same_midi_target(b.event, target))
+        .find(|b| b.event.same_target(target))
         .map(|b| b.short_label())
 }
 
 /// Ableton-style purple MIDI Learn overlay: when `state.midi_learn_mode` is active, renders an
-/// armable overlay on `rect` (left-click arms, right-click clears) and returns `true` so the
-/// underlying widget suppresses normal interaction.
+/// armable overlay ON TOP of `rect` (left-click arms, right-click clears) and returns `true` so
+/// the caller can suppress the underlying widget's action while keeping its visuals visible.
 pub(crate) fn midi_learn_overlay(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -737,7 +703,7 @@ pub(crate) fn midi_learn_overlay(
     }
     let armed = state
         .midi_armed
-        .is_some_and(|cur| same_midi_target(cur, target));
+        .is_some_and(|cur| cur.same_target(target));
     let bound = midi_badge(model, target);
     let resp = ui
         .interact(rect, ui.scope_id().with(("midi_map", salt)), Sense::click())
@@ -1048,6 +1014,8 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("Enter", "launch the selected slot"),
             ("M", "show mode: follow Live, manual, Autopilot"),
             ("L", "lock automation (manual launches still work)"),
+            ("T", "tap tempo (double-click BPM for Auto)"),
+            ("Ctrl+M", "MIDI Learn mode (click control, move MIDI)"),
             ("F", "timeline follows the playhead"),
             ("Ctrl+wheel / wheel", "zoom / scroll the timeline"),
         ],

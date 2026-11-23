@@ -14,6 +14,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 struct WatchedShader {
     path: PathBuf,
     modified: Option<SystemTime>,
+    source: String,
 }
 
 /// Tracks custom `.wgsl` files and yields `(name, source)` whenever a file changes on disk.
@@ -48,8 +49,28 @@ impl ShaderWatcher {
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        self.entries.insert(stem.clone(), WatchedShader { path, modified });
+        self.entries.insert(
+            stem.clone(),
+            WatchedShader {
+                path,
+                modified,
+                source: source.clone(),
+            },
+        );
         Ok((stem, source))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All currently registered custom shaders `(name, last_source)` for re-compilation after
+    /// GPU/Visuals rebuilds or resizes.
+    pub fn cached_sources(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.source.clone()))
+            .collect()
     }
 
     /// Names of all currently watched custom shaders (`<stem>`, without the `custom:` prefix).
@@ -75,6 +96,7 @@ impl ShaderWatcher {
                 && let Ok(source) = std::fs::read_to_string(&entry.path)
             {
                 entry.modified = mtime;
+                entry.source = source.clone();
                 changed.push((name.clone(), source));
             }
         }
@@ -82,7 +104,7 @@ impl ShaderWatcher {
     }
 }
 
-fn sanitize_name(raw: &str) -> String {
+pub fn sanitize_name(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {

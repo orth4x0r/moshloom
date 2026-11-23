@@ -241,15 +241,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(src_rect.right() + gap, y),
                 Vec2::new(bo_w, ctrl_h),
             );
-            if !midi_learn_overlay(
-                ui,
-                bo_rect,
-                state,
-                model,
-                "mon_bo",
-                ControlEvent::ToggleBlackout,
-                out,
-            ) && pill_toggle(
+            let bo_clicked = pill_toggle(
                 ui,
                 bo_rect,
                 "master_bo",
@@ -258,7 +250,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 theme::DANGER,
                 theme::ON_ACCENT,
                 "instant master blackout (Shift+B)",
-            ) {
+            );
+            if !midi_learn_overlay(
+                ui,
+                bo_rect,
+                state,
+                model,
+                "mon_bo",
+                ControlEvent::ToggleBlackout,
+                out,
+            ) && bo_clicked
+            {
                 state.master.blackout = !state.master.blackout;
                 master_changed = true;
             }
@@ -266,6 +268,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let hold_rect = Rect::from_min_size(
                 Pos2::new(bo_rect.right() + gap, y),
                 Vec2::new(hold_w, ctrl_h),
+            );
+            let hold_clicked = pill_toggle(
+                ui,
+                hold_rect,
+                "master_hold",
+                "HOLD",
+                state.master.hold,
+                theme::AMBER,
+                theme::ON_ACCENT,
+                "freeze visual output on current frame (Shift+H)",
             );
             if !midi_learn_overlay(
                 ui,
@@ -275,16 +287,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 "mon_hold",
                 ControlEvent::ToggleHold,
                 out,
-            ) && pill_toggle(
-                ui,
-                hold_rect,
-                "master_hold",
-                "HOLD",
-                state.master.hold,
-                theme::AMBER,
-                theme::ON_ACCENT,
-                "freeze visual output on current frame (Shift+H)",
-            ) {
+            ) && hold_clicked
+            {
                 state.master.hold = !state.master.hold;
                 master_changed = true;
             }
@@ -294,6 +298,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let fader_h = 20.0;
             let fader_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, fader_h));
+            let next_opacity =
+                master_fader(ui, fader_rect, state.master.opacity, state.master.blackout);
             if !midi_learn_overlay(
                 ui,
                 fader_rect,
@@ -302,8 +308,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 "mon_master_op",
                 ControlEvent::SetMasterOpacity(1.0),
                 out,
-            ) && let Some(opacity) =
-                master_fader(ui, fader_rect, state.master.opacity, state.master.blackout)
+            ) && let Some(opacity) = next_opacity
             {
                 state.master.opacity = opacity;
                 master_changed = true;
@@ -314,6 +319,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let xfade_h = 20.0;
             let xfade_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, xfade_h));
+            let next_xfade =
+                crossfader_bar(ui, xfade_rect, "monitor_xfade", state.master.crossfader);
             if !midi_learn_overlay(
                 ui,
                 xfade_rect,
@@ -322,7 +329,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 "mon_xfade",
                 ControlEvent::SetCrossfader(0.5),
                 out,
-            ) && let Some(x) = crossfader_bar(ui, xfade_rect, "monitor_xfade", state.master.crossfader)
+            ) && let Some(x) = next_xfade
             {
                 state.master.crossfader = x;
                 master_changed = true;
@@ -389,6 +396,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
             let time_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 18.0));
+            let next_beats = transition_time_fader(
+                ui,
+                time_rect,
+                "monitor_default_transition_time",
+                def.beats,
+                def.kind == TransitionKind::Cut,
+            );
             if !midi_learn_overlay(
                 ui,
                 time_rect,
@@ -397,13 +411,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 "mon_tr_time",
                 ControlEvent::SetDefaultTransitionBeats(2.0),
                 out,
-            ) && let Some(beats) = transition_time_fader(
-                ui,
-                time_rect,
-                "monitor_default_transition_time",
-                def.beats,
-                def.kind == TransitionKind::Cut,
-            ) {
+            ) && let Some(beats) = next_beats
+            {
                 let kind = if beats > 0.0 && def.kind == TransitionKind::Cut {
                     TransitionKind::Crossfade
                 } else {

@@ -1019,12 +1019,19 @@ fn param_mod_move_effect_midi_bindings_and_import_media() {
     assert_eq!(model.project().midi_learn.len(), 1);
     assert_eq!(model.project().midi_learn[0], rebound);
 
+    // RemoveMidiBindingForEvent matches continuous targets regardless of the stored float value.
     model
         .apply(Command::RemoveMidiBindingForEvent(
-            ControlEvent::SetMasterOpacity(0.0),
+            ControlEvent::SetMasterOpacity(0.85),
         ))
-        .expect("remove by event");
+        .expect("remove by event with different float payload");
     assert!(model.project().midi_learn.is_empty());
+
+    // Live MIDI transition-beat sync updates the project without polluting undo history.
+    let undo_before = model.can_undo();
+    assert!(model.sync_default_transition_beats(6.0));
+    assert!((model.project().session.default_transition.beats - 6.0).abs() < 1e-6);
+    assert_eq!(model.can_undo(), undo_before);
 
     model
         .apply(Command::SetMidiBinding(binding))

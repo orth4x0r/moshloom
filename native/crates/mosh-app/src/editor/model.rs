@@ -660,6 +660,19 @@ impl EditorModel {
         !self.undo.is_empty()
     }
 
+    /// Mirror a live MIDI adjustment to the show's default transition duration into the editor's
+    /// project without polluting undo history or triggering a redundant handoff.
+    pub fn sync_default_transition_beats(&mut self, beats: f32) -> bool {
+        let clamped = beats.clamp(0.0, 64.0);
+        let cur = self.project.session.default_transition.beats;
+        if (cur - clamped).abs() < 1e-4 {
+            return false;
+        }
+        self.project.session.default_transition.beats = clamped;
+        self.project.session.use_default_transition = true;
+        true
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -939,7 +952,9 @@ impl EditorModel {
                 Ok(EditorOutcome::changed())
             }
             Command::RemoveMidiBindingForEvent(event) => {
-                self.project.midi_learn.retain(|b| b.event != event);
+                self.project
+                    .midi_learn
+                    .retain(|b| !b.event.same_target(event));
                 Ok(EditorOutcome::changed())
             }
             Command::ClearMidiBindings => {

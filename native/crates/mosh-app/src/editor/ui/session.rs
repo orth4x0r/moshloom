@@ -640,6 +640,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ),
             );
             let bypassed = state.layer_mix.bypass[idx];
+            let b_clicked = mix_pill(
+                ui,
+                b_rect,
+                ("layer_bypass", layer),
+                "B",
+                bypassed,
+                theme::AMBER,
+                "Bypass / mute this layer immediately",
+            );
             if !midi_learn_overlay(
                 ui,
                 b_rect,
@@ -648,20 +657,22 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ("bypass", layer),
                 ControlEvent::ToggleBypass(layer),
                 out,
-            ) && mix_pill(
-                ui,
-                b_rect,
-                ("layer_bypass", layer),
-                "B",
-                bypassed,
-                theme::AMBER,
-                "Bypass / mute this layer immediately",
-            ) {
+            ) && b_clicked
+            {
                 state.layer_mix.bypass[idx] = !bypassed;
                 state.selected_layer = layer;
                 mix_changed = true;
             }
             let soloed = state.layer_mix.solo[idx];
+            let s_clicked = mix_pill(
+                ui,
+                s_rect,
+                ("layer_solo", layer),
+                "S",
+                soloed,
+                theme::ACCENT,
+                "Solo this layer immediately",
+            );
             if !midi_learn_overlay(
                 ui,
                 s_rect,
@@ -670,15 +681,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ("solo", layer),
                 ControlEvent::ToggleSolo(layer),
                 out,
-            ) && mix_pill(
-                ui,
-                s_rect,
-                ("layer_solo", layer),
-                "S",
-                soloed,
-                theme::ACCENT,
-                "Solo this layer immediately",
-            ) {
+            ) && s_clicked
+            {
                 state.layer_mix.solo[idx] = !soloed;
                 state.selected_layer = layer;
                 mix_changed = true;

@@ -26,7 +26,7 @@
 //! keeps ticking and tries again a second later. No dialog, no exit, no panic: a set must survive
 //! a monitor unplug, a device reset or a driver restart.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -191,18 +191,21 @@ impl Scene {
     }
 
     /// Resize the layer stack. The device and the window survive; only targets are rebuilt.
-    fn rescale(&mut self, out: (u32, u32), layers: &[Layer]) -> Result<(), RenderError> {
+    /// Returns `true` when `Visuals` was freshly created (requiring custom shaders to be recompiled).
+    fn rescale(&mut self, out: (u32, u32), layers: &[Layer]) -> Result<bool, RenderError> {
         let gpu = self.gpu()?;
         let (w, h) = internal_size(out, 0.5);
         // The visuals (every pipeline, the fluid and mosh targets) are rebuilt only when their
         // size changes. Starting up used to build them twice (once for the window's size, once
         // more when the swapchain reported the same size), which was most of the first second.
+        let mut rebuilt_visuals = false;
         if self.visuals.is_none() || self.visuals_size != (w, h) {
             // Build the new visuals before dropping the old ones: if this fails the old scene
             // is still intact and the next frame can try again.
             let visuals = Visuals::new(gpu, w, h)?;
             self.visuals = Some(visuals);
             self.visuals_size = (w, h);
+            rebuilt_visuals = true;
         }
         self.out = out;
         self.offscreen_out = None;
@@ -211,7 +214,7 @@ impl Scene {
         if let Some(stage) = self.stage.as_mut() {
             stage.resize(out.0, out.1);
         }
-        Ok(())
+        Ok(rebuilt_visuals)
     }
 
     /// Rebuild the surface and the swapchain on `handle`.
@@ -254,32 +257,56 @@ fn block_format(format: HapTextureFormat) -> BlockFormat {
     }
 }
 
-/// Video for overlay layers, opened on first use and kept.
+/// Video for overlay layers, opened on first use and reloaded if a clip's path changes.
 #[derive(Default)]
 struct VideoBank {
-    sources: BTreeMap<u32, mosh_video::VideoSource>,
-    failed: BTreeSet<u32>,
+    sources: BTreeMap<u32, (String, mosh_video::VideoSource)>,
+    failed: BTreeMap<u32, String>,
 }
 
 impl VideoBank {
     fn frame_for(&mut self, clip: &Clip, t_s: f64) -> Option<&mosh_video::VideoFrame> {
         let path = clip.video.as_ref()?;
-        if !self.sources.contains_key(&clip.id) {
-            if self.failed.contains(&clip.id) {
+        let needs_open = self
+            .sources
+            .get(&clip.id)
+            .is_none_or(|(loaded_path, _)| loaded_path != path);
+        if needs_open {
+            self.sources.remove(&clip.id);
+            if self.failed.get(&clip.id).is_some_and(|p| p == path) {
                 return None;
             }
+            self.failed.remove(&clip.id);
             match mosh_video::VideoSource::open(path) {
                 Ok(source) => {
-                    self.sources.insert(clip.id, source);
+                    self.sources.insert(clip.id, (path.clone(), source));
                 }
                 Err(error) => {
                     eprintln!("ilanaVisual: overlay video {} ({path}): {error}", clip.id);
-                    self.failed.insert(clip.id);
+                    self.failed.insert(clip.id, path.clone());
                     return None;
                 }
             }
         }
-        self.sources.get_mut(&clip.id)?.frame_at(t_s)
+        self.sources.get_mut(&clip.id)?.1.frame_at(t_s)
+    }
+
+    /// Release decoders for clips that were removed or pointed to a different file.
+    fn retain_clips(&mut self, clips: &[Clip]) {
+        self.sources.retain(|id, (path, _)| {
+            clips
+                .iter()
+                .find(|c| c.id == *id)
+                .and_then(|c| c.video.as_ref())
+                .is_some_and(|cur| cur == path)
+        });
+        self.failed.retain(|id, path| {
+            clips
+                .iter()
+                .find(|c| c.id == *id)
+                .and_then(|c| c.video.as_ref())
+                .is_some_and(|cur| cur == path)
+        });
     }
 }
 
@@ -702,6 +729,8 @@ pub enum UserEvent {
     MidiLearned(MidiBinding),
     /// Live mix state updated by MIDI controller events (crossfader, blackout, bypass, solo).
     SyncMix(MasterMix, LayerMix),
+    /// Default transition duration adjusted live by MIDI controller.
+    SyncDefaultTransitionBeats(f32),
     /// Recording & shared-memory virtual output live state.
     StreamState {
         recording: bool,
@@ -740,6 +769,8 @@ struct RenderThread {
     budget_log: Option<Instant>,
     /// The frame rate cap: renders at most this many frames a second.
     pacer: FramePacer,
+    /// Target FPS for recording metadata (`--fps`, or 60 when uncapped).
+    record_fps: u32,
     /// High-resolution waitable timer for frame pacing.
     timer: WaitTimer,
     paced_frames: u64,
@@ -791,6 +822,7 @@ impl RenderThread {
             budget: BudgetWatch::new(),
             budget_log: std::env::var_os("ILANAVISUAL_BUDGET_LOG").map(|_| Instant::now()),
             pacer: FramePacer::new(fps),
+            record_fps: if fps == 0 { 60 } else { fps.clamp(15, 60) },
             timer: WaitTimer::new(),
             paced_frames: 0,
             preview_on: false,
@@ -817,10 +849,12 @@ impl RenderThread {
                 self.size = (width, height);
                 let result = match self.scene.as_mut() {
                     Some(scene) => scene.rescale(self.size, &self.project_layers),
-                    None => Ok(()),
+                    None => Ok(false),
                 };
-                if let Err(error) = result {
-                    self.recover(&error);
+                match result {
+                    Ok(true) => self.reapply_custom_shaders(),
+                    Ok(false) => {}
+                    Err(error) => self.recover(&error),
                 }
             }
             Command::ReplaceSurface {
@@ -841,10 +875,15 @@ impl RenderThread {
                     Some(scene) => scene
                         .attach_stage(handle, self.monitor)
                         .and_then(|()| scene.rescale(self.size, &self.project_layers)),
-                    None => Ok(()),
+                    None => Ok(false),
                 };
                 match result {
-                    Ok(()) => self.retry_at = None,
+                    Ok(rebuilt) => {
+                        self.retry_at = None;
+                        if rebuilt {
+                            self.reapply_custom_shaders();
+                        }
+                    }
                     Err(error) => self.recover(&error),
                 }
             }
@@ -857,6 +896,7 @@ impl RenderThread {
             }
             Command::SetMode(mode) => self.core.set_mode(mode),
             Command::SetProject(project) => {
+                self.videos.retain_clips(&project.clips);
                 let shape = |layers: &[Layer]| -> Vec<f32> {
                     layers.iter().map(|layer| layer.internal_scale).collect()
                 };
@@ -965,6 +1005,11 @@ impl RenderThread {
                         }
                         mix_dirty = true;
                     }
+                    ControlEvent::SetDefaultTransitionBeats(beats) => {
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::SyncDefaultTransitionBeats(beats));
+                    }
                     _ => {}
                 }
             }
@@ -998,6 +1043,17 @@ impl RenderThread {
         if wants_stage && self.handle.is_some() && self.retry_at.is_none_or(|at| frame_start >= at) {
             self.attach_stage();
             work_start = Instant::now();
+        }
+
+        // Detect background MP4 encoder failure immediately so UI never stays stuck on "REC".
+        if self.recorder.as_ref().is_some_and(VideoRecorder::is_failed)
+            && let Some(rec) = self.recorder.take()
+        {
+            match rec.finish() {
+                Ok(_) => self.note("MP4 recording stopped unexpectedly".to_string()),
+                Err(err) => self.note(format!("MP4 recording stopped (encoder error): {err}")),
+            }
+            self.send_stream_state();
         }
 
         let mut cpu_ms = 0.0;
@@ -1123,12 +1179,13 @@ impl RenderThread {
             }
         } else {
             let path = recording_output_path();
-            match VideoRecorder::start(&path, EXPORT_SIZE.0, EXPORT_SIZE.1, 60) {
+            match VideoRecorder::start(&path, EXPORT_SIZE.0, EXPORT_SIZE.1, self.record_fps) {
                 Ok(rec) => {
                     self.note(format!(
-                        "recording {}x{} H.264 MP4 -> {}",
+                        "recording {}x{} @ {} fps H.264 MP4 -> {}",
                         EXPORT_SIZE.0,
                         EXPORT_SIZE.1,
+                        self.record_fps,
                         path.display()
                     ));
                     self.recorder = Some(rec);
@@ -1200,6 +1257,15 @@ impl RenderThread {
         }
     }
 
+    fn reapply_custom_shaders(&mut self) {
+        if self.shader_watcher.is_empty() {
+            return;
+        }
+        for (name, source) in self.shader_watcher.cached_sources() {
+            self.compile_custom_shader(&name, &source);
+        }
+    }
+
     fn finish_outputs(&mut self) {
         if let Some(rec) = self.recorder.take() {
             let _ = rec.finish();
@@ -1225,6 +1291,7 @@ impl RenderThread {
                 }
                 self.scene = Some(scene);
                 self.retry_at = None;
+                self.reapply_custom_shaders();
             }
             Err(error) => {
                 self.note_once(format!("renderer could not be built: {error}"));
@@ -1265,10 +1332,13 @@ impl RenderThread {
             if stage_step.is_ok() {
                 let rescale = match self.scene.as_mut() {
                     Some(scene) => scene.rescale(self.size, &self.project_layers),
-                    None => Ok(()),
+                    None => Ok(false),
                 };
-                if rescale.is_ok() {
+                if let Ok(rebuilt) = rescale {
                     self.retry_at = None;
+                    if rebuilt {
+                        self.reapply_custom_shaders();
+                    }
                     return;
                 }
             }
@@ -1441,12 +1511,8 @@ impl Shell {
         if let Some(place) = self.editor.as_ref().and_then(EditorWindow::placement) {
             layout.control = Some(place);
         }
-        if let [Some(b), Some(d), Some(m)] = self.editor_ui.panel_rects {
-            layout.panels = Some([
-                b.width().round().max(160.0) as u32,
-                d.height().round().max(160.0) as u32,
-                m.width().round().max(220.0) as u32,
-            ]);
+        if let Some(panels) = self.editor_ui.saved_panels {
+            layout.panels = Some(panels);
         }
         let windowed = matches!(self.stage_applied, StageWindow::Windowed { .. });
         if windowed
@@ -1686,15 +1752,21 @@ impl Shell {
                 UiAction::LoadCustomShader(path) => self.send(Command::LoadCustomShader(path)),
             }
         }
-        // Detect panel resize drags so new Browser/Detail/Monitor sizes persist to windows.txt.
-        if let [Some(b), Some(d), Some(m)] = self.editor_ui.panel_rects {
-            let current = [
-                b.width().round().max(160.0) as u32,
-                d.height().round().max(160.0) as u32,
-                m.width().round().max(220.0) as u32,
-            ];
-            if self.editor_ui.saved_panels != Some(current) {
-                self.editor_ui.saved_panels = Some(current);
+        // Detect panel resize drags independently for each visible panel so sizes persist even
+        // when one panel (such as the Monitor dock on narrow displays) is hidden.
+        if self.editor_ui.panel_rects.iter().any(Option::is_some) {
+            let mut next = self.editor_ui.saved_panels.unwrap_or([212, 268, 280]);
+            if let Some(b) = self.editor_ui.panel_rects[0] {
+                next[0] = b.width().round().max(160.0) as u32;
+            }
+            if let Some(d) = self.editor_ui.panel_rects[1] {
+                next[1] = d.height().round().max(160.0) as u32;
+            }
+            if let Some(m) = self.editor_ui.panel_rects[2] {
+                next[2] = m.width().round().max(220.0) as u32;
+            }
+            if self.editor_ui.saved_panels != Some(next) {
+                self.editor_ui.saved_panels = Some(next);
                 self.layout_dirty = true;
             }
         }
@@ -1951,18 +2023,15 @@ impl Shell {
                 }]);
             }
             "wgsl" => {
-                let clean: String = stem
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect::<String>()
-                    .trim_matches('-')
-                    .to_string();
+                let clean = crate::shaders_watch::sanitize_name(&stem);
+                if clean.is_empty() {
+                    self.model
+                        .note(format!("invalid WGSL shader filename: {}", path.display()));
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.request_paint(Instant::now());
+                    }
+                    return;
+                }
                 let vis = format!("custom:{clean}");
                 self.send(Command::LoadCustomShader(path));
                 self.run_editor_commands(vec![EditorCommand::ImportMedia {
@@ -2264,6 +2333,13 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.editor_ui.master = master;
                 self.editor_ui.layer_mix = layer_mix;
                 if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SyncDefaultTransitionBeats(beats) => {
+                if self.model.sync_default_transition_beats(beats)
+                    && let Some(editor) = self.editor.as_mut()
+                {
                     editor.request_paint(Instant::now());
                 }
             }

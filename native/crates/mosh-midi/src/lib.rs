@@ -68,9 +68,12 @@ impl fmt::Display for MidiError {
 
 impl std::error::Error for MidiError {}
 
-/// An open APC mini, its input queue and its learned controls.
+/// An open MIDI controller (APC mini or generic MIDI Learn input), its queue and its learned controls.
 pub struct Controller {
     model: ApcModel,
+    /// True only when connected to a genuine Akai APC mini; generic MIDI ports only fire learned
+    /// bindings so ordinary keyboards/faderboxes never trigger unintended APC clip launches.
+    is_apc: bool,
     learn: MidiLearn,
     /// Held for its lifetime: dropping the connection closes the port.
     _input: Option<MidiInputConnection<SyncSender<Vec<u8>>>>,
@@ -110,6 +113,7 @@ impl Controller {
 
         Ok(Controller {
             model,
+            is_apc: true,
             learn: MidiLearn::default(),
             _input: Some(input),
             output,
@@ -140,6 +144,7 @@ impl Controller {
             .map_err(|e| MidiError::Connect(e.kind().to_string()))?;
         Ok(Controller {
             model: ApcModel::Mk1,
+            is_apc: false,
             learn: MidiLearn::default(),
             _input: Some(input),
             output: None,
@@ -150,6 +155,11 @@ impl Controller {
     /// Which APC model was found.
     pub fn model(&self) -> ApcModel {
         self.model
+    }
+
+    /// True when the open port is an Akai APC mini (supports built-in grid map & pad LEDs).
+    pub fn is_apc(&self) -> bool {
+        self.is_apc
     }
 
     /// Every control event received since the last call.
@@ -195,8 +205,11 @@ impl Controller {
     /// Lights the pad at `(x, y)`, with `y` counted from the top row.
     ///
     /// A learned binding fires the pad at the same position as `LaunchClip { layer: x, scene: y }`.
-    /// Without an output port, or for a position off the grid, this does nothing.
+    /// Without an APC mini output port, or for a position off the grid, this does nothing.
     pub fn set_pad(&mut self, x: u8, y: u8, c: PadColor) {
+        if !self.is_apc {
+            return;
+        }
         let Some(bytes) = pad_led_bytes(self.model, x, y, c) else {
             return;
         };
@@ -221,7 +234,7 @@ impl Controller {
         &mut self.learn
     }
 
-    /// A learned binding wins over the built-in APC map.
+    /// A learned binding wins over the built-in APC map; generic ports only fire learned bindings.
     fn decode(&self, message: &[u8]) -> Option<ControlEvent> {
         if let (Some(&status), Some(&data1)) = (message.first(), message.get(1)) {
             let value = message.get(2).copied().unwrap_or(0);
@@ -229,7 +242,11 @@ impl Controller {
                 return Some(event);
             }
         }
-        decode_apc_mini_model(self.model, message)
+        if self.is_apc {
+            decode_apc_mini_model(self.model, message)
+        } else {
+            None
+        }
     }
 }
 
@@ -305,11 +322,25 @@ mod tests {
     fn headless() -> Controller {
         Controller {
             model: ApcModel::Mk1,
+            is_apc: true,
             learn: MidiLearn::default(),
             _input: None,
             output: None,
             rx: sync_channel(QUEUE).1,
         }
+    }
+
+    #[test]
+    fn generic_controller_only_fires_learned_bindings() {
+        let mut generic = Controller {
+            is_apc: false,
+            ..headless()
+        };
+        assert!(!generic.is_apc());
+        // Unlearned APC pad note does NOT trigger an accidental clip launch on a generic keyboard.
+        assert_eq!(generic.decode(&[0x90, 1, 100]), None);
+        generic.midi_learn_mut().learn(0xB0, 10, ControlEvent::SetCrossfader(0.0));
+        assert_eq!(generic.decode(&[0xB0, 10, 127]), Some(ControlEvent::SetCrossfader(1.0)));
     }
 
     #[test]

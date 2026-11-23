@@ -680,6 +680,15 @@ fn params_column(
             let range = clip.ranges[slot][index];
             let track_w = (row_width - name_w - mod_w - 2.0 * 40.0 - 20.0).max(48.0);
             let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 18.0), Sense::hover());
+            let dragged_param = param_track(
+                ui,
+                track_rect,
+                ("param_track", id, index),
+                clip.params.p[index],
+                range.lo,
+                range.hi,
+                live_mod,
+            );
             if !midi_learn_overlay(
                 ui,
                 track_rect,
@@ -692,15 +701,8 @@ fn params_column(
                     value: 0.5,
                 },
                 out,
-            ) && let Some(value) = param_track(
-                ui,
-                track_rect,
-                ("param_track", id, index),
-                clip.params.p[index],
-                range.lo,
-                range.hi,
-                live_mod,
-            ) {
+            ) && let Some(value) = dragged_param
+            {
                 out.push(Command::SetClipParam {
                     clip: id,
                     index,
@@ -739,9 +741,6 @@ fn params_column(
                 if mod_on { theme::AMBER } else { theme::DIM },
             );
             let popup_id = ui.make_persistent_id(("param_mod_popup", id, index));
-            if mod_resp.clicked() {
-                egui::Popup::toggle_id(ui.ctx(), popup_id);
-            }
             if mod_resp.secondary_clicked() && mod_on {
                 out.push(Command::SetParamMod {
                     clip: id,

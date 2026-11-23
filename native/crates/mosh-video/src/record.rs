@@ -32,7 +32,9 @@ pub struct VideoRecorder {
     height: u32,
     fps: u32,
     started: Instant,
-    tx: Option<SyncSender<Vec<u8>>>,
+    last_pts_100ns: i64,
+    has_pushed: bool,
+    tx: Option<SyncSender<(Vec<u8>, i64)>>,
     thread: Option<JoinHandle<Result<(), VideoError>>>,
     written: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
@@ -59,7 +61,7 @@ impl VideoRecorder {
                 .map_err(|e| VideoError::Backend(format!("create output dir: {e}")))?;
         }
 
-        let (tx, rx) = sync_channel::<Vec<u8>>(QUEUE_CAPACITY);
+        let (tx, rx) = sync_channel::<(Vec<u8>, i64)>(QUEUE_CAPACITY);
         let (init_tx, init_rx) = sync_channel::<Result<(), VideoError>>(1);
         let written = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -86,8 +88,8 @@ impl VideoRecorder {
                         }
                     };
                     let mut frame_index: u64 = 0;
-                    while let Ok(rgba) = rx.recv() {
-                        if let Err(err) = sink.write_rgba(&rgba, frame_index) {
+                    while let Ok((rgba, pts_100ns)) = rx.recv() {
+                        if let Err(err) = sink.write_rgba(&rgba, pts_100ns) {
                             w_failed.store(true, Ordering::Relaxed);
                             let _ = sink.finalize();
                             return Err(err);
@@ -115,6 +117,8 @@ impl VideoRecorder {
                 height,
                 fps,
                 started: Instant::now(),
+                last_pts_100ns: 0,
+                has_pushed: false,
                 tx: Some(tx),
                 thread: Some(thread),
                 written,
@@ -133,6 +137,9 @@ impl VideoRecorder {
     }
 
     /// Submit one tightly packed RGBA8 frame (`src_w` x `src_h`). Never blocks the caller.
+    ///
+    /// Frames are timestamped with real wall-clock elapsed time (100 ns units, strictly monotonic)
+    /// so playback speed stays 1:1 even if the render loop runs at a different rate or drops frames.
     pub fn push_rgba(&mut self, src_w: u32, src_h: u32, rgba: &[u8]) {
         let Some(tx) = self.tx.as_ref() else {
             return;
@@ -157,9 +164,26 @@ impl VideoRecorder {
             }
             out
         };
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(frame) {
+        let elapsed_100ns = (self.started.elapsed().as_nanos() / 100)
+            .min(i64::MAX as u128) as i64;
+        let pts_100ns = if !self.has_pushed {
+            self.has_pushed = true;
+            0
+        } else {
+            elapsed_100ns.max(self.last_pts_100ns.saturating_add(1))
+        };
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+            tx.try_send((frame, pts_100ns))
+        {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.last_pts_100ns = pts_100ns;
         }
+    }
+
+    /// True if the background Media Foundation encoder encountered an error and stopped writing.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     pub fn path(&self) -> &Path {
@@ -325,7 +349,7 @@ mod win_sink {
             })
         }
 
-        pub(super) fn write_rgba(&mut self, rgba: &[u8], frame_index: u64) -> Result<(), VideoError> {
+        pub(super) fn write_rgba(&mut self, rgba: &[u8], pts_100ns: i64) -> Result<(), VideoError> {
             let w = self.width as usize;
             let h = self.height as usize;
             let stride = w * 4;
@@ -367,11 +391,10 @@ mod win_sink {
 
             let sample = unsafe { MFCreateSample() }
                 .map_err(|e| VideoError::Backend(format!("MFCreateSample: {e}")))?;
-            let pts = frame_index as i64 * self.frame_duration_100ns;
             unsafe {
                 sample
                     .AddBuffer(&buffer)
-                    .and_then(|()| sample.SetSampleTime(pts))
+                    .and_then(|()| sample.SetSampleTime(pts_100ns))
                     .and_then(|()| sample.SetSampleDuration(self.frame_duration_100ns))
             }
             .map_err(|e| VideoError::Backend(format!("configure sample: {e}")))?;
