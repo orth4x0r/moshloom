@@ -49,23 +49,33 @@ fn device_error(error: WasapiError) -> CaptureError {
 }
 
 fn list_devices_for(direction: Direction) -> Vec<String> {
-    let _ = initialize_mta();
-    let Ok(enumerator) = DeviceEnumerator::new() else {
-        return Vec::new();
-    };
-    let Ok(collection) = enumerator.get_device_collection(direction) else {
-        return Vec::new();
-    };
-    let count = collection.get_nbr_devices().unwrap_or(0);
-    (0..count)
-        .filter_map(|index| {
-            collection
-                .get_device_at_index(index)
-                .ok()?
-                .get_friendlyname()
-                .ok()
+    // Run COM MTA enumeration on a short-lived worker thread so calling this from a UI/winit
+    // thread never initializes COM as MTA on the caller's thread (which makes `OleInitialize`
+    // panic with `RPC_E_CHANGED_MODE` when winit creates a drag-and-drop window).
+    std::thread::Builder::new()
+        .name("mosh-capture-enum".into())
+        .spawn(move || {
+            let _ = initialize_mta();
+            let Ok(enumerator) = DeviceEnumerator::new() else {
+                return Vec::new();
+            };
+            let Ok(collection) = enumerator.get_device_collection(direction) else {
+                return Vec::new();
+            };
+            let count = collection.get_nbr_devices().unwrap_or(0);
+            (0..count)
+                .filter_map(|index| {
+                    collection
+                        .get_device_at_index(index)
+                        .ok()?
+                        .get_friendlyname()
+                        .ok()
+                })
+                .collect()
         })
-        .collect()
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
 }
 
 /// Friendly names of the render endpoints, in enumeration order. Empty when enumeration itself
@@ -380,5 +390,28 @@ impl Stream {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_enumeration_does_not_initialize_mta_on_caller_thread() {
+        // Run on a clean thread so prior tests cannot pre-initialize COM on it.
+        // Calling `list_render_devices` / `list_input_devices` must leave the caller thread
+        // free to enter STA (which winit's `OleInitialize` requires for drag-and-drop).
+        std::thread::spawn(|| {
+            let _ = list_render_devices();
+            let _ = list_input_devices();
+            let hr = wasapi::initialize_sta();
+            assert!(
+                hr.is_ok(),
+                "caller thread COM apartment was poisoned (expected STA to succeed, got {hr:?})"
+            );
+        })
+        .join()
+        .expect("worker thread panicked");
     }
 }
