@@ -675,6 +675,46 @@ impl EditorModel {
         true
     }
 
+    /// Mirror a live MIDI `SetParam` knob move onto the clip playing on `layer` without polluting
+    /// undo history or re-sending the project to the render thread.
+    pub fn sync_live_param(&mut self, layer: usize, index: usize, value: f32) -> bool {
+        if index >= 8 {
+            return false;
+        }
+        let Some(clip_id) = self.status.playing.get(layer).copied().flatten() else {
+            return false;
+        };
+        let level = usize::from(self.status.level.clamp(1, 4) - 1);
+        let Some(clip) = self.project.clips.iter_mut().find(|c| c.id == clip_id) else {
+            return false;
+        };
+        let range = clip.ranges[level][index];
+        let span = range.hi - range.lo;
+        let pos = if span.abs() > 1e-5 {
+            ((value - range.lo) / span).clamp(0.0, 1.0)
+        } else {
+            value.clamp(0.0, 1.0)
+        };
+        if (clip.params.p[index] - pos).abs() < 1e-4 {
+            return false;
+        }
+        clip.params.p[index] = pos;
+        true
+    }
+
+    /// Mirror a live MIDI `SetOpacity` fader move onto `layer` without polluting undo history.
+    pub fn sync_live_opacity(&mut self, layer: usize, value: f32) -> bool {
+        let clamped = value.clamp(0.0, 1.0);
+        let Some(slot) = self.project.session.layers.get_mut(layer) else {
+            return false;
+        };
+        if (slot.opacity - clamped).abs() < 1e-4 {
+            return false;
+        }
+        slot.opacity = clamped;
+        true
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -1314,7 +1354,15 @@ impl EditorModel {
                 let b = scenes[to.1].cells[to.0];
                 scenes[from.1].cells[from.0] = b;
                 scenes[to.1].cells[to.0] = a;
-                self.selected_scene = Some(to.1);
+                if a.is_some() {
+                    self.selected = a;
+                    self.selected_scene = Some(to.1);
+                } else if b.is_some() {
+                    self.selected = b;
+                    self.selected_scene = Some(from.1);
+                } else {
+                    self.selected_scene = Some(to.1);
+                }
                 Ok(EditorOutcome::changed())
             }
             Command::AddScene => {

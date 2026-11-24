@@ -810,8 +810,10 @@ fn slot(
         ui.scope_id().with(("slot", layer, scene)),
         Sense::click_and_drag(),
     );
-    let dropping = response.dnd_hover_payload::<DragPayload>().is_some();
     let clip = clip.and_then(|id| model.clip(id));
+    let dropping = response.dnd_hover_payload::<DragPayload>().is_some_and(|p| {
+        clip.is_some() || !matches!(p.as_ref(), DragPayload::Effect(_))
+    });
     // A narrow column cuts a long name short: the whole of it is one hover away.
     let response = match clip {
         Some(clip) => response.on_hover_text(format!(

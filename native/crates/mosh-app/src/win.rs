@@ -82,6 +82,120 @@ pub fn open_als_file_dialog() -> Option<std::path::PathBuf> {
     .next()
 }
 
+/// Open the native Windows file picker for an ilanaVisual show project (`.ron`).
+pub fn open_project_file_dialog() -> Option<std::path::PathBuf> {
+    open_files_dialog(
+        "ilanaVisual Show (*.ron)\0*.ron\0All Files (*.*)\0*.*\0\0",
+        "Open Show Project (.ron) — ilanaVisual\0",
+        false,
+    )
+    .into_iter()
+    .next()
+}
+
+/// Open the native Windows Save As dialog for an ilanaVisual show project (`.ron`).
+pub fn save_project_file_dialog(default_name: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    struct SaveFileNameW {
+        struct_size: u32,
+        hwnd_owner: isize,
+        hinstance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: usize,
+        template_name: *const u16,
+        pv_reserved: *mut std::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetSaveFileNameW(ofn: *mut SaveFileNameW) -> i32;
+    }
+
+    let filter: Vec<u16> = OsStr::new("ilanaVisual Show (*.ron)\0*.ron\0All Files (*.*)\0*.*\0\0")
+        .encode_wide()
+        .collect();
+    let title: Vec<u16> = OsStr::new("Save Show Project (.ron) — ilanaVisual\0")
+        .encode_wide()
+        .collect();
+    let def_ext: Vec<u16> = OsStr::new("ron\0").encode_wide().collect();
+    let mut buf = vec![0u16; 4096];
+    let seed: Vec<u16> = OsStr::new(default_name.trim()).encode_wide().collect();
+    let n = seed.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&seed[..n]);
+
+    let mut ofn = SaveFileNameW {
+        struct_size: std::mem::size_of::<SaveFileNameW>() as u32,
+        hwnd_owner: 0,
+        hinstance: 0,
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: buf.as_mut_ptr(),
+        max_file: buf.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: def_ext.as_ptr(),
+        cust_data: 0,
+        hook: 0,
+        template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if end == 0 {
+        None
+    } else {
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    }
+}
+
+/// Open the native Windows file picker for a Video Overlay clip (`.mp4`, `.mov`, `.mkv`, etc.).
+pub fn open_video_file_dialog() -> Option<std::path::PathBuf> {
+    open_files_dialog(
+        "Video Files (*.mp4;*.mov;*.mkv;*.avi;*.webm)\0*.mp4;*.mov;*.mkv;*.avi;*.webm\0All Files (*.*)\0*.*\0\0",
+        "Select Video Overlay Clip — ilanaVisual\0",
+        false,
+    )
+    .into_iter()
+    .next()
+}
+
 fn open_files_dialog(
     filter_spec: &str,
     dialog_title: &str,

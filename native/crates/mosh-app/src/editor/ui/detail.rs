@@ -230,6 +230,7 @@ fn context_strip(
             "header_pulse",
             "Pulse",
             clip.pulse_depth[slot],
+            0.25,
             theme::ACCENT_DIM,
             theme::ACCENT,
             "how hard the beat pushes parameters at this intensity level",
@@ -584,20 +585,32 @@ fn media_source(
     match kind {
         MediaKind::None => {}
         MediaKind::File => {
-            if let Some(path) = widgets::text_field(
-                ui,
-                &mut state.draft,
-                widgets::field_key(("video", id)),
-                value,
-                width,
-                "path to a video file",
-                1,
-            ) {
-                out.push(Command::SetVideo {
-                    clip: id,
-                    path: Some(path),
-                });
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let browse_w = 50.0;
+                if let Some(path) = widgets::text_field(
+                    ui,
+                    &mut state.draft,
+                    widgets::field_key(("video", id)),
+                    value,
+                    (width - browse_w - 3.0).max(60.0),
+                    "path to a video file",
+                    1,
+                ) {
+                    out.push(Command::SetVideo {
+                        clip: id,
+                        path: Some(path),
+                    });
+                }
+                if ui
+                    .add_sized(Vec2::new(browse_w, 20.0), egui::Button::new("Browse"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Pick a video file (.mp4 / .mov / .mkv / .webm)")
+                    .clicked()
+                {
+                    state.actions.push(UiAction::PickVideoFile(id));
+                }
+            });
         }
         MediaKind::Camera => {
             let devices = camera_devices();
@@ -907,12 +920,21 @@ fn param_track(
     hi: f32,
     live_mod: Option<f32>,
 ) -> Option<f32> {
+    let lo_c = lo.min(hi).clamp(0.0, 1.0);
+    let hi_c = lo.max(hi).clamp(0.0, 1.0);
+    let span = hi_c - lo_c;
+    let map_in_range = |pos: f32| (lo_c + span * pos.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let eff_val = map_in_range(value);
+
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(format!(
-            "Value: {:.2}  (intensity range {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset (0.50)",
-            value, lo, hi
+            "Output: {:.2}  (pos {:.0}% inside {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset (50%)",
+            eff_val,
+            value * 100.0,
+            lo_c,
+            hi_c
         ));
     let painter = ui.painter();
     let track = Rect::from_min_max(
@@ -921,8 +943,6 @@ fn param_track(
     );
     painter.rect_filled(track, 3.0, theme::SLOT);
 
-    let lo_c = lo.min(hi).clamp(0.0, 1.0);
-    let hi_c = lo.max(hi).clamp(0.0, 1.0);
     let inner_left = track.left() + 2.0;
     let inner_w = (track.width() - 4.0).max(1.0);
     let to_x = |t: f32| inner_left + inner_w * t.clamp(0.0, 1.0);
@@ -936,10 +956,10 @@ fn param_track(
     painter.vline(band.left(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
     painter.vline(band.right(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
 
-    // Live audio modulation excursion bar + amber marker.
-    let val_x = to_x(value);
+    // Live audio modulation excursion bar + amber marker (mapped inside [lo..hi]).
+    let val_x = to_x(eff_val);
     if let Some(mod_pos) = live_mod {
-        let mod_x = to_x(mod_pos);
+        let mod_x = to_x(map_in_range(mod_pos));
         let excursion = Rect::from_min_max(
             Pos2::new(val_x.min(mod_x), track.top() + 2.0),
             Pos2::new(val_x.max(mod_x).max(val_x.min(mod_x) + 1.5), track.bottom() - 2.0),
@@ -948,7 +968,7 @@ fn param_track(
         painter.vline(mod_x, track.y_range(), Stroke::new(1.5, theme::AMBER));
     }
 
-    // Current base value needle.
+    // Current base value needle inside [lo..hi].
     painter.vline(
         val_x,
         (track.top() - 1.0)..=(track.bottom() + 1.0),
@@ -964,10 +984,10 @@ fn param_track(
         },
     );
 
-    // Subtle live numeric readout on hover/drag so you see exact precision without leaving the track.
+    // Subtle live numeric readout on hover/drag showing the resolved output value.
     if response.hovered() || response.dragged() {
-        let readout = format!("{:.2}", value);
-        let align_right = value < 0.68;
+        let readout = format!("{:.2}", eff_val);
+        let align_right = eff_val < 0.68;
         painter.text(
             Pos2::new(
                 if align_right {
@@ -1008,7 +1028,13 @@ fn param_track(
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        return Some(((pos.x - inner_left) / inner_w).clamp(0.0, 1.0));
+        let raw = ((pos.x - inner_left) / inner_w).clamp(0.0, 1.0);
+        let mapped = if span > 1e-4 {
+            ((raw - lo_c) / span).clamp(0.0, 1.0)
+        } else {
+            raw
+        };
+        return Some(mapped);
     }
     None
 }
@@ -1184,6 +1210,7 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     ("fx_amt", id, index),
                     "Amt",
                     amount,
+                    0.5,
                     accent_dim,
                     accent,
                     "wet/dry effect intensity",
@@ -1191,13 +1218,14 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     amount = v;
                     changed = true;
                 }
-                let (param_label, param_tip) = if is_mosh {
+                let (param_label, param_tip, param_default) = if is_mosh {
                     (
                         "Bloom",
                         "freeze and stretch motion vectors at the end of each bar (0 = off)",
+                        0.0,
                     )
                 } else {
-                    ("Param", "secondary device parameter")
+                    ("Param", "secondary device parameter", 0.5)
                 };
                 if let Some(v) = value_bar(
                     ui,
@@ -1205,6 +1233,7 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     ("fx_prm", id, index),
                     param_label,
                     param,
+                    param_default,
                     if is_mosh { theme::AMBER_DIM } else { theme::RAISED },
                     if is_mosh { theme::AMBER } else { theme::TEXT },
                     param_tip,
@@ -1360,9 +1389,15 @@ fn last_column(
         )
         .changed()
     {
+        // Auto-switch Cut -> Crossfade when dragging duration > 0 so the edit takes visible effect.
+        let kind = if beats > 0.0 && effective.kind == TransitionKind::Cut {
+            TransitionKind::Crossfade
+        } else {
+            effective.kind
+        };
         out.push(Command::SetTransition {
             clip: id,
-            kind: effective.kind,
+            kind,
             beats,
         });
     }
@@ -1572,6 +1607,7 @@ fn draw_layer_tab(
                         ("layer_tab_op", idx),
                         "Layer Opacity",
                         layer.opacity,
+                        1.0,
                         theme::dimmed(accent, 0.35),
                         accent,
                         "layer compositing opacity",
@@ -1771,6 +1807,7 @@ fn draw_master_tab(
                         "master_tab_opacity",
                         "Master Opacity",
                         state.master.opacity,
+                        1.0,
                         if state.master.blackout {
                             theme::DANGER_DIM
                         } else {
@@ -2170,6 +2207,7 @@ fn value_bar(
     id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     value: f32,
+    default_value: f32,
     fill_color: Color32,
     edge_color: Color32,
     tip: &str,
@@ -2177,7 +2215,10 @@ fn value_bar(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!("{tip}\nDrag left/right · Double-click to reset"));
+        .on_hover_text(format!(
+            "{tip}\nDrag left/right · Double-click to reset ({:.0}%)",
+            default_value * 100.0
+        ));
     let painter = ui.painter();
     let v = value.clamp(0.0, 1.0);
     painter.rect_filled(rect, 3.0, theme::SLOT);
@@ -2219,8 +2260,7 @@ fn value_bar(
         theme::TEXT,
     );
     if response.double_clicked() {
-        let reset = if label == "Layer Opacity" { 1.0 } else { 0.5 };
-        return Some(reset);
+        return Some(default_value);
     }
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()

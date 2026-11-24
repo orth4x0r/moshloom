@@ -112,6 +112,9 @@ struct Scene {
     slots: Vec<LayerSlot>,
     /// Where a clip thumbnail is drawn (`crate::preview`), built on first use.
     thumb: Option<LayerTarget>,
+    /// Scratch targets for live solo auditioning when `MonitorSource::SelectedClip` is on an idle clip.
+    clip_preview: Option<LayerTarget>,
+    clip_preview_fx: Option<LayerTarget>,
     visuals: Option<Visuals>,
     /// The internal size `visuals` was built for.
     visuals_size: (u32, u32),
@@ -151,6 +154,8 @@ impl Scene {
             stack: Stack::new(),
             slots: Vec::with_capacity(layers.len()),
             thumb: None,
+            clip_preview: None,
+            clip_preview_fx: None,
             visuals: Some(visuals),
             visuals_size: (w, h),
             gpu: Some(gpu),
@@ -573,8 +578,127 @@ fn render_frame(
         recorder.layer(target, BlendMode::Normal, master_alpha);
     }
 
-    let preview_source: Option<&LayerTarget> =
-        preview_source_idx.map(|idx| scene.slots[idx].output());
+    // Live audition for `MonitorSource::SelectedClip` when the selected clip isn't currently live
+    // on any layer: renders the clip + its FX chain at preview resolution into a scratch target so
+    // the performer can preview & tweak any clip before launching it on stage.
+    const AUDITION_LAYER: usize = 8;
+    let mut audition_used_fx = false;
+    let mut audition_drawn = false;
+    if !pictures.export
+        && master.monitor_source == MonitorSource::SelectedClip
+        && preview_source_idx.is_none()
+        && let Some(clip) = selected_clip.and_then(|id| project.clips.iter().find(|c| c.id == id))
+    {
+        let audition_size = (PREVIEW_WIDTH_COMPACT, PREVIEW_WIDTH_COMPACT * 9 / 16);
+        let dst = scene
+            .clip_preview
+            .get_or_insert_with(|| LayerTarget::new_single(gpu, audition_size.0, audition_size.1));
+        if let Some(visuals) = scene.visuals.as_mut() {
+            let level = analysis.level.clamp(1, 4);
+            let pulse = mosh_show::mapping::beat_pulse(analysis.beat_phase);
+            let p = mosh_show::mapping::resolve_params_modulated(
+                clip,
+                level,
+                pulse,
+                &clip.params.p,
+                analysis,
+            );
+            let params = mosh_core::ClipParams {
+                p,
+                palette: clip.params.palette,
+                seed: clip.params.seed,
+            };
+            let media = clip.video.as_deref().unwrap_or("");
+            let draw_ok = match clip.visualizer.as_str() {
+                "fluid" => visuals.fluid.draw(&mut recorder, dst, analysis, &params, t).is_ok(),
+                "particles" => visuals
+                    .particles
+                    .draw(&mut recorder, AUDITION_LAYER, dst, analysis, &params, t)
+                    .is_ok(),
+                "text" => {
+                    let words = media.strip_prefix("text:").unwrap_or("");
+                    visuals.text.set_text(gpu, AUDITION_LAYER, words);
+                    visuals
+                        .text
+                        .draw(&mut recorder, AUDITION_LAYER, dst, analysis, &params, t)
+                        .is_ok()
+                }
+                "camera" => {
+                    let device = media.strip_prefix("camera:").unwrap_or("").trim();
+                    visuals
+                        .camera
+                        .set_source(AUDITION_LAYER, (!device.is_empty()).then_some(device));
+                    visuals
+                        .camera
+                        .draw(&mut recorder, AUDITION_LAYER, dst, &params)
+                        .is_ok()
+                }
+                "overlay" => {
+                    if let Some(video) = videos.frame_for(clip, analysis.time_s) {
+                        match video.hap() {
+                            Some(hap) if visuals.overlay.hap_supported() => {
+                                if let Some(format) = hap.format.map(block_format) {
+                                    let alpha = hap.alpha.as_ref().map(|pl| pl.data.as_slice());
+                                    let _ = visuals.overlay.set_hap_frame(
+                                        gpu,
+                                        AUDITION_LAYER,
+                                        video.w,
+                                        video.h,
+                                        format,
+                                        &hap.data,
+                                        alpha,
+                                    );
+                                }
+                            }
+                            None => {
+                                let _ = visuals.overlay.set_frame(
+                                    gpu,
+                                    AUDITION_LAYER,
+                                    video.w,
+                                    video.h,
+                                    &video.bgra,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    visuals.overlay.draw(&mut recorder, AUDITION_LAYER, dst).is_ok()
+                }
+                other => visuals
+                    .scenes
+                    .draw(&mut recorder, dst, other, analysis, &params, t)
+                    .is_ok(),
+            };
+            if draw_ok {
+                audition_drawn = true;
+                recorded_draws = true;
+                if !clip.effects.is_empty() {
+                    let fx_dst = scene.clip_preview_fx.get_or_insert_with(|| {
+                        LayerTarget::new(gpu, audition_size.0, audition_size.1)
+                    });
+                    if visuals
+                        .effects
+                        .apply(&mut recorder, dst, fx_dst, &clip.effects, analysis, t)
+                        .unwrap_or(false)
+                    {
+                        audition_used_fx = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let preview_source: Option<&LayerTarget> = if let Some(idx) = preview_source_idx {
+        Some(scene.slots[idx].output())
+    } else if audition_drawn {
+        if audition_used_fx {
+            scene.clip_preview_fx.as_ref()
+        } else {
+            scene.clip_preview.as_ref()
+        }
+    } else {
+        None
+    };
 
     // A clip thumbnail, when this frame carries one: works both with a stage and offscreen.
     let mut capture = None;
@@ -826,6 +950,17 @@ pub enum UserEvent {
     SyncMix(MasterMix, LayerMix),
     /// Default transition duration adjusted live by MIDI controller.
     SyncDefaultTransitionBeats(f32),
+    /// Clip parameter adjusted live by an external MIDI controller.
+    SyncLiveParam {
+        layer: usize,
+        index: usize,
+        value: f32,
+    },
+    /// Layer opacity adjusted live by an external MIDI controller.
+    SyncLiveOpacity {
+        layer: usize,
+        value: f32,
+    },
     /// Recording & shared-memory virtual output live state.
     StreamState {
         recording: bool,
@@ -844,6 +979,12 @@ pub enum UserEvent {
     PickedSongs(Vec<PathBuf>),
     /// An Ableton Live Set (`.als`) selected in the background Open File dialog.
     PickedAls(PathBuf),
+    /// A `.ron` show project selected in the background Open File dialog.
+    PickedOpenProject(PathBuf),
+    /// A `.ron` destination chosen in the background Save As dialog.
+    PickedSaveProject(PathBuf),
+    /// A video file selected for an overlay clip in the background Open File dialog.
+    PickedVideoFile(ClipId, PathBuf),
 }
 
 struct RenderHandle {
@@ -1049,6 +1190,13 @@ impl RenderThread {
                     }
                 }
                 self.project_layers = project.session.layers.clone();
+                let before_mix = self.layer_mix;
+                self.layer_mix.clamp_layers(self.project_layers.len());
+                if self.layer_mix != before_mix {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::SyncMix(self.master, self.layer_mix));
+                }
                 self.core.update_project(project);
                 if self.master.hold {
                     self.hold_dirty = true;
@@ -1179,6 +1327,7 @@ impl RenderThread {
             self.core.trigger_song_start();
             self.send_song_state(true);
         }
+        self.core.set_song_paused(self.song_deck.is_paused());
         let frame = self.core.step(frame_start);
         self.lamps.note(frame.analysis.events, frame_start);
 
@@ -1241,6 +1390,22 @@ impl RenderThread {
                         let _ = self
                             .proxy
                             .send_event(UserEvent::SyncDefaultTransitionBeats(beats));
+                    }
+                    ControlEvent::SetParam {
+                        layer,
+                        index,
+                        value,
+                    } => {
+                        let _ = self.proxy.send_event(UserEvent::SyncLiveParam {
+                            layer,
+                            index,
+                            value,
+                        });
+                    }
+                    ControlEvent::SetOpacity { layer, value } => {
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::SyncLiveOpacity { layer, value });
                     }
                     _ => {}
                 }
@@ -1993,6 +2158,7 @@ impl Shell {
     fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) {
         let mut applied = false;
         let mut live_events = Vec::new();
+        let mut mix_shifted = false;
         for command in commands {
             let file = match &command {
                 EditorCommand::OpenProject { path } | EditorCommand::SaveProject { path } => {
@@ -2001,10 +2167,18 @@ impl Shell {
                 EditorCommand::Save => self.model.path().map(str::to_string),
                 _ => None,
             };
+            let removed_layer = match &command {
+                EditorCommand::RemoveLayer(layer) => Some(*layer),
+                _ => None,
+            };
             applied = true;
             let Ok(outcome) = self.model.apply(command) else {
                 continue;
             };
+            if let Some(layer) = removed_layer {
+                self.editor_ui.layer_mix.remove_layer(layer);
+                mix_shifted = true;
+            }
             if let Some(mode) = outcome.set_mode {
                 self.send(Command::SetMode(mode));
             }
@@ -2017,6 +2191,13 @@ impl Shell {
                 self.editor_ui.project_path = path;
                 write_recent(&self.editor_ui.recent);
             }
+        }
+        let before_mix = self.editor_ui.layer_mix;
+        self.editor_ui
+            .layer_mix
+            .clamp_layers(self.model.project().session.layers.len());
+        if mix_shifted || self.editor_ui.layer_mix != before_mix {
+            self.send(Command::SetLayerMix(self.editor_ui.layer_mix));
         }
         if let Some(project) = self.model.handoff() {
             // `SetProject` updates the running show immediately in place, so sending redundant
@@ -2037,6 +2218,7 @@ impl Shell {
 
     fn run_ui_requests(&mut self) {
         let mut changed_output = false;
+        let mut reset_panels = false;
         for action in std::mem::take(&mut self.editor_ui.actions) {
             match action {
                 UiAction::SetOutputMode(mode) => {
@@ -2077,6 +2259,48 @@ impl Shell {
                             }
                         });
                 }
+                UiAction::PickOpenProject => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-project-open".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_project_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedOpenProject(path));
+                            }
+                        });
+                }
+                UiAction::PickSaveProject => {
+                    let proxy = self.proxy.clone();
+                    let default_name = self
+                        .model
+                        .path()
+                        .unwrap_or(&self.editor_ui.project_path)
+                        .to_string();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-project-save".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::save_project_file_dialog(&default_name) {
+                                let _ = proxy.send_event(UserEvent::PickedSaveProject(path));
+                            }
+                        });
+                }
+                UiAction::PickVideoFile(clip_id) => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-video-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_video_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedVideoFile(clip_id, path));
+                            }
+                        });
+                }
+                UiAction::ResetPanelLayout => {
+                    reset_panels = true;
+                    self.editor_ui.saved_panels = None;
+                    self.editor_ui.preview_expanded = false;
+                    self.layout_dirty = true;
+                    changed_output = true;
+                }
                 UiAction::ImportAlsFile(path) => self.import_als_path(path),
                 UiAction::EnqueueSongPath { path, play_now } => {
                     self.send(Command::EnqueueSong { path, play_now });
@@ -2091,8 +2315,9 @@ impl Shell {
             }
         }
         // Detect panel resize drags independently for each visible panel so sizes persist even
-        // when one panel (such as the Monitor dock on narrow displays) is hidden.
-        if self.editor_ui.panel_rects.iter().any(Option::is_some) {
+        // when one panel (such as the Monitor dock on narrow displays) is hidden. Never overwrite
+        // the normal monitor width while the temporary `Big` expanded preview toggle is active.
+        if !reset_panels && self.editor_ui.panel_rects.iter().any(Option::is_some) {
             let mut next = self.editor_ui.saved_panels.unwrap_or([212, 268, 280]);
             if let Some(b) = self.editor_ui.panel_rects[0] {
                 next[0] = b.width().round().max(160.0) as u32;
@@ -2100,13 +2325,17 @@ impl Shell {
             if let Some(d) = self.editor_ui.panel_rects[1] {
                 next[1] = d.height().round().max(160.0) as u32;
             }
-            if let Some(m) = self.editor_ui.panel_rects[2] {
+            if !self.editor_ui.preview_expanded
+                && let Some(m) = self.editor_ui.panel_rects[2]
+            {
                 next[2] = m.width().round().max(220.0) as u32;
             }
             if self.editor_ui.saved_panels != Some(next) {
                 self.editor_ui.saved_panels = Some(next);
                 self.layout_dirty = true;
             }
+        } else if reset_panels {
+            self.save_layout();
         }
         let selected = self.model.selected();
         if selected != self.last_selected {
@@ -2793,6 +3022,24 @@ impl ApplicationHandler<UserEvent> for Shell {
                     editor.request_paint(Instant::now());
                 }
             }
+            UserEvent::SyncLiveParam {
+                layer,
+                index,
+                value,
+            } => {
+                if self.model.sync_live_param(layer, index, value)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SyncLiveOpacity { layer, value } => {
+                if self.model.sync_live_opacity(layer, value)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
             UserEvent::StreamState {
                 recording,
                 elapsed_s,
@@ -2855,6 +3102,23 @@ impl ApplicationHandler<UserEvent> for Shell {
                 } else {
                     self.import_als_path(path);
                 }
+            }
+            UserEvent::PickedOpenProject(path) => {
+                let s = path.to_string_lossy().to_string();
+                self.editor_ui.project_path = s.clone();
+                self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]);
+            }
+            UserEvent::PickedSaveProject(path) => {
+                let s = path.to_string_lossy().to_string();
+                self.editor_ui.project_path = s.clone();
+                self.run_editor_commands(vec![EditorCommand::SaveProject { path: s }]);
+            }
+            UserEvent::PickedVideoFile(clip, path) => {
+                let s = path.to_string_lossy().to_string();
+                self.run_editor_commands(vec![EditorCommand::SetVideo {
+                    clip,
+                    path: Some(s),
+                }]);
             }
         }
     }

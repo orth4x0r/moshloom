@@ -216,12 +216,64 @@ impl Show {
     pub fn update_project(&mut self, mut project: Project) {
         let new_layers = project.session.layers.len().max(project.arrangement.lanes.len());
         let scene_count = project.session.scenes.len();
-        self.layers.resize_with(new_layers, LayerRt::default);
+        let quantize_changed = project.session.quantize != self.project.session.quantize;
+
+        // When a layer was removed, preserve surviving layers' runtime state by matching their
+        // playing clip to the column/lane that still holds it instead of truncating the tail.
+        if new_layers < self.layers.len() {
+            let old_layers = std::mem::take(&mut self.layers);
+            let mut used = vec![false; old_layers.len()];
+            self.layers = (0..new_layers)
+                .map(|new_idx| {
+                    let matched = old_layers.iter().enumerate().position(|(old_idx, rt)| {
+                        !used[old_idx]
+                            && rt.clip.is_some_and(|id| {
+                                project
+                                    .session
+                                    .scenes
+                                    .iter()
+                                    .any(|row| row.cells.get(new_idx) == Some(&Some(id)))
+                                    || project
+                                        .arrangement
+                                        .lanes
+                                        .get(new_idx)
+                                        .is_some_and(|lane| lane.iter().any(|s| s.clip == id))
+                            })
+                    });
+                    if let Some(old_idx) = matched {
+                        used[old_idx] = true;
+                        old_layers[old_idx].clone()
+                    } else if new_idx < old_layers.len() && !used[new_idx] {
+                        used[new_idx] = true;
+                        old_layers[new_idx].clone()
+                    } else {
+                        LayerRt::default()
+                    }
+                })
+                .collect();
+        } else {
+            self.layers.resize_with(new_layers, LayerRt::default);
+        }
+
         self.pending.retain(|p| match p.action {
             Action::Cell { layer, scene } => layer < new_layers && scene < scene_count,
             Action::Scene(scene) => scene < scene_count,
             Action::Stop(layer) => layer < new_layers,
         });
+
+        // If the performer changed LaunchQuantize (e.g. Phrase -> Now), retarget already-queued
+        // launches immediately so they don't stay stuck waiting for the old boundary.
+        if quantize_changed {
+            let next_q = project.session.quantize;
+            for pending in &mut self.pending {
+                pending.quantize = next_q;
+                if let Some(last) = self.last.as_ref() {
+                    let bar_len = arrangement::bar_len_at(&project.arrangement.sig_map, last.ppq);
+                    pending.since_ppq = last.ppq;
+                    pending.target_ppq = session::next_boundary(next_q, last, bar_len);
+                }
+            }
+        }
 
         for (layer_idx, state) in self.layers.iter_mut().enumerate() {
             // If the layer's authored opacity changed in the project (slider edit / undo / redo),

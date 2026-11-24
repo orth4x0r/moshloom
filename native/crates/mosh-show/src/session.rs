@@ -74,10 +74,10 @@ pub fn first_scene_with_content(grid: &SessionGrid) -> Option<usize> {
 /// A frame that sits exactly on a boundary gets that boundary, so a launch on the bar line
 /// happens now rather than a bar later.
 pub fn next_boundary(quantize: LaunchQuantize, f: &AnalysisFrame, bar_len: f64) -> f64 {
-    // When no beat grid is running (no Live transport, no tempo lock, no manual clock),
-    // launch immediately instead of leaving the clip stuck on "queued" waiting for a bar line
-    // that will never arrive.
-    if f.source == mosh_core::TransportSource::None {
+    // When no beat grid is running or transport is paused (no Live playback, paused song, or no
+    // tempo lock yet), launch/stop immediately instead of leaving the clip stuck on "queued"
+    // waiting for a bar line that will never arrive.
+    if f.source == mosh_core::TransportSource::None || !f.playing {
         return f.ppq;
     }
     let bar_len = if bar_len > 0.0 { bar_len } else { 4.0 };
@@ -121,10 +121,19 @@ mod tests {
             bar_phase,
             bar_index,
             beat_phase: ppq.rem_euclid(1.0) as f32,
+            playing: true,
             source: TransportSource::Plugin,
             events: EventFlags::empty(),
             ..AnalysisFrame::default()
         }
+    }
+
+    #[test]
+    fn paused_transport_launches_immediately() {
+        let mut f = at(5.5, 0.375, 1);
+        f.playing = false;
+        assert_eq!(next_boundary(LaunchQuantize::Bar, &f, 4.0), 5.5);
+        assert_eq!(next_boundary(LaunchQuantize::Phrase, &f, 4.0), 5.5);
     }
 
     #[test]

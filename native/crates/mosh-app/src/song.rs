@@ -188,8 +188,8 @@ impl Drop for ActivePlayback {
 
 /// Result of a background audio file decode.
 enum LoadResult {
-    Ready { track: DecodedTrack, play_now: bool },
-    Failed { name: String, error: String },
+    Ready { seq: u64, track: DecodedTrack, play_now: bool },
+    Failed { seq: u64, name: String, error: String },
 }
 
 /// Manages the currently playing song, background decoding, and the Up-Next song queue.
@@ -197,6 +197,8 @@ pub struct SongDeck {
     active: Option<ActivePlayback>,
     queue: VecDeque<PathBuf>,
     loading: usize,
+    /// Monotonic generation incremented on eject / explicit play_now so stale decodes are ignored.
+    decode_gen: u64,
     load_tx: SyncSender<LoadResult>,
     load_rx: Receiver<LoadResult>,
     /// Incremented whenever the active song changes so `AppCore` can fire `SONG_START`.
@@ -220,6 +222,7 @@ impl SongDeck {
             active: None,
             queue: VecDeque::new(),
             loading: 0,
+            decode_gen: 0,
             load_tx,
             load_rx,
             song_changes: 0,
@@ -293,7 +296,9 @@ impl SongDeck {
     }
 
     /// Eject the current song and return audio input to Ableton Live / System Loopback.
+    /// Also invalidates any in-flight background decode so it cannot resurrect after Eject.
     pub fn eject(&mut self) {
+        self.decode_gen = self.decode_gen.wrapping_add(1);
         self.active = None;
         self.loaded_flag.store(false, Ordering::Release);
         if let Ok(mut q) = self.shared_blocks.lock() {
@@ -309,6 +314,11 @@ impl SongDeck {
         self.song_changes
     }
 
+    /// True when a song is currently loaded in the deck and explicitly paused.
+    pub fn is_paused(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| !a.is_playing())
+    }
+
     /// Poll finished decodes, drain audio blocks into `SongAudioSource`, and auto-advance when a
     /// song finishes. Returns any status/error notifications for the user.
     pub fn poll(&mut self) -> Vec<String> {
@@ -316,7 +326,10 @@ impl SongDeck {
         while let Ok(res) = self.load_rx.try_recv() {
             self.loading = self.loading.saturating_sub(1);
             match res {
-                LoadResult::Ready { track, play_now } => {
+                LoadResult::Ready { seq, track, play_now } => {
+                    if seq != self.decode_gen {
+                        continue;
+                    }
                     if play_now || self.active.is_none() {
                         let asd_note = track
                             .asd
@@ -334,7 +347,10 @@ impl SongDeck {
                         notes.push(msg);
                     }
                 }
-                LoadResult::Failed { name, error } => {
+                LoadResult::Failed { seq, name, error } => {
+                    if seq != self.decode_gen {
+                        continue;
+                    }
                     notes.push(format!("could not load song {name}: {error}"));
                 }
             }
@@ -402,6 +418,8 @@ impl SongDeck {
     }
 
     fn start_decode(&mut self, path: PathBuf, play_now: bool) {
+        self.decode_gen = self.decode_gen.wrapping_add(1);
+        let seq = self.decode_gen;
         self.loading += 1;
         let tx = self.load_tx.clone();
         let name = display_name(&path);
@@ -409,8 +427,8 @@ impl SongDeck {
             .name("mosh-song-decode".into())
             .spawn(move || {
                 let res = match DecodedTrack::load(&path) {
-                    Ok(track) => LoadResult::Ready { track, play_now },
-                    Err(error) => LoadResult::Failed { name, error },
+                    Ok(track) => LoadResult::Ready { seq, track, play_now },
+                    Err(error) => LoadResult::Failed { seq, name, error },
                 };
                 let _ = tx.send(res);
             });
@@ -460,6 +478,7 @@ fn playback_loop(
 
     let total = frames.len();
     let mut cursor: usize = 0;
+    let mut was_playing = true;
     let mut next_wall = Instant::now();
     let chunk_dur = Duration::from_secs_f64(OUT_CHUNK as f64 / f64::from(sample_rate));
 
@@ -476,10 +495,30 @@ fn playback_loop(
         }
 
         if !ctl.playing.load(Ordering::Relaxed) {
+            if was_playing {
+                was_playing = false;
+                // Flush queued speaker audio immediately so Pause is instant instead of trailing.
+                #[cfg(windows)]
+                if let Some(w) = wave.as_mut() {
+                    w.reset();
+                }
+                if let Some(info) = asd.as_ref() {
+                    let time_s = cursor as f64 / f64::from(sample_rate);
+                    if let Some(transport) = info.transport_at(time_s, cursor as u64, false) {
+                        let _ = tx.try_send(AudioBlock {
+                            sample_rate,
+                            channels: 2,
+                            samples: vec![0.0; ANALYSIS_BLOCK * 2],
+                            transport: Some(transport),
+                        });
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(12));
             next_wall = Instant::now();
             continue;
         }
+        was_playing = true;
 
         if cursor >= total {
             ctl.finished.store(true, Ordering::Release);
@@ -760,6 +799,12 @@ mod tests {
         assert_eq!(deck.state().queue, vec!["Solar Pulse".to_string()]);
         deck.remove_queued(0);
         assert!(deck.state().queue.is_empty());
+
+        // Ejecting while a decode is in flight increments decode_gen so stale decodes are ignored.
+        deck.eject();
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = deck.poll();
+        assert_eq!(deck.state().current, None);
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);

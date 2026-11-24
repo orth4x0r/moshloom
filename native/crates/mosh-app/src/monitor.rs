@@ -395,6 +395,31 @@ impl LayerMix {
             self.solo[layer] = !self.solo[layer];
         }
     }
+
+    /// Shift per-layer mix states left when layer `index` is removed, preventing orphaned Solo
+    /// flags on deleted layer indices from silently blacking out all surviving layers.
+    pub fn remove_layer(&mut self, index: usize) {
+        if index >= 8 {
+            return;
+        }
+        for i in index..7 {
+            self.bypass[i] = self.bypass[i + 1];
+            self.solo[i] = self.solo[i + 1];
+            self.bus[i] = self.bus[i + 1];
+        }
+        self.bypass[7] = false;
+        self.solo[7] = false;
+        self.bus[7] = CrossfaderBus::Thru;
+    }
+
+    /// Clear any bypass/solo/bus flags on layer indices `>= count` (e.g. after Undo/Open/New).
+    pub fn clamp_layers(&mut self, count: usize) {
+        for i in count.min(8)..8 {
+            self.bypass[i] = false;
+            self.solo[i] = false;
+            self.bus[i] = CrossfaderBus::Thru;
+        }
+    }
 }
 
 /// Resolve an explicit [`OutputMode`] into a concrete [`StageWindow`] placement.
@@ -1128,5 +1153,31 @@ mod tests {
         let encoded = format_layouts(&[("test-setup".to_string(), layout)]);
         assert!(encoded.contains("panels=248,312,336"), "{encoded}");
         assert_eq!(parse_layouts(&encoded), vec![("test-setup".to_string(), layout)]);
+    }
+
+    #[test]
+    fn removing_soloed_layer_never_blacks_out_remaining_layers() {
+        let mut mix = LayerMix::default();
+        mix.solo[2] = true;
+        mix.bypass[1] = true;
+        mix.set_bus(2, CrossfaderBus::B);
+        assert!(!mix.is_active(0));
+        assert!(mix.is_active(2));
+
+        // Removing the soloed layer 2 clears its solo so layer 0 becomes active again.
+        mix.remove_layer(2);
+        assert!(!mix.has_solo());
+        assert!(mix.is_active(0));
+        assert!(mix.bypass[1]);
+
+        // Removing layer 0 shifts layer 1's bypass down to index 0.
+        mix.remove_layer(0);
+        assert!(mix.bypass[0]);
+        assert!(!mix.bypass[1]);
+
+        // Clamping to 1 layer clears any out-of-range solo/bypass flags.
+        mix.solo[3] = true;
+        mix.clamp_layers(1);
+        assert!(!mix.has_solo());
     }
 }

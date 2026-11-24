@@ -1146,27 +1146,49 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::GAP;
         if ui
-            .add_enabled(!path.is_empty(), egui::Button::new("Open"))
-            .on_hover_text("open the show at this path")
+            .button("Open…")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Browse for an ilanaVisual show project (.ron)")
             .clicked()
         {
-            out.push(Command::OpenProject { path: path.clone() });
+            state.actions.push(UiAction::PickOpenProject);
         }
         if ui
-            .add_enabled(!path.is_empty(), egui::Button::new("Save"))
-            .on_hover_text("save the show to this path (Ctrl+S saves to its own file)")
+            .button("Save As…")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Choose where to save this show project (.ron)")
             .clicked()
         {
-            out.push(Command::SaveProject { path: path.clone() });
+            state.actions.push(UiAction::PickSaveProject);
         }
         if ui
             .button("New")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("an empty show: one layer, one scene")
             .clicked()
         {
             out.push(Command::NewProject);
         }
     });
+    if !path.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::GAP;
+            if ui
+                .button("Load path")
+                .on_hover_text("open the show at the typed path above")
+                .clicked()
+            {
+                out.push(Command::OpenProject { path: path.clone() });
+            }
+            if ui
+                .button("Save path")
+                .on_hover_text("save the show directly to the typed path above")
+                .clicked()
+            {
+                out.push(Command::SaveProject { path: path.clone() });
+            }
+        });
+    }
 
     if !state.recent.is_empty() {
         ui.add_space(theme::GAP);
@@ -1257,6 +1279,10 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     {
         state.saved_panels = None;
         state.preview_expanded = false;
-        ui.ctx().memory_mut(|m| m.data.clear());
+        state.actions.push(UiAction::ResetPanelLayout);
+        // Clear only resizable panel states, preserving scroll offsets and popup state.
+        ui.ctx().memory_mut(|m| {
+            m.data.remove_by_type::<egui::containers::panel::PanelState>();
+        });
     }
 }

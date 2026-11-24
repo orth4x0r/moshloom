@@ -139,10 +139,49 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if expand_resp.clicked() {
                 state.preview_expanded = !state.preview_expanded;
             }
+            let pause_w = 34.0;
+            let pause_rect = Rect::from_min_size(
+                Pos2::new(expand_rect.left() - pause_w - 4.0, y),
+                Vec2::new(pause_w, 18.0),
+            );
+            let on_hdr = state.preview_enabled();
+            let pause_resp = ui
+                .interact(
+                    pause_rect,
+                    ui.scope_id().with("pause_monitor_preview"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if on_hdr {
+                    "Pause live preview readback to save GPU (P)"
+                } else {
+                    "Resume live preview readback (P)"
+                });
+            painter.rect_filled(
+                pause_rect,
+                theme::RADIUS,
+                if !on_hdr {
+                    theme::AMBER_DIM
+                } else if pause_resp.hovered() {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                },
+            );
+            painter.text(
+                pause_rect.center(),
+                Align2::CENTER_CENTER,
+                if on_hdr { "||" } else { ">" },
+                egui::FontId::proportional(9.5),
+                if !on_hdr { theme::AMBER } else { theme::TEXT },
+            );
+            if pause_resp.clicked() {
+                state.preview_on = Some(!on_hdr);
+            }
             let perf = format!("GPU {:.1}ms", status.gpu_ms);
-            if inner_w >= 210.0 {
+            if inner_w >= 250.0 {
                 painter.text(
-                    Pos2::new(expand_rect.left() - 6.0, y + 9.0),
+                    Pos2::new(pause_rect.left() - 6.0, y + 9.0),
                     Align2::RIGHT_CENTER,
                     perf,
                     theme::small(),
@@ -158,9 +197,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 .interact(vp, ui.scope_id().with("monitor_viewport"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if on {
-                    "Live internal output monitor\nClick (or P): pause/resume · Double-click: Big/Normal size · Drag left border to resize"
+                    "Live internal output monitor\nDouble-click: Big/Normal size · Press P or click || to pause · Drag left border to resize"
                 } else {
-                    "Preview paused\nClick (or P): resume · Double-click: Big/Normal size"
+                    "Preview paused\nClick (or press P) to resume · Double-click: Big/Normal size"
                 });
             painter.rect_filled(vp, 4.0, Color32::from_rgb(8, 9, 12));
             match state.preview.as_ref() {
@@ -211,12 +250,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
 
             // Viewport overlay pills: source (top-left) and state (top-right).
+            let selected_is_live = model
+                .selected()
+                .is_some_and(|id| status.playing.contains(&Some(id)));
             let src_text = match state.master.monitor_source {
                 MonitorSource::Program => "PROGRAM",
-                MonitorSource::SelectedClip => "CLIP",
+                MonitorSource::SelectedClip if selected_is_live => "CLIP LIVE",
+                MonitorSource::SelectedClip => "CLIP PREVIEW",
             };
+            let src_w = if src_text.len() > 9 { 82.0 } else { 66.0 };
             let src_pill =
-                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(62.0, 16.0));
+                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(src_w, 16.0));
             painter.rect_filled(src_pill, 3.0, theme::alpha(Color32::BLACK, 0.72));
             painter.text(
                 src_pill.center(),
@@ -302,8 +346,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             painter.rect_stroke(vp, 4.0, vp_stroke, StrokeKind::Inside);
             if vp_resp.double_clicked() {
                 state.preview_expanded = !state.preview_expanded;
-            } else if vp_resp.clicked() {
-                state.preview_on = Some(!on);
+            } else if !on && vp_resp.clicked() {
+                // Only resume on single-click when paused; never pause on click #1 of a double-click.
+                state.preview_on = Some(true);
             }
             state.preview_shown = on;
             y += vp_h + 6.0;

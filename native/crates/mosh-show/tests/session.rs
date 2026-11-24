@@ -399,3 +399,64 @@ fn update_project_applies_clip_edits_live_without_retriggering() {
     assert_eq!(layer.blend, BlendMode::Add);
     assert!((layer.opacity - 0.6).abs() < 1e-6);
 }
+
+#[test]
+fn paused_transport_launches_and_stops_immediately() {
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![clip(1), clip(2)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+    let mut paused = frame(5.5, 2, EventFlags::empty());
+    paused.playing = false;
+
+    let plan = show.update(&paused, &[ControlEvent::LaunchClip { layer: 0, scene: 1 }]);
+    assert_eq!(ids(&plan), vec![Some(2)], "paused transport must launch immediately");
+
+    let stopped = show.update(&paused, &[ControlEvent::StopLayer(0)]);
+    assert_eq!(ids(&stopped), vec![None], "paused transport must stop immediately");
+}
+
+#[test]
+fn changing_quantize_to_now_fires_queued_launches_immediately() {
+    let mut proj = project(
+        ShowMode::Session,
+        vec![clip(1), clip(2)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Phrase),
+    );
+    let mut show = mosh_show::Show::new(proj.clone());
+
+    // Queue clip 2 mid-phrase; it waits.
+    let plan = show.update(
+        &frame(5.5, 2, EventFlags::empty()),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 1 }],
+    );
+    assert_eq!(ids(&plan), vec![None]);
+
+    // Switch quantize to None ("now"): the already-queued launch must fire on the very next frame.
+    proj.session.quantize = LaunchQuantize::None;
+    show.update_project(proj);
+    let plan = show.update(&frame(5.6, 2, EventFlags::empty()), &[]);
+    assert_eq!(ids(&plan), vec![Some(2)]);
+}
+
+#[test]
+fn removing_layer_preserves_surviving_playing_clips() {
+    let mut proj = project(
+        ShowMode::Session,
+        vec![clip(1), clip(2), clip(3)],
+        grid(&[&[Some(1), Some(2), Some(3)]], LaunchQuantize::None),
+    );
+    let mut show = mosh_show::Show::new(proj.clone());
+    let plan = show.update(&frame(0.0, 2, bar()), &[ControlEvent::LaunchScene(0)]);
+    assert_eq!(ids(&plan), vec![Some(1), Some(2), Some(3)]);
+
+    // Delete middle layer (index 1, holding clip 2): layer 0 keeps clip 1 and new layer 1 keeps clip 3.
+    proj.session.layers.remove(1);
+    proj.session.scenes[0].cells.remove(1);
+    proj.clips.retain(|c| c.id != 2);
+    show.update_project(proj);
+
+    let plan = show.update(&frame(0.5, 2, EventFlags::empty()), &[]);
+    assert_eq!(ids(&plan), vec![Some(1), Some(3)]);
+}

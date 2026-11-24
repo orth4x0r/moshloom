@@ -135,6 +135,14 @@ pub enum UiAction {
     SongClearQueue,
     /// Eject the current song and return audio input to Live / Loopback.
     SongEject,
+    /// Open native Windows file picker to open a `.ron` show project.
+    PickOpenProject,
+    /// Open native Windows Save As dialog to save the current `.ron` show project.
+    PickSaveProject,
+    /// Open native Windows file picker to assign a video file to `ClipId`.
+    PickVideoFile(ClipId),
+    /// Reset Browser / Detail / Monitor panel widths & heights to defaults and persist layout.
+    ResetPanelLayout,
 }
 
 /// Summary of the most recently imported Ableton Live Set (`.als`) shown in the Songs tab.
@@ -634,6 +642,9 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         if pressed(Key::T) && plain && !shift {
             state.actions.push(UiAction::TapTempo);
         }
+        if pressed(Key::Space) && plain && !shift && state.song.current.is_some() {
+            state.actions.push(UiAction::SongTogglePlay);
+        }
         if pressed(Key::Escape) && state.midi_learn_mode {
             state.midi_learn_mode = false;
             state.midi_armed = None;
@@ -674,12 +685,11 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 out.push(Command::Redo);
             }
             if pressed(Key::S) {
-                out.push(match model.path() {
-                    Some(_) => Command::Save,
-                    None => Command::SaveProject {
-                        path: state.project_path.trim().to_string(),
-                    },
-                });
+                if model.path().is_some() {
+                    out.push(Command::Save);
+                } else {
+                    state.actions.push(UiAction::PickSaveProject);
+                }
             }
             if pressed(Key::D)
                 && let Some(span) = model.selected_span()
@@ -718,13 +728,23 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     });
 }
 
-/// The session slot the selection is in: the selected row's slot that holds the selected clip.
+/// The session slot the selection is in: prefers the selected row, falling back to the first slot
+/// holding the selected clip so Enter / Delete work immediately on startup or after Inspect Clip.
 pub(crate) fn selected_cell(model: &EditorModel) -> Option<(usize, usize)> {
     let clip = model.selected()?;
-    let scene = model.selected_scene()?;
-    let row = model.project().session.scenes.get(scene)?;
-    let layer = row.cells.iter().position(|cell| *cell == Some(clip))?;
-    Some((layer, scene))
+    let scenes = &model.project().session.scenes;
+    if let Some(scene) = model.selected_scene()
+        && let Some(row) = scenes.get(scene)
+        && let Some(layer) = row.cells.iter().position(|cell| *cell == Some(clip))
+    {
+        return Some((layer, scene));
+    }
+    for (scene, row) in scenes.iter().enumerate() {
+        if let Some(layer) = row.cells.iter().position(|cell| *cell == Some(clip)) {
+            return Some((layer, scene));
+        }
+    }
+    None
 }
 
 /// Short MIDI badge (e.g. `Ch1 CC7`) if `target` already has a learned binding in the project.
@@ -977,9 +997,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             if model.path().is_some() {
                 out.push(Command::Save);
             } else {
-                out.push(Command::SaveProject {
-                    path: state.project_path.clone(),
-                });
+                state.actions.push(UiAction::PickSaveProject);
             }
         }
         left_edge = save_r.right() + pad;
@@ -1099,9 +1117,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     } else if state.recording {
         "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
     } else if model.modified() {
-        "Edits land on next bar · +Song or drop .mp3/.wav/.als/.asd · Drag Visuals/FX · ? shortcuts"
+        "Unsaved changes · Ctrl+S to save · Edits update live · +Song or drop .mp3/.wav/.als/.asd · ? shortcuts"
     } else {
-        "+Song or drop .mp3/.wav/.als/.asd · Click play triangle to launch · Drag panel edges · ? shortcuts"
+        "+Song or drop .mp3/.wav/.als/.asd · Click play triangle to launch · Space plays/pauses song · ? shortcuts"
     };
     let message = Rect::from_min_max(
         egui::pos2(left_edge + pad * 0.5, rect.top()),
@@ -1225,6 +1243,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("1 - 9", "launch a scene"),
             ("0", "stop every layer"),
             ("Enter", "launch the selected slot"),
+            ("Space", "play / pause loaded song"),
             ("M", "show mode: follow Live, manual, Autopilot"),
             ("L", "lock automation (manual launches still work)"),
             ("T", "tap tempo (double-click BPM for Auto)"),

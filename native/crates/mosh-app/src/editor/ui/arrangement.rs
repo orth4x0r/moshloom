@@ -582,11 +582,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 }
                 if response.clicked()
                     && let Some(ppq) = pressed_at
+                    && let Some((index, _)) = hit_span(spans, ppq, edge)
                 {
-                    out.push(match hit_span(spans, ppq, edge) {
-                        Some((index, _)) => Command::SelectSpan(SpanRef { lane, index }),
-                        None => Command::SelectClip(None),
-                    });
+                    out.push(Command::SelectSpan(SpanRef { lane, index }));
                 }
                 if response.double_clicked()
                     && let Some(ppq) = pressed_at
@@ -641,44 +639,78 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
                 // Something from the browser over this lane: show where it would land.
                 if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                    && let DragPayload::Source(..) = payload.as_ref()
                     && let Some(pos) = response.hover_pos()
                 {
                     let ppq = axis.ppq(pos.x).max(0.0);
-                    let start = if snap {
-                        ppq_at_bar(sig_map, bars_at(sig_map, ppq).floor())
-                    } else {
-                        ppq
-                    };
-                    let end = ppq_at_bar(sig_map, bars_at(sig_map, start) + 4.0);
-                    let ghost = Rect::from_min_max(
-                        Pos2::new(axis.x(start), body.top() + 3.0),
-                        Pos2::new(axis.x(end), body.bottom() - 3.0),
-                    );
-                    painter.rect_filled(ghost, theme::RADIUS, theme::alpha(theme::ACCENT, 0.25));
-                    painter.rect_stroke(
-                        ghost,
-                        theme::RADIUS,
-                        Stroke::new(1.5, theme::ACCENT),
-                        StrokeKind::Inside,
-                    );
+                    match payload.as_ref() {
+                        DragPayload::Source(..) => {
+                            let start = if snap {
+                                ppq_at_bar(sig_map, bars_at(sig_map, ppq).floor())
+                            } else {
+                                ppq
+                            };
+                            let end = ppq_at_bar(sig_map, bars_at(sig_map, start) + 4.0);
+                            let ghost = Rect::from_min_max(
+                                Pos2::new(axis.x(start), body.top() + 3.0),
+                                Pos2::new(axis.x(end), body.bottom() - 3.0),
+                            );
+                            painter.rect_filled(
+                                ghost,
+                                theme::RADIUS,
+                                theme::alpha(theme::ACCENT, 0.25),
+                            );
+                            painter.rect_stroke(
+                                ghost,
+                                theme::RADIUS,
+                                Stroke::new(1.5, theme::ACCENT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        DragPayload::Effect(_) => {
+                            if let Some((index, _)) = hit_span(spans, ppq, edge) {
+                                let span = spans[index];
+                                let target = Rect::from_min_max(
+                                    Pos2::new(axis.x(span.start_ppq), body.top() + 3.0),
+                                    Pos2::new(axis.x(span.end_ppq) - 1.0, body.bottom() - 3.0),
+                                );
+                                painter.rect_stroke(
+                                    target,
+                                    theme::RADIUS,
+                                    Stroke::new(2.0, theme::PURPLE),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        DragPayload::Cell { .. } => {}
+                    }
                 }
                 if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                    && let DragPayload::Source(source, _) = payload.as_ref()
                     && let Some(pos) = response.hover_pos().or(pointer)
                 {
                     let ppq = axis.ppq(pos.x).max(0.0);
-                    out.push(Command::AddSpan {
-                        lane,
-                        source: source.clone(),
-                        start_ppq: if snap {
-                            ppq_at_bar(sig_map, bars_at(sig_map, ppq).floor())
-                        } else {
-                            ppq
-                        },
-                        len_ppq: None,
-                        snap: false,
-                    });
+                    match payload.as_ref() {
+                        DragPayload::Source(source, _) => {
+                            out.push(Command::AddSpan {
+                                lane,
+                                source: source.clone(),
+                                start_ppq: if snap {
+                                    ppq_at_bar(sig_map, bars_at(sig_map, ppq).floor())
+                                } else {
+                                    ppq
+                                },
+                                len_ppq: None,
+                                snap: false,
+                            });
+                        }
+                        DragPayload::Effect(kind) => {
+                            if let Some((index, _)) = hit_span(spans, ppq, edge) {
+                                let clip = spans[index].clip;
+                                out.push(Command::SelectSpan(SpanRef { lane, index }));
+                                out.push(Command::AddEffect { clip, kind: *kind });
+                            }
+                        }
+                        DragPayload::Cell { .. } => {}
+                    }
                 }
             }
 

@@ -801,6 +801,8 @@ pub struct AppCore {
     controls: Controls,
     /// Manual / tap-tempo beat clock override.
     clock: ManualClock,
+    /// True while the built-in Song Player is paused (prevents stale `playing: true` stalling launches).
+    song_paused: bool,
     /// Armed MIDI Learn target (`Some(template)` captures the next incoming MIDI Note/CC).
     midi_learn_arm: Option<ControlEvent>,
     blocks: Vec<AudioBlock>,
@@ -842,6 +844,7 @@ impl AppCore {
             inputs,
             controls,
             clock: ManualClock::default(),
+            song_paused: false,
             midi_learn_arm: None,
             blocks: Vec::new(),
             events: Vec::new(),
@@ -884,6 +887,11 @@ impl AppCore {
     /// Attach the built-in song player's audio source to `InputMux`.
     pub fn set_song_source(&mut self, song: Box<dyn AudioSource>) {
         self.inputs.set_song(song);
+    }
+
+    /// Inform the core whether the built-in song player is currently paused.
+    pub fn set_song_paused(&mut self, paused: bool) {
+        self.song_paused = paused;
     }
 
     /// Reset intensity history when advancing to a new song in the built-in Song Player.
@@ -961,11 +969,12 @@ impl AppCore {
         let learned_midi = self
             .controls
             .poll_learn(&mut self.events, now, &mut self.midi_learn_arm);
+        let external_count = self.events.len();
         // The control window's preview launches arrive here, on the same path as a controller's.
         self.events.append(&mut self.queued);
 
         let mut live_events = Vec::new();
-        for &ev in &self.events {
+        for (idx, &ev) in self.events.iter().enumerate() {
             match ev {
                 ControlEvent::TapTempo => {
                     self.clock.tap(now);
@@ -977,6 +986,12 @@ impl AppCore {
                 | ControlEvent::ToggleBypass(_)
                 | ControlEvent::ToggleSolo(_)
                 | ControlEvent::SetDefaultTransitionBeats(_) => {
+                    live_events.push(ev);
+                }
+                ControlEvent::SetParam { .. } | ControlEvent::SetOpacity { .. }
+                    if idx < external_count =>
+                {
+                    // Mirror external MIDI knob/fader moves back to the UI so sliders visibly move.
                     live_events.push(ev);
                 }
                 _ => {}
@@ -994,6 +1009,9 @@ impl AppCore {
         self.blocks.clear();
 
         let mut analysis = self.analyzer.take_frame();
+        if source == SourceKind::Song && self.song_paused {
+            analysis.playing = false;
+        }
         if self.clock.bpm().is_some() {
             self.clock.apply(&mut analysis, now);
         }
