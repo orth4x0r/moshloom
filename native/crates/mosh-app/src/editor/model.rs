@@ -366,6 +366,11 @@ pub enum Command {
         layer: usize,
         kind: LayerKind,
     },
+    /// Internal render scale for a layer (`0.25..=1.0`, e.g. 0.5 = half res, 1.0 = full stage res).
+    SetLayerScale {
+        layer: usize,
+        scale: f32,
+    },
 
     /// Save the selected clip's visualizer, parameters and seed as a preset.
     SavePreset {
@@ -573,6 +578,17 @@ impl EditorModel {
             last_key: None,
             pending_before: None,
         }
+    }
+
+    /// Update persisted non-undo project metadata (`custom_shaders`, `layer_mix`) right before
+    /// saving or autosaving so reopening the show restores custom shaders and A/B mixer state.
+    pub fn sync_project_metadata(
+        &mut self,
+        custom_shaders: Vec<String>,
+        layer_mix: Vec<mosh_core::SavedLayerMix>,
+    ) {
+        self.project.custom_shaders = custom_shaders;
+        self.project.layer_mix = layer_mix;
     }
 
     pub fn project(&self) -> &Project {
@@ -1460,6 +1476,10 @@ impl EditorModel {
                 self.layer_mut(layer)?.kind = kind;
                 Ok(EditorOutcome::changed())
             }
+            Command::SetLayerScale { layer, scale } => {
+                self.layer_mut(layer)?.internal_scale = scale.clamp(0.25, 1.0);
+                Ok(EditorOutcome::changed())
+            }
 
             Command::SavePreset { name } => {
                 let clip = self.selected_clip().ok_or(EditorError::NoClip)?;
@@ -1471,6 +1491,11 @@ impl EditorModel {
                     name,
                     visualizer: clip.visualizer.clone(),
                     params: clip.params,
+                    effects: clip.effects.clone(),
+                    ranges: Some(clip.ranges),
+                    pulse_depth: Some(clip.pulse_depth),
+                    param_mods: clip.param_mods,
+                    video: clip.video.clone(),
                 };
                 self.project.presets.push(preset);
                 Ok(EditorOutcome::changed())
@@ -1484,11 +1509,30 @@ impl EditorModel {
                     .ok_or(EditorError::UnknownPreset(index))?;
                 let id = self.selected.ok_or(EditorError::NoClip)?;
                 let clip = self.clip_mut(id)?;
-                if MediaKind::of(&clip.visualizer) != MediaKind::of(&preset.visualizer) {
+                if preset.video.is_some() {
+                    clip.video = preset.video;
+                } else if MediaKind::of(&clip.visualizer) != MediaKind::of(&preset.visualizer) {
                     clip.video = default_media(&preset.visualizer);
                 }
                 clip.visualizer = preset.visualizer;
                 clip.params = preset.params;
+                if !preset.effects.is_empty() || preset.ranges.is_some() {
+                    clip.effects = preset.effects;
+                }
+                if let Some(ranges) = preset.ranges {
+                    clip.ranges = ranges;
+                }
+                if let Some(pulse_depth) = preset.pulse_depth {
+                    clip.pulse_depth = pulse_depth;
+                }
+                if preset.ranges.is_some()
+                    || preset
+                        .param_mods
+                        .iter()
+                        .any(|m| m.source != mosh_core::AudioModSource::None)
+                {
+                    clip.param_mods = preset.param_mods;
+                }
                 Ok(EditorOutcome::changed())
             }
             Command::DeletePreset { index } => {
@@ -1536,10 +1580,18 @@ impl EditorModel {
             Command::Lock(on) => Ok(EditorOutcome::control(ControlEvent::Lock(on))),
 
             Command::OpenProject { path } => {
-                let project = mosh_show::io::load(&path)
+                let mut project = mosh_show::io::load(&path)
                     .map_err(|error| EditorError::Io(error.to_string()))?;
+                let resolved = std::path::Path::new(&path)
+                    .parent()
+                    .map_or(0, |dir| project.resolve_relative_media(dir));
+                let media_note = if resolved > 0 {
+                    format!(" ({resolved} relative media resolved)")
+                } else {
+                    String::new()
+                };
                 self.message = Some(format!(
-                    "opened {path}: {} clips, {} scenes",
+                    "opened {path}: {} clips, {} scenes{media_note}",
                     project.clips.len(),
                     project.session.scenes.len()
                 ));
@@ -1717,6 +1769,26 @@ impl EditorModel {
                 let mut clip = new_clip(id, &preset.visualizer);
                 clip.name = preset.name;
                 clip.params = preset.params;
+                if !preset.effects.is_empty() || preset.ranges.is_some() {
+                    clip.effects = preset.effects;
+                }
+                if let Some(ranges) = preset.ranges {
+                    clip.ranges = ranges;
+                }
+                if let Some(pulse_depth) = preset.pulse_depth {
+                    clip.pulse_depth = pulse_depth;
+                }
+                if preset.ranges.is_some()
+                    || preset
+                        .param_mods
+                        .iter()
+                        .any(|m| m.source != mosh_core::AudioModSource::None)
+                {
+                    clip.param_mods = preset.param_mods;
+                }
+                if preset.video.is_some() {
+                    clip.video = preset.video;
+                }
                 self.project.clips.push(clip);
                 Ok(id)
             }
@@ -1944,14 +2016,20 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
     } else {
         (Vec::new(), Transition::default())
     };
+    let default_p = if visualizer == "overlay" {
+        // All overlay parameters are neutral at 0.0 (1.0x speed, 1.0x zoom, Cover fit, no luma key).
+        [0.0; 8]
+    } else {
+        // p0..p3 are the look (speed, density, hue, variant): start in the middle. p4..p7 are
+        // post amounts on the classic scenes: start with none.
+        [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+    };
     Clip {
         id,
         name,
         visualizer: visualizer.to_string(),
-        // p0..p3 are the look (speed, density, hue, variant): start in the middle. p4..p7 are
-        // post amounts on the classic scenes: start with none.
         params: ClipParams {
-            p: [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+            p: default_p,
             palette: 0,
             seed: 0,
         },
@@ -2145,9 +2223,66 @@ mod tests {
             param_labels("custom:mine"),
             ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]
         );
-        // A catalog entry that has not named its parameters still gets a readable row.
-        assert_eq!(param_labels("overlay")[0], "p0");
+        assert_eq!(param_labels("overlay")[0], "Speed");
+        assert_eq!(param_labels("overlay")[3], "Luma Key");
         assert!(known_visualizer("overlay") && known_visualizer("particles"));
+    }
+
+    #[test]
+    fn presets_preserve_full_clip_look_and_layer_scale_clamps() {
+        let mut model = EditorModel::new(crate::core::default_project());
+        let first_id = model.project().clips[0].id;
+        model.apply(Command::SelectClip(Some(first_id))).unwrap();
+        model
+            .apply(Command::AddEffect {
+                clip: first_id,
+                kind: EffectKind::Echo,
+            })
+            .unwrap();
+        model
+            .apply(Command::SetPulseDepth {
+                clip: first_id,
+                level: 2,
+                depth: 0.77,
+            })
+            .unwrap();
+        model
+            .apply(Command::SetParamMod {
+                clip: first_id,
+                index: 1,
+                source: mosh_core::AudioModSource::Low,
+                amount: 0.45,
+            })
+            .unwrap();
+        model
+            .apply(Command::SavePreset {
+                name: "FullLook".into(),
+            })
+            .unwrap();
+
+        let second_id = model.project().clips[1].id;
+        model.apply(Command::SelectClip(Some(second_id))).unwrap();
+        model.apply(Command::ApplyPreset { index: 0 }).unwrap();
+        let applied = model.clip(second_id).unwrap();
+        assert!(applied.effects.iter().any(|e| e.kind == EffectKind::Echo));
+        assert!((applied.pulse_depth[1] - 0.77).abs() < 1e-5);
+        assert_eq!(applied.param_mods[1].source, mosh_core::AudioModSource::Low);
+        assert!((applied.param_mods[1].amount - 0.45).abs() < 1e-5);
+
+        model
+            .apply(Command::SetLayerScale {
+                layer: 0,
+                scale: 1.0,
+            })
+            .unwrap();
+        assert_eq!(model.project().session.layers[0].internal_scale, 1.0);
+        model
+            .apply(Command::SetLayerScale {
+                layer: 0,
+                scale: 0.05,
+            })
+            .unwrap();
+        assert_eq!(model.project().session.layers[0].internal_scale, 0.25);
     }
 
     #[test]

@@ -14,6 +14,9 @@
 //! the level tabs in the header choose which level's ranges and pulse depth are shown, and
 //! follow the live level until one is clicked.
 
+mod layer;
+mod master;
+
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::{
     AudioModSource, BlendMode, Clip, ControlEvent, EffectKind, FollowAction, LayerKind,
@@ -21,14 +24,14 @@ use mosh_core::{
 };
 
 use crate::editor::model::{
-    Command, EditorModel, MAX_LAYERS, MediaKind, catalog, catalog_entry, param_labels,
+    Command, EditorModel, MediaKind, catalog, catalog_entry, param_labels,
 };
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
 use crate::editor::ui::{
     DetailTab, EditorUi, UiAction, clip_slot, midi_learn_overlay, thumb_params,
 };
-use crate::monitor::{CrossfaderBus, MonitorSource, OutputMode};
+
 
 pub const HEIGHT: f32 = 268.0;
 const CLIP_COLUMN: f32 = 204.0;
@@ -118,7 +121,7 @@ const EFFECTS: [EffectKind; 9] = [
     EffectKind::Mosh,
 ];
 
-const TRANSITIONS: [(TransitionKind, &str); 5] = [
+pub(super) const TRANSITIONS: [(TransitionKind, &str); 5] = [
     (TransitionKind::Cut, "Cut"),
     (TransitionKind::Crossfade, "Fade"),
     (TransitionKind::Datamosh, "Mosh"),
@@ -137,14 +140,14 @@ const FOLLOWS: [(FollowAction, &str, &str); 4] = [
     ),
 ];
 
-const LAYER_KINDS: [(LayerKind, &str); 4] = [
+pub(super) const LAYER_KINDS: [(LayerKind, &str); 4] = [
     (LayerKind::Visualizer, "Visualizer"),
     (LayerKind::Overlay, "Video"),
     (LayerKind::Adjustment, "Adjustment"),
     (LayerKind::Mask, "Mask"),
 ];
 
-const LAYER_BLENDS: [(BlendMode, &str); 5] = [
+pub(super) const LAYER_BLENDS: [(BlendMode, &str); 5] = [
     (BlendMode::Normal, "Normal"),
     (BlendMode::Add, "Add"),
     (BlendMode::Screen, "Screen"),
@@ -165,8 +168,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     match state.detail_tab {
         DetailTab::Clip => draw_clip_tab(ui, state, model, clip, out),
-        DetailTab::Layer => draw_layer_tab(ui, state, model, out),
-        DetailTab::Master => draw_master_tab(ui, state, model, out),
+        DetailTab::Layer => layer::draw(ui, state, model, out),
+        DetailTab::Master => master::draw(ui, state, model, out),
     }
 }
 
@@ -376,7 +379,7 @@ fn draw_clip_tab(
 }
 
 /// One fixed-width column of the panel.
-fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(
         Vec2::new(width, height),
         egui::Layout::top_down(egui::Align::Min),
@@ -389,7 +392,7 @@ fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui
     );
 }
 
-fn heading(ui: &mut egui::Ui, text: &str) {
+pub(super) fn heading(ui: &mut egui::Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
     caption(ui.painter(), rect.min, text);
 }
@@ -1456,752 +1459,10 @@ fn last_column(
     }
 }
 
-/// Context tab 2: Layer properties, Blend/Kind, Opacity, and live Bypass/Solo mix controls.
-fn draw_layer_tab(
-    ui: &mut egui::Ui,
-    state: &mut EditorUi,
-    model: &EditorModel,
-    out: &mut Vec<Command>,
-) {
-    let project = model.project();
-    let layers = &project.session.layers;
-    if layers.is_empty() {
-        return;
-    }
-    let idx = state.selected_layer.min(layers.len() - 1);
-    let layer = &layers[idx];
-    let status = model.status();
-
-    egui::ScrollArea::horizontal()
-        .id_salt("detail_layer_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-
-                // Column 1: Layer switcher + Kind + Blend
-                column(ui, 260.0, height, |ui| {
-                    heading(ui, "SELECT LAYER");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for (i, l) in layers.iter().enumerate() {
-                            let selected = i == idx;
-                            let accent = theme::kind_color(l.kind);
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
-                            ui.painter().rect_filled(
-                                r,
-                                theme::RADIUS,
-                                if selected {
-                                    theme::RAISED
-                                } else if resp.hovered() {
-                                    theme::HOVER
-                                } else {
-                                    theme::SLOT
-                                },
-                            );
-                            if selected {
-                                ui.painter().rect_stroke(
-                                    r,
-                                    theme::RADIUS,
-                                    Stroke::new(1.5, accent),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            ui.painter().circle_filled(
-                                Pos2::new(r.left() + 8.0, r.center().y),
-                                3.0,
-                                accent,
-                            );
-                            ui.painter().text(
-                                Pos2::new(r.left() + 16.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                format!("L{}", i + 1),
-                                theme::small(),
-                                if selected { theme::TEXT } else { theme::DIM },
-                            );
-                            if resp.clicked() {
-                                state.selected_layer = i;
-                            }
-                        }
-                        if layers.len() < MAX_LAYERS {
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
-                            ui.painter().rect_filled(
-                                r,
-                                theme::RADIUS,
-                                if resp.hovered() { theme::HOVER } else { theme::RAISED },
-                            );
-                            ui.painter().text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                "+",
-                                theme::body(),
-                                theme::TEXT,
-                            );
-                            if resp.on_hover_text("add a new compositing layer").clicked() {
-                                out.push(Command::AddLayer);
-                            }
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    heading(ui, "LAYER KIND");
-                    let (kind_rect, _) = ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
-                    let kind_labels: Vec<&str> = LAYER_KINDS.iter().map(|(_, n)| *n).collect();
-                    if let Some(i) = widgets::segmented(
-                        ui,
-                        kind_rect,
-                        "layer_tab_kind",
-                        &kind_labels,
-                        LAYER_KINDS.iter().position(|(k, _)| *k == layer.kind),
-                        &[
-                            "procedural shader visualizer",
-                            "video, camera, or text overlay",
-                            "post-processing adjustment layer",
-                            "luminance mask for layers beneath",
-                        ],
-                    ) {
-                        out.push(Command::SetLayerKind {
-                            layer: idx,
-                            kind: LAYER_KINDS[i].0,
-                        });
-                    }
-
-                    ui.add_space(4.0);
-                    heading(ui, "BLEND MODE");
-                    let (blend_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
-                    let blend_labels: Vec<&str> = LAYER_BLENDS.iter().map(|(_, n)| *n).collect();
-                    if let Some(i) = widgets::segmented(
-                        ui,
-                        blend_rect,
-                        "layer_tab_blend",
-                        &blend_labels,
-                        LAYER_BLENDS.iter().position(|(b, _)| *b == layer.blend),
-                        &[
-                            "alpha composite",
-                            "additive glow",
-                            "soft screen blend",
-                            "multiply darken",
-                            "black becomes transparent",
-                        ],
-                    ) {
-                        out.push(Command::SetLayerBlend {
-                            layer: idx,
-                            blend: LAYER_BLENDS[i].0,
-                        });
-                    }
-                });
-
-                // Column 2: Layer Opacity + Live Bypass/Solo + Transport
-                column(ui, 260.0, height, |ui| {
-                    heading(ui, "LEVEL & PERFORMANCE MIX");
-                    let (op_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(248.0, 24.0), Sense::hover());
-                    let accent = theme::kind_color(layer.kind);
-                    if let Some(opacity) = value_bar(
-                        ui,
-                        op_rect,
-                        ("layer_tab_op", idx),
-                        "Layer Opacity",
-                        layer.opacity,
-                        1.0,
-                        theme::dimmed(accent, 0.35),
-                        accent,
-                        "layer compositing opacity",
-                    ) {
-                        out.push(Command::SetLayerOpacity {
-                            layer: idx,
-                            opacity,
-                        });
-                    }
-
-                    ui.add_space(6.0);
-                    let bypassed = state.layer_mix.is_bypassed(idx);
-                    let soloed = state.layer_mix.is_soloed(idx);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (b_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
-                        if toggle_button(
-                            ui,
-                            b_rect,
-                            ("layer_tab_bypass", idx),
-                            if bypassed { "Bypassed (ON)" } else { "Bypass" },
-                            bypassed,
-                            theme::AMBER,
-                            theme::ON_ACCENT,
-                            "mute this layer immediately in the compositor without stopping playback",
-                        ) {
-                            state.layer_mix.toggle_bypass(idx);
-                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
-                        }
-                        let (s_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
-                        if toggle_button(
-                            ui,
-                            s_rect,
-                            ("layer_tab_solo", idx),
-                            if soloed { "Soloed (ON)" } else { "Solo" },
-                            soloed,
-                            theme::ACCENT,
-                            theme::ON_ACCENT,
-                            "isolate this layer on the stage output",
-                        ) {
-                            state.layer_mix.toggle_solo(idx);
-                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    heading(ui, "CROSSFADER BUS");
-                    let (bus_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(248.0, 22.0), Sense::hover());
-                    let buses = [CrossfaderBus::Thru, CrossfaderBus::A, CrossfaderBus::B];
-                    if let Some(i) = widgets::segmented(
-                        ui,
-                        bus_rect,
-                        ("layer_tab_bus", idx),
-                        &["Thru (All)", "Bus A", "Bus B"],
-                        buses.iter().position(|b| *b == state.layer_mix.bus_of(idx)),
-                        &[
-                            "unaffected by the A/B crossfader",
-                            "assigned to deck A (full at left)",
-                            "assigned to deck B (full at right)",
-                        ],
-                    ) {
-                        state.layer_mix.set_bus(idx, buses[i]);
-                        state.actions.push(UiAction::SetLayerMix(state.layer_mix));
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (stop_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
-                        if widgets::flat_button(
-                            ui,
-                            stop_rect,
-                            ("layer_tab_stop", idx),
-                            "Stop Layer",
-                            false,
-                        )
-                        .on_hover_text("stop clip playback on this layer at launch quantize")
-                        .clicked()
-                        {
-                            out.push(Command::StopLayer(idx));
-                        }
-                        if layers.len() > 1 {
-                            let (rm_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
-                            if widgets::flat_button(
-                                ui,
-                                rm_rect,
-                                ("layer_tab_remove", idx),
-                                "Remove Layer",
-                                false,
-                            )
-                            .on_hover_text("delete this layer from the project")
-                            .clicked()
-                            {
-                                out.push(Command::RemoveLayer(idx));
-                            }
-                        }
-                    });
-                });
-
-                // Column 3: Live Layer Status
-                column(ui, 240.0, height, |ui| {
-                    heading(ui, "LIVE LAYER STATUS");
-                    let playing = status.playing.get(idx).copied().flatten();
-                    let queued_scene = status.queued.get(idx).copied().flatten();
-                    let playing_name = playing
-                        .and_then(|id| model.clip(id))
-                        .map_or("— (stopped)", |c| c.name.as_str());
-                    let queued_name = queued_scene
-                        .and_then(|scene| project.session.scenes.get(usize::from(scene)))
-                        .and_then(|row| row.cells.get(idx).copied().flatten())
-                        .and_then(|id| model.clip(id))
-                        .map_or("—", |c| c.name.as_str());
-
-                    let (card, _) = ui.allocate_exact_size(Vec2::new(230.0, 74.0), Sense::hover());
-                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
-                    ui.painter()
-                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
-                        Align2::LEFT_CENTER,
-                        format!("Playing: {playing_name}"),
-                        theme::body(),
-                        theme::TEXT,
-                    );
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
-                        Align2::LEFT_CENTER,
-                        format!("Queued:  {queued_name}"),
-                        theme::small(),
-                        theme::DIM,
-                    );
-                    let mix_note = if state.layer_mix.is_bypassed(idx) {
-                        "Muted by Bypass"
-                    } else if state.layer_mix.has_solo() && !state.layer_mix.is_soloed(idx) {
-                        "Dimmed (another layer is soloed)"
-                    } else if state.layer_mix.is_soloed(idx) {
-                        "Solo active"
-                    } else {
-                        "Active in program mix"
-                    };
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 58.0),
-                        Align2::LEFT_CENTER,
-                        mix_note,
-                        theme::small(),
-                        theme::ACCENT,
-                    );
-
-                    if let Some(clip_id) = playing {
-                        ui.add_space(4.0);
-                        let (btn, _) =
-                            ui.allocate_exact_size(Vec2::new(150.0, 24.0), Sense::hover());
-                        if widgets::flat_button(ui, btn, "inspect_playing_clip", "Inspect Playing Clip", false)
-                            .clicked()
-                        {
-                            out.push(Command::SelectClip(Some(clip_id)));
-                            state.detail_tab = DetailTab::Clip;
-                        }
-                    }
-                });
-            });
-        });
-}
-
-/// Context tab 3: Master Output Mix + Resolume Stage Routing + Show summary.
-fn draw_master_tab(
-    ui: &mut egui::Ui,
-    state: &mut EditorUi,
-    model: &EditorModel,
-    out: &mut Vec<Command>,
-) {
-    let status = model.status();
-    let project = model.project();
-
-    egui::ScrollArea::horizontal()
-        .id_salt("detail_master_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-
-                // Column 1: Master Mix controls
-                column(ui, 268.0, height, |ui| {
-                    heading(ui, "MASTER OUTPUT MIX");
-                    let mut changed = false;
-                    let (op_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 24.0), Sense::hover());
-                    if let Some(opacity) = value_bar(
-                        ui,
-                        op_rect,
-                        "master_tab_opacity",
-                        "Master Opacity",
-                        state.master.opacity,
-                        1.0,
-                        if state.master.blackout {
-                            theme::DANGER_DIM
-                        } else {
-                            theme::ACCENT_DIM
-                        },
-                        if state.master.blackout {
-                            theme::DANGER
-                        } else {
-                            theme::ACCENT
-                        },
-                        "master output dimmer applied after compositing",
-                    ) {
-                        state.master.opacity = opacity;
-                        changed = true;
-                    }
-
-                    ui.add_space(4.0);
-                    let (xf_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
-                    if let Some(x) = crate::editor::ui::monitor::crossfader_bar(
-                        ui,
-                        xf_rect,
-                        "master_tab_xfade",
-                        state.master.crossfader,
-                    ) {
-                        state.master.crossfader = x;
-                        changed = true;
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (bo_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
-                        if toggle_button(
-                            ui,
-                            bo_rect,
-                            "master_tab_bo",
-                            "Blackout (Shift+B)",
-                            state.master.blackout,
-                            theme::DANGER,
-                            theme::ON_ACCENT,
-                            "instant fade to black on stage and monitor",
-                        ) {
-                            state.master.blackout = !state.master.blackout;
-                            changed = true;
-                        }
-                        let (h_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
-                        if toggle_button(
-                            ui,
-                            h_rect,
-                            "master_tab_hold",
-                            "Hold (Shift+H)",
-                            state.master.hold,
-                            theme::AMBER,
-                            theme::ON_ACCENT,
-                            "freeze current frame on output",
-                        ) {
-                            state.master.hold = !state.master.hold;
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    let (src_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
-                    let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
-                    if let Some(i) = widgets::segmented(
-                        ui,
-                        src_rect,
-                        "master_tab_monitor_src",
-                        &["Program Output", "Selected Clip"],
-                        sources
-                            .iter()
-                            .position(|s| *s == state.master.monitor_source),
-                        &[
-                            "show final composited program",
-                            "isolate the selected clip's layer in the internal monitor",
-                        ],
-                    ) {
-                        state.master.monitor_source = sources[i];
-                        changed = true;
-                    }
-
-                    if changed {
-                        state.actions.push(UiAction::SetMasterMix(state.master));
-                    }
-                });
-
-                // Column 2: Resolume-style Default Transition (scene/clip auto-transition)
-                column(ui, 248.0, height, |ui| {
-                    heading(ui, "DEFAULT TRANSITION");
-                    let def = project.session.default_transition;
-                    let tr_w = 240.0;
-                    let (kind_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(tr_w, 24.0), Sense::hover());
-                    let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
-                    if let Some(index) = widgets::segmented(
-                        ui,
-                        kind_rect,
-                        "master_default_transition_kind",
-                        &labels,
-                        TRANSITIONS.iter().position(|(kind, _)| *kind == def.kind),
-                        &[
-                            "default transition: instant hard cut between scenes/clips",
-                            "default transition: smooth crossfade between scenes/clips",
-                            "default transition: datamosh displacement between scenes/clips",
-                            "default transition: liquid melt between scenes/clips",
-                            "default transition: strobe flash between scenes/clips",
-                        ],
-                    ) {
-                        let kind = TRANSITIONS[index].0;
-                        let beats = if kind == TransitionKind::Cut {
-                            0.0
-                        } else if def.beats <= 0.0 {
-                            2.0
-                        } else {
-                            def.beats
-                        };
-                        out.push(Command::SetDefaultTransition { kind, beats });
-                    }
-
-                    ui.add_space(4.0);
-                    let (time_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
-                    if let Some(beats) = crate::editor::ui::monitor::transition_time_fader(
-                        ui,
-                        time_rect,
-                        "master_default_transition_time",
-                        def.beats,
-                        def.kind == TransitionKind::Cut,
-                    ) {
-                        let kind = if beats > 0.0 && def.kind == TransitionKind::Cut {
-                            TransitionKind::Crossfade
-                        } else {
-                            def.kind
-                        };
-                        out.push(Command::SetDefaultTransition { kind, beats });
-                    }
-
-                    ui.add_space(4.0);
-                    let presets: [(f32, &str); 5] = [
-                        (0.5, "0.5b"),
-                        (1.0, "1b"),
-                        (2.0, "2b"),
-                        (4.0, "4b"),
-                        (8.0, "8b"),
-                    ];
-                    let (preset_row, _) =
-                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
-                    let gap = 4.0;
-                    let chip_w = (tr_w - gap * (presets.len() as f32 - 1.0)) / presets.len() as f32;
-                    for (i, (beats, label)) in presets.iter().enumerate() {
-                        let chip = Rect::from_min_size(
-                            Pos2::new(preset_row.left() + i as f32 * (chip_w + gap), preset_row.top()),
-                            Vec2::new(chip_w, 22.0),
-                        );
-                        let active = def.kind != TransitionKind::Cut
-                            && (def.beats - *beats).abs() < 0.05;
-                        if widgets::flat_button(
-                            ui,
-                            chip,
-                            ("master_tr_preset", i),
-                            label,
-                            active,
-                        )
-                        .on_hover_text(format!("Set default transition duration to {beats} beats"))
-                        .clicked()
-                        {
-                            let kind = if def.kind == TransitionKind::Cut {
-                                TransitionKind::Crossfade
-                            } else {
-                                def.kind
-                            };
-                            out.push(Command::SetDefaultTransition {
-                                kind,
-                                beats: *beats,
-                            });
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Applies to all scenes & clips unless overridden in the Clip tab.",
-                        )
-                        .font(theme::small())
-                        .color(theme::FAINT),
-                    );
-                });
-
-                // Column 3: Stage Output Routing (Resolume targets)
-                column(ui, 268.0, height, |ui| {
-                    heading(ui, "STAGE OUTPUT ROUTING");
-                    let mode = state.stage.output_mode;
-                    let btn_w = 260.0;
-
-                    let (off_rect, _) = ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
-                    if widgets::flat_button(
-                        ui,
-                        off_rect,
-                        "route_off",
-                        "Off  (Internal Monitor Only)",
-                        mode == OutputMode::Off,
-                    )
-                    .clicked()
-                    {
-                        state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
-                    }
-
-                    let win_mode = OutputMode::Windowed {
-                        width: 1280,
-                        height: 720,
-                    };
-                    let (win_rect, _) = ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
-                    if widgets::flat_button(
-                        ui,
-                        win_rect,
-                        "route_win",
-                        "Windowed Stage  (1280x720)",
-                        matches!(mode, OutputMode::Windowed { .. }),
-                    )
-                    .clicked()
-                    {
-                        state.actions.push(UiAction::SetOutputMode(win_mode));
-                    }
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("master_displays_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for display in &state.stage.displays {
-                                let target = OutputMode::Fullscreen {
-                                    monitor_index: display.index,
-                                };
-                                let tag = if display.primary { " · Primary" } else { "" };
-                                let label = format!(
-                                    "Display {} — {}x{}{tag}",
-                                    display.index + 1,
-                                    display.width,
-                                    display.height
-                                );
-                                let (r, _) =
-                                    ui.allocate_exact_size(Vec2::new(btn_w - 6.0, 24.0), Sense::hover());
-                                if widgets::flat_button(
-                                    ui,
-                                    r,
-                                    ("route_disp", display.index),
-                                    &label,
-                                    mode == target,
-                                )
-                                .clicked()
-                                {
-                                    state.actions.push(UiAction::SetOutputMode(target));
-                                }
-                            }
-                        });
-                });
-
-                // Column 4: Engine & Show Summary
-                column(ui, 218.0, height, |ui| {
-                    heading(ui, "ENGINE & SHOW");
-                    let (card, _) = ui.allocate_exact_size(Vec2::new(210.0, 82.0), Sense::hover());
-                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
-                    ui.painter()
-                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
-                        Align2::LEFT_CENTER,
-                        format!("Mode: {:?}  ·  {:.1} BPM", project.mode, status.tempo_bpm),
-                        theme::body(),
-                        theme::TEXT,
-                    );
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
-                        Align2::LEFT_CENTER,
-                        format!(
-                            "Intensity L{}  ·  GPU {:.1} ms",
-                            status.level.clamp(1, 4),
-                            status.gpu_ms
-                        ),
-                        theme::small(),
-                        theme::DIM,
-                    );
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 60.0),
-                        Align2::LEFT_CENTER,
-                        format!(
-                            "Layers: {}  ·  Clips: {}",
-                            project.session.layers.len(),
-                            project.clips.len()
-                        ),
-                        theme::small(),
-                        theme::FAINT,
-                    );
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let (rec_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
-                        let rec_lbl = if state.recording {
-                            format!("Stop REC {:.0}s", state.record_elapsed_s)
-                        } else {
-                            "Record MP4".to_string()
-                        };
-                        if toggle_button(
-                            ui,
-                            rec_rect,
-                            "master_rec_mp4",
-                            &rec_lbl,
-                            state.recording,
-                            theme::DANGER,
-                            theme::ON_ACCENT,
-                            "Record H.264 MP4 output to Videos\\ilanaVisual",
-                        ) {
-                            state.actions.push(UiAction::ToggleRecording);
-                        }
-                        let (shm_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
-                        if toggle_button(
-                            ui,
-                            shm_rect,
-                            "master_shm_out",
-                            if state.virtual_out { "SHM: Live" } else { "SHM Out" },
-                            state.virtual_out,
-                            theme::ACCENT,
-                            theme::ON_ACCENT,
-                            "Publish live RGBA frames to Local\\ilanaVisual_Output",
-                        ) {
-                            state.actions.push(UiAction::ToggleVirtualOut);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let (midi_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
-                        let count = project.midi_learn.len();
-                        let midi_lbl = if state.midi_learn_mode {
-                            "MIDI: ON".to_string()
-                        } else if count > 0 {
-                            format!("MIDI ({count})")
-                        } else {
-                            "MIDI Learn".to_string()
-                        };
-                        if toggle_button(
-                            ui,
-                            midi_rect,
-                            "master_midi_toggle",
-                            &midi_lbl,
-                            state.midi_learn_mode,
-                            theme::PURPLE,
-                            theme::ON_ACCENT,
-                            "Toggle MIDI Learn mode (Ctrl+M)",
-                        ) {
-                            state.midi_learn_mode = !state.midi_learn_mode;
-                            if !state.midi_learn_mode {
-                                state.midi_armed = None;
-                                state.actions.push(UiAction::ArmMidiLearn(None));
-                            }
-                        }
-                        if count > 0 {
-                            let (clr_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
-                            if widgets::flat_button(ui, clr_rect, "master_midi_clear", "Clear MIDI", false)
-                                .clicked()
-                            {
-                                out.push(Command::ClearMidiBindings);
-                            }
-                        } else {
-                            let (lock_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
-                            if widgets::flat_button(
-                                ui,
-                                lock_rect,
-                                "master_lock",
-                                if status.locked { "Unlock (L)" } else { "Lock (L)" },
-                                status.locked,
-                            )
-                            .clicked()
-                            {
-                                out.push(Command::Lock(!status.locked));
-                            }
-                        }
-                    });
-                });
-            });
-        });
-}
 
 /// Horizontal studio value bar with label on the left and percentage readout on the right.
 #[allow(clippy::too_many_arguments)]
-fn value_bar(
+pub(super) fn value_bar(
     ui: &mut egui::Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -2271,7 +1532,7 @@ fn value_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn toggle_button(
+pub(super) fn toggle_button(
     ui: &mut egui::Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,

@@ -169,7 +169,8 @@ impl Visuals {
         if visualizer == "fluid" {
             self.fluid.draw(rec, &slot.scene, frame, &state.params, t)?;
         } else if visualizer == "overlay" {
-            self.overlay.draw(rec, slot.layer, &slot.scene)?;
+            self.overlay
+                .draw_with_params(rec, slot.layer, &slot.scene, &state.params)?;
         } else if visualizer == "camera" {
             self.camera
                 .draw(rec, slot.layer, &slot.scene, &state.params)?;

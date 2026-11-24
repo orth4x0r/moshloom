@@ -50,6 +50,7 @@ pub(crate) fn layer_params(id: &str) -> Option<[&'static str; 8]> {
         "camera" => Some(camera::PARAMS),
         "text" => Some(text::PARAMS),
         "particles" => Some(particles::PARAMS),
+        "overlay" => Some(overlay::PARAMS),
         _ => None,
     }
 }

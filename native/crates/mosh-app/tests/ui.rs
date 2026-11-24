@@ -1335,6 +1335,7 @@ fn screenshots() {
                     "Solar Pulse".to_string(),
                     "Velvet Horizon (VIP)".to_string(),
                 ],
+                ..Default::default()
             };
             harness.state.als_summary = Some(mosh_app::editor::ui::AlsSummary {
                 name: "Spring Tour 2026".to_string(),

@@ -1,0 +1,1792 @@
+//! The window shell: two windows and one render thread.
+
+mod persistence;
+mod render_thread;
+mod scene;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use mosh_core::{ClipId, Project};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
+use winit::monitor::MonitorHandle;
+use winit::platform::windows::MonitorHandleExtWindows;
+use winit::raw_window_handle::HasWindowHandle;
+use winit::window::{Fullscreen, Window, WindowId};
+
+use crate::core::{default_project, window_title};
+use crate::editor::model::Command as EditorCommand;
+use crate::editor::ui::{AlsSummary, BrowserTab, StageDisplay, StageInfo, UiAction};
+use crate::editor::{EditorModel, EditorUi, EditorWindow};
+use crate::monitor::{
+    Area, Chrome, LayerMix, MonitorInfo, OutputMode, SavedLayout, SavedWindow, StageWindow,
+    control_plan_standalone, recall, remember, setup_key, stage_window_for_mode, usable,
+};
+use crate::preview::{PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT};
+use crate::settings::{AppSettings, GpuChoice};
+use crate::song::is_supported_audio;
+use crate::win::WindowHandle;
+
+use persistence::{read_layouts, read_recent, write_layouts, write_recent};
+use render_thread::{Command, RenderHandle, RenderThread, UserEvent, render_main};
+#[cfg(test)]
+use scene::Scene;
+
+const MONITOR_CHECK: Duration = Duration::from_secs(2);
+const STATUS_PAINT: Duration = Duration::from_millis(100);
+const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
+/// The window thread's state.
+struct Shell {
+    /// The editing model behind the control window: it owns the project the app runs.
+    model: EditorModel,
+    editor_ui: EditorUi,
+    note: Option<String>,
+    proxy: EventLoopProxy<UserEvent>,
+    stage_window: Option<Window>,
+    /// The control window and its OpenGL context.
+    editor: Option<EditorWindow>,
+    monitors: Vec<MonitorHandle>,
+    monitor_list: Vec<MonitorInfo>,
+    /// Resolume-style output routing: always starts [`OutputMode::Off`] (internal monitor only).
+    output_mode: OutputMode,
+    /// Deferred output-mode request from UI widgets, applied on `about_to_wait` with event loop.
+    pending_output_mode: Option<OutputMode>,
+    /// Last applied OS stage placement, so unchanged monitor polls do nothing.
+    stage_applied: StageWindow,
+    /// Last selected clip forwarded to the render thread (for MonitorSource::SelectedClip).
+    last_selected: Option<ClipId>,
+    render: Option<RenderHandle>,
+    /// The frame rate cap (`--fps`, default 60).
+    fps: u32,
+    title: Option<String>,
+    last_status_paint: Option<Instant>,
+    next_monitor_check: Option<Instant>,
+    /// Whether the render thread was last told to send preview frames.
+    preview_sent: bool,
+    /// Last preview readback width sent to the render thread.
+    preview_width_sent: u32,
+    chrome: Chrome,
+    layouts: Vec<(String, SavedLayout)>,
+    layout_dirty: bool,
+    /// Full paths of registered custom `.wgsl` shaders so they persist inside `.ron` projects.
+    custom_shader_paths: Vec<String>,
+    /// Periodic crash-recovery autosave timer (`%APPDATA%\ilanaVisual\autosave.ron`).
+    last_autosave: Instant,
+    /// Set by `ConfirmQuitSave` / `ConfirmQuitDiscard` so `about_to_wait` exits cleanly.
+    pending_exit: bool,
+    /// When `Save & Quit` opens a Save As dialog, exit right after `PickedSaveProject` completes.
+    pending_quit_after_save: bool,
+    startup_songs: Vec<PathBuf>,
+    started: bool,
+}
+
+impl Shell {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        project: Project,
+        path: Option<String>,
+        note: Option<String>,
+        proxy: EventLoopProxy<UserEvent>,
+        fps: u32,
+        gpu_override: Option<GpuChoice>,
+        als_summary: Option<AlsSummary>,
+        startup_songs: Vec<PathBuf>,
+    ) -> Shell {
+        let mut settings = AppSettings::load();
+        if let Some(gpu) = gpu_override {
+            settings.gpu_choice = gpu;
+        }
+        let custom_shader_paths = project.custom_shaders.clone();
+        let layer_mix = LayerMix::from_saved(&project.layer_mix, project.session.layers.len());
+        let autosave_available = path.is_none()
+            && crate::settings::autosave_path().is_some_and(|p| p.is_file());
+        let mut editor_ui = EditorUi {
+            recent: read_recent(),
+            layer_mix,
+            settings: settings.clone(),
+            render_devices: mosh_capture::list_render_devices(),
+            input_devices: mosh_capture::list_input_devices(),
+            midi_ports: mosh_midi::port_names().unwrap_or_default(),
+            tap_status: crate::settings::tap_plugin_status(),
+            autosave_available,
+            ..EditorUi::default()
+        };
+        editor_ui.song.volume = settings.song_volume;
+        if let Some(path) = path.as_deref() {
+            editor_ui.project_path = path.to_string();
+        }
+        if let Some(summary) = als_summary {
+            editor_ui.als_path = summary.path.clone();
+            editor_ui.als_summary = Some(summary);
+            editor_ui.browser_tab = BrowserTab::Songs;
+        } else if !startup_songs.is_empty() {
+            editor_ui.browser_tab = BrowserTab::Songs;
+        }
+        let mut model = EditorModel::new(project).with_path(path);
+        if let Some(note) = note.as_deref() {
+            model.note(note);
+        } else if autosave_available {
+            model.note("autosave snapshot found — open Show tab to recover or dismiss");
+        }
+        Shell {
+            model,
+            editor_ui,
+            note,
+            proxy,
+            stage_window: None,
+            editor: None,
+            monitors: Vec::new(),
+            monitor_list: Vec::new(),
+            output_mode: OutputMode::Off,
+            pending_output_mode: None,
+            stage_applied: StageWindow::Hidden,
+            last_selected: None,
+            render: None,
+            fps,
+            title: None,
+            last_status_paint: None,
+            next_monitor_check: None,
+            preview_sent: false,
+            preview_width_sent: PREVIEW_WIDTH_COMPACT,
+            chrome: Chrome::estimate(1.0),
+            layouts: read_layouts(),
+            layout_dirty: false,
+            custom_shader_paths,
+            last_autosave: Instant::now(),
+            pending_exit: false,
+            pending_quit_after_save: false,
+            startup_songs,
+            started: false,
+        }
+    }
+
+    fn saved_layout(&self) -> Option<SavedLayout> {
+        recall(&self.layouts, &setup_key(&self.monitor_list))
+    }
+
+    fn planned(&self, monitor: u32, area: Area) -> Option<SavedWindow> {
+        let info = self.monitor_list.iter().find(|info| info.index == monitor)?;
+        let (width, height) = area.inner(self.chrome);
+        Some(SavedWindow {
+            x: info.x + area.x,
+            y: info.y + area.y,
+            width,
+            height,
+        })
+    }
+
+    /// Control window placement: saved position if still on screen, else full primary work area.
+    fn control_place(&self) -> Option<SavedWindow> {
+        let saved = self
+            .saved_layout()
+            .and_then(|layout| layout.control)
+            .filter(|window| usable(*window, &self.monitor_list, self.chrome));
+        saved.or_else(|| {
+            let (monitor, area) = control_plan_standalone(&self.monitor_list)?;
+            self.planned(monitor, area)
+        })
+    }
+
+    fn stage_place(&self, monitor: u32, area: Area) -> Option<SavedWindow> {
+        let saved = self
+            .saved_layout()
+            .and_then(|layout| layout.stage)
+            .filter(|window| usable(*window, &self.monitor_list, self.chrome));
+        saved.or_else(|| self.planned(monitor, area))
+    }
+
+    fn save_layout(&mut self) {
+        if !std::mem::take(&mut self.layout_dirty) {
+            return;
+        }
+        let mut layout = self.saved_layout().unwrap_or_default();
+        if let Some(place) = self.editor.as_ref().and_then(EditorWindow::placement) {
+            layout.control = Some(place);
+        }
+        if let Some(panels) = self.editor_ui.saved_panels {
+            layout.panels = Some(panels);
+        }
+        let windowed = matches!(self.stage_applied, StageWindow::Windowed { .. });
+        if windowed
+            && let Some(window) = self.stage_window.as_ref()
+            && !window.is_minimized().unwrap_or(false)
+            && window.fullscreen().is_none()
+            && let Ok(position) = window.outer_position()
+        {
+            let size = window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                layout.stage = Some(SavedWindow {
+                    x: position.x,
+                    y: position.y,
+                    width: size.width,
+                    height: size.height,
+                });
+            }
+        }
+        let key = setup_key(&self.monitor_list);
+        if recall(&self.layouts, &key) != Some(layout) {
+            remember(&mut self.layouts, &key, layout);
+            write_layouts(&self.layouts);
+        }
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(render) = self.render.as_ref() {
+            let _ = render.tx.send(command);
+        }
+    }
+
+    fn refresh_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        let primary = event_loop.primary_monitor();
+        self.monitors.clear();
+        self.monitor_list.clear();
+        for (index, monitor) in event_loop.available_monitors().enumerate() {
+            let size = monitor.size();
+            let position = monitor.position();
+            let name = monitor.name().unwrap_or_else(|| format!("Display {}", index + 1));
+            let is_primary = match primary.as_ref() {
+                Some(primary) => same_monitor(primary, &monitor),
+                None => index == 0,
+            };
+            let mut info = MonitorInfo::new(
+                index as u32,
+                name,
+                is_primary,
+                size.width,
+                size.height,
+            )
+            .at(position.x, position.y);
+            if let Some((x, y, width, height)) = crate::win::work_area(monitor.hmonitor()) {
+                info = info.with_work(Area {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+            self.monitor_list.push(info);
+            self.monitors.push(monitor);
+        }
+    }
+
+    fn stage_displays(&self) -> Vec<StageDisplay> {
+        self.monitor_list
+            .iter()
+            .map(|m| StageDisplay {
+                index: m.index,
+                name: m.name.clone(),
+                width: m.width,
+                height: m.height,
+                primary: m.primary,
+            })
+            .collect()
+    }
+
+    fn control_scale(&self) -> f64 {
+        let index = self
+            .monitor_list
+            .iter()
+            .position(|info| info.primary)
+            .unwrap_or(0);
+        self.monitors
+            .get(index)
+            .map_or(1.0, MonitorHandle::scale_factor)
+    }
+
+    fn monitor(&self, index: u32) -> Option<MonitorHandle> {
+        self.monitors.get(index as usize).cloned()
+    }
+
+    fn create_control_window(&mut self, event_loop: &ActiveEventLoop) {
+        let title = window_title(self.model.path(), self.model.modified());
+        let place = self.control_place();
+        let remembered = self
+            .saved_layout()
+            .and_then(|layout| layout.control)
+            .is_some_and(|window| Some(window) == place);
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            EditorWindow::new(event_loop, &title, place)
+        }));
+        match built {
+            Ok(Ok(editor)) => {
+                self.log(format!(
+                    "control window: {}x{} on OpenGL, at most 30 fps, painted on change",
+                    editor.window().inner_size().width,
+                    editor.window().inner_size().height
+                ));
+                let measured = editor.chrome();
+                if measured != self.chrome && measured.height > 0 {
+                    self.chrome = measured;
+                    if !remembered && let Some(place) = self.control_place() {
+                        editor.place(place);
+                    }
+                }
+                self.title = Some(title);
+                self.editor = Some(editor);
+            }
+            Ok(Err(error)) => self.log(format!("control window could not be created: {error}")),
+            Err(_) => self.log(
+                "control window could not be created: the GL driver panicked building the context"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Paint the control window if it asked for a frame, and apply what the performer did.
+    fn paint_editor(&mut self, now: Instant) {
+        if !self.editor.as_ref().is_some_and(|e| e.wants_paint(now)) {
+            return;
+        }
+        let primary_idx = self
+            .monitor_list
+            .iter()
+            .find(|m| m.primary)
+            .map(|m| m.index)
+            .unwrap_or(0);
+        let shared = match self.output_mode {
+            OutputMode::Fullscreen { monitor_index } => monitor_index == primary_idx,
+            OutputMode::Windowed { .. } => self.monitor_list.len() <= 1,
+            OutputMode::Off => false,
+        };
+        let displays = self.stage_displays();
+        self.editor_ui.stage = StageInfo {
+            output_mode: self.output_mode,
+            displays,
+            fullscreen: self.output_mode.is_fullscreen(),
+            shared_monitor: shared,
+        };
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let commands = editor.draw(&mut self.editor_ui, &self.model);
+            (commands, editor.take_error())
+        }));
+        match painted {
+            Ok((commands, error)) => {
+                if let Some(error) = error {
+                    self.log(error);
+                }
+                self.run_editor_commands(commands);
+                self.run_ui_requests();
+            }
+            Err(_) => {
+                self.editor = None;
+                self.send(Command::SetPreview(false));
+                self.log(
+                    "control window failed while painting; the editor is gone, the show is not"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) {
+        let mut applied = false;
+        let mut live_events = Vec::new();
+        let mut mix_shifted = false;
+        for command in commands {
+            let is_save = matches!(
+                command,
+                EditorCommand::Save | EditorCommand::SaveProject { .. }
+            );
+            let is_open = matches!(command, EditorCommand::OpenProject { .. });
+            if is_save {
+                let layer_count = self.model.project().session.layers.len();
+                self.model.sync_project_metadata(
+                    self.custom_shader_paths.clone(),
+                    self.editor_ui.layer_mix.to_saved(layer_count),
+                );
+            }
+            let file = match &command {
+                EditorCommand::OpenProject { path } | EditorCommand::SaveProject { path } => {
+                    Some(path.clone())
+                }
+                EditorCommand::Save => self.model.path().map(str::to_string),
+                _ => None,
+            };
+            let removed_layer = match &command {
+                EditorCommand::RemoveLayer(layer) => Some(*layer),
+                _ => None,
+            };
+            applied = true;
+            let Ok(outcome) = self.model.apply(command) else {
+                continue;
+            };
+            if is_save {
+                if let Some(auto) = crate::settings::autosave_path() {
+                    let _ = std::fs::remove_file(auto);
+                }
+                self.editor_ui.autosave_available = false;
+            }
+            if is_open {
+                let proj = self.model.project();
+                let restored_mix =
+                    LayerMix::from_saved(&proj.layer_mix, proj.session.layers.len());
+                self.editor_ui.layer_mix = restored_mix;
+                mix_shifted = true;
+                let shader_paths = proj.custom_shaders.clone();
+                self.custom_shader_paths = shader_paths.clone();
+                for sp in shader_paths {
+                    let p = PathBuf::from(&sp);
+                    if p.is_file() {
+                        self.send(Command::LoadCustomShader(p));
+                    }
+                }
+            }
+            if let Some(layer) = removed_layer {
+                self.editor_ui.layer_mix.remove_layer(layer);
+                mix_shifted = true;
+            }
+            if let Some(mode) = outcome.set_mode {
+                self.send(Command::SetMode(mode));
+            }
+            if let Some(event) = outcome.launch {
+                self.send(Command::Control(event));
+            }
+            live_events.extend(outcome.live);
+            if let Some(path) = file {
+                self.editor_ui.note_recent(&path);
+                self.editor_ui.project_path = path;
+                write_recent(&self.editor_ui.recent);
+            }
+        }
+        let before_mix = self.editor_ui.layer_mix;
+        self.editor_ui
+            .layer_mix
+            .clamp_layers(self.model.project().session.layers.len());
+        if mix_shifted || self.editor_ui.layer_mix != before_mix {
+            self.send(Command::SetLayerMix(self.editor_ui.layer_mix));
+        }
+        if let Some(project) = self.model.handoff() {
+            // `SetProject` updates the running show immediately in place, so sending redundant
+            // `SetParam` control overrides alongside it would freeze beat pulse and audio mod.
+            self.send(Command::SetProject(project));
+        } else {
+            for event in live_events {
+                self.send(Command::Control(event));
+            }
+        }
+        if applied {
+            self.update_title();
+            if let Some(editor) = self.editor.as_mut() {
+                editor.request_paint(Instant::now());
+            }
+        }
+    }
+
+    fn run_ui_requests(&mut self) {
+        let mut changed_output = false;
+        let mut reset_panels = false;
+        for action in std::mem::take(&mut self.editor_ui.actions) {
+            match action {
+                UiAction::SetOutputMode(mode) => {
+                    self.pending_output_mode = Some(mode);
+                    changed_output = true;
+                }
+                UiAction::ToggleStageFullscreen => {
+                    let next = self.next_toggled_output_mode();
+                    self.pending_output_mode = Some(next);
+                    changed_output = true;
+                }
+                UiAction::SetMasterMix(mix) => self.send(Command::SetMasterMix(mix)),
+                UiAction::SetLayerMix(mix) => self.send(Command::SetLayerMix(mix)),
+                UiAction::TapTempo => self.send(Command::TapTempo),
+                UiAction::SetManualBpm(bpm) => self.send(Command::SetManualBpm(bpm)),
+                UiAction::ArmMidiLearn(target) => self.send(Command::ArmMidiLearn(target)),
+                UiAction::ToggleRecording => self.send(Command::ToggleRecording),
+                UiAction::ToggleVirtualOut => self.send(Command::ToggleVirtualOut),
+                UiAction::LoadCustomShader(path) => {
+                    let s = path.to_string_lossy().to_string();
+                    if !self.custom_shader_paths.iter().any(|p| p.eq_ignore_ascii_case(&s)) {
+                        self.custom_shader_paths.push(s);
+                    }
+                    self.send(Command::LoadCustomShader(path));
+                }
+                UiAction::SongSetVolume(vol) => {
+                    self.editor_ui.settings.song_volume = vol.clamp(0.0, 1.0);
+                    self.editor_ui.settings.save();
+                    self.send(Command::SongSetVolume(vol));
+                }
+                UiAction::NudgeBpmFactor(factor) => self.send(Command::NudgeBpmFactor(factor)),
+                UiAction::ScrubArrangement(ppq) => self.send(Command::ScrubArrangement(ppq)),
+                UiAction::UpdateSettings(next) => {
+                    next.save();
+                    self.editor_ui.settings = next.clone();
+                    self.send(Command::UpdateSettings(next));
+                }
+                UiAction::RefreshDevices => {
+                    self.editor_ui.render_devices = mosh_capture::list_render_devices();
+                    self.editor_ui.input_devices = mosh_capture::list_input_devices();
+                    self.editor_ui.midi_ports = mosh_midi::port_names().unwrap_or_default();
+                    self.editor_ui.tap_status = crate::settings::tap_plugin_status();
+                }
+                UiAction::OpenRecordFolder => {
+                    let dir = self
+                        .editor_ui
+                        .settings
+                        .record_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(crate::settings::default_record_dir);
+                    crate::win::open_folder_in_explorer(&dir);
+                }
+                UiAction::InstallTapPlugin => match crate::settings::install_tap_plugin() {
+                    Ok(dest) => {
+                        self.editor_ui.tap_status = crate::settings::tap_plugin_status();
+                        self.model.note(format!(
+                            "installed Ableton Tap VST3 -> {} (rescan VST3 in Ableton Live)",
+                            dest.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.model
+                            .note(format!("could not install Ableton Tap VST3: {err}"));
+                    }
+                },
+                UiAction::RecoverAutosave => {
+                    if let Some(auto) = crate::settings::autosave_path()
+                        && auto.is_file()
+                    {
+                        let s = auto.to_string_lossy().to_string();
+                        self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]);
+                        self.editor_ui.autosave_available = false;
+                        self.model.note("recovered autosave snapshot — use Save As to pick a project file");
+                    }
+                }
+                UiAction::DismissAutosave => {
+                    if let Some(auto) = crate::settings::autosave_path() {
+                        let _ = std::fs::remove_file(auto);
+                    }
+                    self.editor_ui.autosave_available = false;
+                }
+                UiAction::ConfirmQuitSave => {
+                    if self.model.path().is_some() {
+                        self.run_editor_commands(vec![EditorCommand::Save]);
+                        self.pending_exit = true;
+                    } else {
+                        self.pending_quit_after_save = true;
+                        let proxy = self.proxy.clone();
+                        let default_name = self.editor_ui.project_path.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("mosh-project-save-quit".into())
+                            .spawn(move || {
+                                if let Some(path) =
+                                    crate::win::save_project_file_dialog(&default_name)
+                                {
+                                    let _ = proxy.send_event(UserEvent::PickedSaveProject(path));
+                                }
+                            });
+                    }
+                }
+                UiAction::ConfirmQuitDiscard => {
+                    if let Some(auto) = crate::settings::autosave_path() {
+                        let _ = std::fs::remove_file(auto);
+                    }
+                    self.pending_exit = true;
+                }
+                UiAction::PickSongFiles => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-song-picker".into())
+                        .spawn(move || {
+                            let paths = crate::win::open_audio_files_dialog();
+                            if !paths.is_empty() {
+                                let _ = proxy.send_event(UserEvent::PickedSongs(paths));
+                            }
+                        });
+                }
+                UiAction::PickAlsFile => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-als-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_als_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedAls(path));
+                            }
+                        });
+                }
+                UiAction::PickOpenProject => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-project-open".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_project_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedOpenProject(path));
+                            }
+                        });
+                }
+                UiAction::PickSaveProject => {
+                    let proxy = self.proxy.clone();
+                    let default_name = self
+                        .model
+                        .path()
+                        .unwrap_or(&self.editor_ui.project_path)
+                        .to_string();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-project-save".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::save_project_file_dialog(&default_name) {
+                                let _ = proxy.send_event(UserEvent::PickedSaveProject(path));
+                            }
+                        });
+                }
+                UiAction::PickVideoFile(clip_id) => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-video-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_video_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedVideoFile(clip_id, path));
+                            }
+                        });
+                }
+                UiAction::ResetPanelLayout => {
+                    reset_panels = true;
+                    self.editor_ui.saved_panels = None;
+                    self.editor_ui.preview_expanded = false;
+                    self.layout_dirty = true;
+                    changed_output = true;
+                }
+                UiAction::ImportAlsFile(path) => self.import_als_path(path),
+                UiAction::EnqueueSongPath { path, play_now } => {
+                    self.send(Command::EnqueueSong { path, play_now });
+                }
+                UiAction::SongTogglePlay => self.send(Command::SongTogglePlay),
+                UiAction::SongNext => self.send(Command::SongNext),
+                UiAction::SongSeek(s) => self.send(Command::SongSeek(s)),
+                UiAction::SongPlayQueued(i) => self.send(Command::SongPlayQueued(i)),
+                UiAction::SongRemoveQueued(i) => self.send(Command::SongRemoveQueued(i)),
+                UiAction::SongClearQueue => self.send(Command::SongClearQueue),
+                UiAction::SongEject => self.send(Command::SongEject),
+            }
+        }
+        // Detect panel resize drags independently for each visible panel so sizes persist even
+        // when one panel (such as the Monitor dock on narrow displays) is hidden. Never overwrite
+        // the normal monitor width while the temporary `Big` expanded preview toggle is active.
+        if !reset_panels && self.editor_ui.panel_rects.iter().any(Option::is_some) {
+            let mut next = self.editor_ui.saved_panels.unwrap_or([212, 268, 280]);
+            if let Some(b) = self.editor_ui.panel_rects[0] {
+                next[0] = b.width().round().max(160.0) as u32;
+            }
+            if let Some(d) = self.editor_ui.panel_rects[1] {
+                next[1] = d.height().round().max(160.0) as u32;
+            }
+            if !self.editor_ui.preview_expanded
+                && let Some(m) = self.editor_ui.panel_rects[2]
+            {
+                next[2] = m.width().round().max(220.0) as u32;
+            }
+            if self.editor_ui.saved_panels != Some(next) {
+                self.editor_ui.saved_panels = Some(next);
+                self.layout_dirty = true;
+            }
+        } else if reset_panels {
+            self.save_layout();
+        }
+        let selected = self.model.selected();
+        if selected != self.last_selected {
+            self.last_selected = selected;
+            self.send(Command::SetSelectedClip(selected));
+        }
+        for request in self.editor_ui.thumbs.take_requests() {
+            self.send(Command::Thumb(request));
+        }
+        self.sync_preview();
+        if changed_output
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    fn next_toggled_output_mode(&self) -> OutputMode {
+        let preferred_fullscreen = self
+            .monitor_list
+            .iter()
+            .find(|m| !m.primary)
+            .or_else(|| self.monitor_list.first())
+            .map(|m| OutputMode::Fullscreen {
+                monitor_index: m.index,
+            });
+        match self.output_mode {
+            OutputMode::Off => {
+                if let Some(second) = self.monitor_list.iter().find(|m| !m.primary) {
+                    OutputMode::Fullscreen {
+                        monitor_index: second.index,
+                    }
+                } else {
+                    OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    }
+                }
+            }
+            OutputMode::Windowed { .. } => preferred_fullscreen.unwrap_or(OutputMode::Off),
+            OutputMode::Fullscreen { .. } => OutputMode::Off,
+        }
+    }
+
+    fn sync_preview(&mut self) {
+        let visible = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| !editor.is_hidden());
+        let wanted = visible && self.editor_ui.wants_preview();
+        if wanted != self.preview_sent {
+            self.preview_sent = wanted;
+            self.send(Command::SetPreview(wanted));
+        }
+        let target_w = if self.editor_ui.preview_expanded
+            || self.editor_ui.panel_rects[2].is_some_and(|r| r.width() > 400.0)
+        {
+            PREVIEW_WIDTH
+        } else {
+            PREVIEW_WIDTH_COMPACT
+        };
+        if target_w != self.preview_width_sent {
+            self.preview_width_sent = target_w;
+            self.send(Command::SetPreviewWidth(target_w));
+        }
+    }
+
+    fn update_title(&mut self) {
+        let title = window_title(self.model.path(), self.model.modified());
+        if self.title.as_deref() == Some(title.as_str()) {
+            return;
+        }
+        if let Some(editor) = self.editor.as_ref() {
+            editor.window().set_title(&title);
+        }
+        self.title = Some(title);
+    }
+
+    /// Detach the secondary stage window and revert to `OutputMode::Off` without quitting.
+    fn detach_stage_to_off(&mut self) {
+        self.output_mode = OutputMode::Off;
+        self.pending_output_mode = None;
+        self.stage_window = None;
+        self.stage_applied = StageWindow::Hidden;
+        self.send(Command::DetachSurface);
+        self.log("stage output off (internal monitor only)".to_string());
+        if let Some(editor) = self.editor.as_mut() {
+            editor.bring_to_front();
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    /// Synchronise the OS stage window with `self.output_mode` (hot-spawn, reconfigure, or drop).
+    fn sync_stage_window(&mut self, event_loop: &ActiveEventLoop) {
+        let target = stage_window_for_mode(self.output_mode, &self.monitor_list, self.chrome);
+        if target == StageWindow::Hidden && self.output_mode != OutputMode::Off {
+            self.output_mode = OutputMode::Off;
+        }
+        if target == self.stage_applied && (target == StageWindow::Hidden) == self.stage_window.is_none()
+        {
+            return;
+        }
+        match target {
+            StageWindow::Hidden => {
+                self.stage_window = None;
+                self.stage_applied = StageWindow::Hidden;
+                self.send(Command::DetachSurface);
+                self.log("stage output off (internal monitor only)".to_string());
+                if let Some(editor) = self.editor.as_ref() {
+                    editor.bring_to_front();
+                }
+            }
+            StageWindow::Fullscreen { monitor } => {
+                let Some(handle) = self.monitor(monitor) else {
+                    self.detach_stage_to_off();
+                    return;
+                };
+                self.log(stage_label(target, &self.monitor_list));
+                if let Some(window) = self.stage_window.as_ref() {
+                    window.set_visible(true);
+                    window.set_decorations(false);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                    window.focus_window();
+                    self.stage_applied = target;
+                    self.send_replace_surface(Some(monitor));
+                } else {
+                    let mut attributes = Window::default_attributes()
+                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_visible(true)
+                        .with_decorations(false)
+                        .with_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                    if let Some(icon) = crate::icon::window_icon() {
+                        attributes = attributes.with_window_icon(Some(icon));
+                    }
+                    match event_loop.create_window(attributes) {
+                        Ok(window) => {
+                            window.focus_window();
+                            self.stage_window = Some(window);
+                            self.stage_applied = target;
+                            self.send_replace_surface(Some(monitor));
+                        }
+                        Err(error) => {
+                            self.log(format!("stage window could not be created: {error}"));
+                            self.detach_stage_to_off();
+                        }
+                    }
+                }
+            }
+            StageWindow::Windowed { monitor, area } => {
+                let place = self.stage_place(monitor, area);
+                self.log(stage_label(target, &self.monitor_list));
+                if let Some(window) = self.stage_window.as_ref() {
+                    window.set_visible(true);
+                    window.set_fullscreen(None);
+                    window.set_decorations(true);
+                    if let Some(place) = place {
+                        window.set_outer_position(PhysicalPosition::new(place.x, place.y));
+                        let _ =
+                            window.request_inner_size(PhysicalSize::new(place.width, place.height));
+                    }
+                    self.stage_applied = target;
+                    self.send_replace_surface(Some(monitor));
+                } else {
+                    let mut attributes = Window::default_attributes()
+                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_visible(true)
+                        .with_decorations(true);
+                    if let Some(icon) = crate::icon::window_icon() {
+                        attributes = attributes.with_window_icon(Some(icon));
+                    }
+                    if let Some(place) = place {
+                        attributes = attributes
+                            .with_inner_size(PhysicalSize::new(place.width, place.height))
+                            .with_position(PhysicalPosition::new(place.x, place.y));
+                    }
+                    match event_loop.create_window(attributes) {
+                        Ok(window) => {
+                            self.stage_window = Some(window);
+                            self.stage_applied = target;
+                            self.send_replace_surface(Some(monitor));
+                            if let Some(editor) = self.editor.as_ref() {
+                                editor.bring_to_front();
+                            }
+                        }
+                        Err(error) => {
+                            self.log(format!("stage window could not be created: {error}"));
+                            self.detach_stage_to_off();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    fn send_replace_surface(&mut self, monitor: Option<u32>) {
+        let Some(window) = self.stage_window.as_ref() else {
+            self.send(Command::DetachSurface);
+            return;
+        };
+        let Ok(handle) = window.window_handle() else {
+            self.send(Command::DetachSurface);
+            return;
+        };
+        let Some(handle) = WindowHandle::from_raw(handle.as_raw()) else {
+            self.log("the stage window is not a Win32 window".to_string());
+            self.send(Command::DetachSurface);
+            return;
+        };
+        let size = window.inner_size();
+        self.send(Command::ReplaceSurface {
+            handle,
+            size: (size.width.max(1), size.height.max(1)),
+            monitor,
+        });
+    }
+
+    fn start_render(&mut self) {
+        if self.render.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let project = self.model.project().clone();
+        let proxy = self.proxy.clone();
+        let fps = self.fps;
+        let settings = self.editor_ui.settings.clone();
+        match std::thread::Builder::new()
+            .name("mosh-render".into())
+            .spawn(move || {
+                render_main(RenderThread::new(
+                    project,
+                    None,
+                    OFFSCREEN_SIZE,
+                    None,
+                    rx,
+                    proxy,
+                    fps,
+                    settings,
+                ))
+            }) {
+            Ok(thread) => {
+                self.render = Some(RenderHandle {
+                    tx,
+                    thread: Some(thread),
+                })
+            }
+            Err(error) => self.log(format!("render thread could not start: {error}")),
+        }
+    }
+
+    fn handle_dropped_file(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip")
+            .to_string();
+        let path_str = path.to_string_lossy().to_string();
+        match ext.as_str() {
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => {
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                self.send(Command::EnqueueSong {
+                    path,
+                    play_now: false,
+                });
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+                self.run_editor_commands(vec![EditorCommand::ImportMedia {
+                    visualizer: "overlay".to_string(),
+                    name: stem,
+                    video: Some(path_str),
+                }]);
+            }
+            "wgsl" => {
+                let clean = crate::shaders_watch::sanitize_name(&stem);
+                if clean.is_empty() {
+                    self.model
+                        .note(format!("invalid WGSL shader filename: {}", path.display()));
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.request_paint(Instant::now());
+                    }
+                    return;
+                }
+                let vis = format!("custom:{clean}");
+                if !self
+                    .custom_shader_paths
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&path_str))
+                {
+                    self.custom_shader_paths.push(path_str);
+                }
+                self.send(Command::LoadCustomShader(path));
+                self.run_editor_commands(vec![EditorCommand::ImportMedia {
+                    visualizer: vis,
+                    name: stem,
+                    video: None,
+                }]);
+            }
+            "als" => {
+                self.import_als_path(path);
+            }
+            "asd" => {
+                self.import_asd_path(path);
+            }
+            "ron" => {
+                self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
+            }
+            _ => {
+                self.model.note(format!(
+                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a · als/asd · mp4/mov · wgsl · ron)"
+                ));
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn import_als_path(&mut self, path: PathBuf) {
+        let path_str = path.to_string_lossy().to_string();
+        self.editor_ui.als_path = path_str.clone();
+        match mosh_als::read_als(&path) {
+            Ok(info) => {
+                self.editor_ui.als_summary = Some(als_summary_from(&path, &info));
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                self.run_editor_commands(vec![EditorCommand::ImportAls { path: path_str }]);
+            }
+            Err(err) => {
+                self.model
+                    .note(format!("could not import {}: {err}", path.display()));
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn import_asd_path(&mut self, path: PathBuf) {
+        self.editor_ui.browser_tab = BrowserTab::Songs;
+        if !self.model.panels().browser {
+            self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+        }
+        match mosh_als::read_asd(&path) {
+            Ok(info) => {
+                if let Some(audio) = info.companion_audio {
+                    let title = crate::song::display_name(&audio);
+                    let detail = match info.bpm {
+                        Some(bpm) => format!(
+                            "loading {title} with Ableton .asd warp grid ({bpm:.1} BPM, {} markers)",
+                            info.warp_markers.len()
+                        ),
+                        None => format!("loading {title} via Ableton .asd companion audio"),
+                    };
+                    self.model.note(detail);
+                    self.send(Command::EnqueueSong {
+                        path: audio,
+                        play_now: false,
+                    });
+                } else if let Some(bpm) = info.bpm {
+                    self.send(Command::SetManualBpm(Some(bpm)));
+                    self.model.note(format!(
+                        "applied .asd tempo: {bpm:.1} BPM ({} warp markers) — place matching .wav/.mp3 beside it to play audio",
+                        info.warp_markers.len()
+                    ));
+                } else {
+                    self.model.note(format!(
+                        "no companion .wav/.mp3 or warp tempo found for {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                self.model
+                    .note(format!("could not read {}: {err}", path.display()));
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    fn log(&self, text: String) {
+        eprintln!("ilanaVisual: {text}");
+    }
+
+    fn shutdown(&mut self) {
+        self.save_layout();
+        self.send(Command::Quit);
+        if let Some(mut render) = self.render.take()
+            && let Some(thread) = render.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Where the stage is, for the log.
+fn stage_label(stage: StageWindow, monitors: &[MonitorInfo]) -> String {
+    let name_of = |index: u32| {
+        monitors
+            .iter()
+            .find(|monitor| monitor.index == index)
+            .map_or_else(|| "monitor".to_string(), |monitor| monitor.name.clone())
+    };
+    match stage {
+        StageWindow::Fullscreen { monitor } => {
+            format!("stage on {} (fullscreen; Esc detaches output)", name_of(monitor))
+        }
+        StageWindow::Windowed { monitor, area } => format!(
+            "stage on {} (window {}x{}; F11 fullscreen, Esc detaches)",
+            name_of(monitor),
+            area.width,
+            area.height
+        ),
+        StageWindow::Hidden => "stage output off (internal monitor only)".to_string(),
+    }
+}
+
+/// `MonitorHandle` has no identity of its own, so two handles are the same monitor when they
+/// agree on the name, size and position (all the OS tells us).
+fn same_monitor(a: &MonitorHandle, b: &MonitorHandle) -> bool {
+    a.name() == b.name() && a.size() == b.size() && a.position() == b.position()
+}
+
+
+impl ApplicationHandler<UserEvent> for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        if let Some(note) = self.note.clone() {
+            self.log(note);
+        }
+        self.log(if self.fps == 0 {
+            "stage frame rate: uncapped (FIFO, the panel's refresh)".to_string()
+        } else {
+            format!(
+                "stage frame rate: at most {} fps (--fps, default {}), whatever the panel's refresh",
+                self.fps,
+                mosh_render::DEFAULT_MAX_FPS
+            )
+        });
+        self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
+        self.refresh_monitors(event_loop);
+        if let Some(panels) = self.saved_layout().and_then(|l| l.panels) {
+            self.editor_ui.saved_panels = Some(panels);
+        }
+        self.chrome = Chrome::estimate(self.control_scale());
+        // Resolume startup default: only open the control window; never auto-open a stage window.
+        self.create_control_window(event_loop);
+        self.start_render();
+        for sp in &self.custom_shader_paths {
+            let p = PathBuf::from(sp);
+            if p.is_file() {
+                self.send(Command::LoadCustomShader(p));
+            }
+        }
+        for song in std::mem::take(&mut self.startup_songs) {
+            self.send(Command::EnqueueSong {
+                path: song,
+                play_now: false,
+            });
+        }
+        if let Some(editor) = self.editor.as_ref() {
+            editor.bring_to_front();
+        }
+        self.next_monitor_check = Some(Instant::now() + MONITOR_CHECK);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + MONITOR_CHECK));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let is_control = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.window().id())
+            == Some(window_id);
+        let is_stage = self.stage_window.as_ref().map(Window::id) == Some(window_id);
+
+        if is_control
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.on_window_event(&event);
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                if is_control {
+                    if self.model.modified() && !self.pending_exit {
+                        self.editor_ui.quit_confirm_open = true;
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.request_paint(Instant::now());
+                        }
+                    } else {
+                        event_loop.exit();
+                    }
+                } else if is_stage {
+                    // Closing the secondary stage window detaches output back to Off; never quits.
+                    self.detach_stage_to_off();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key,
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } if is_stage => match logical_key {
+                Key::Named(NamedKey::Escape) => self.detach_stage_to_off(),
+                Key::Named(NamedKey::F11) => {
+                    self.pending_output_mode = Some(self.next_toggled_output_mode());
+                }
+                _ => {}
+            },
+            WindowEvent::Moved(_) => {
+                if is_stage || is_control {
+                    self.layout_dirty = true;
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if is_stage || is_control {
+                    self.layout_dirty = true;
+                }
+                if is_stage && size.width > 0 && size.height > 0 {
+                    self.send(Command::Resize(size.width, size.height));
+                }
+                if is_control {
+                    self.sync_preview();
+                }
+            }
+            WindowEvent::HoveredFile(path) if is_control => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                self.editor_ui.hovered_file = Some(name);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            WindowEvent::HoveredFileCancelled if is_control => {
+                self.editor_ui.hovered_file = None;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            WindowEvent::DroppedFile(path) if is_control => {
+                self.editor_ui.hovered_file = None;
+                self.handle_dropped_file(path);
+            }
+            WindowEvent::Destroyed => {
+                if is_stage {
+                    self.detach_stage_to_off();
+                } else if is_control {
+                    self.editor = None;
+                    self.send(Command::SetPreview(false));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Status(status) => {
+                let changed = self.model.set_status(status);
+                let due = self
+                    .last_status_paint
+                    .is_none_or(|at| at.elapsed() >= STATUS_PAINT);
+                if changed
+                    && due
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                    self.last_status_paint = Some(Instant::now());
+                }
+            }
+            UserEvent::Preview(picture) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    self.editor_ui.set_preview(editor.ctx(), picture);
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::Thumb { key, picture } => {
+                if let Some(editor) = self.editor.as_mut() {
+                    self.editor_ui.thumbs.deliver(editor.ctx(), key, picture);
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::ThumbRetry(key) => self.editor_ui.thumbs.retry(key),
+            UserEvent::SurfaceLost => {
+                self.refresh_monitors(event_loop);
+                self.sync_stage_window(event_loop);
+                if self.stage_window.is_some() {
+                    self.send_replace_surface(self.stage_applied.monitor());
+                }
+            }
+            UserEvent::Note(text) => self.log(text),
+            UserEvent::StatusNote(text) => {
+                self.model.note(text);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::MidiLearned(binding) => {
+                self.editor_ui.midi_armed = None;
+                self.run_editor_commands(vec![EditorCommand::SetMidiBinding(binding)]);
+            }
+            UserEvent::SyncMix(master, layer_mix) => {
+                self.editor_ui.master = master;
+                self.editor_ui.layer_mix = layer_mix;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SyncDefaultTransitionBeats(beats) => {
+                if self.model.sync_default_transition_beats(beats)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SyncLiveParam {
+                layer,
+                index,
+                value,
+            } => {
+                if self.model.sync_live_param(layer, index, value)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SyncLiveOpacity { layer, value } => {
+                if self.model.sync_live_opacity(layer, value)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::StreamState {
+                recording,
+                elapsed_s,
+                virtual_out,
+                spout_active,
+            } => {
+                let changed = self.editor_ui.recording != recording
+                    || self.editor_ui.virtual_out != virtual_out
+                    || self.editor_ui.spout_active != spout_active
+                    || (self.editor_ui.record_elapsed_s - elapsed_s).abs() >= 0.5;
+                self.editor_ui.recording = recording;
+                self.editor_ui.record_elapsed_s = elapsed_s;
+                self.editor_ui.virtual_out = virtual_out;
+                self.editor_ui.spout_active = spout_active;
+                if changed
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::DeviceInfo {
+                gpu_name,
+                connected_midi,
+            } => {
+                let changed = self.editor_ui.gpu_name != gpu_name
+                    || self.editor_ui.connected_midi != connected_midi;
+                self.editor_ui.gpu_name = gpu_name;
+                self.editor_ui.connected_midi = connected_midi;
+                if changed
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::CustomShaderLoaded { name, ok, message } => {
+                self.model.note(message);
+                if ok && !name.is_empty() && !self.editor_ui.custom_shaders.contains(&name) {
+                    self.editor_ui.custom_shaders.push(name);
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SongState(next) => {
+                self.editor_ui.song = next;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::PickedSongs(paths) => {
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                for path in paths {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    match ext.as_str() {
+                        "als" => self.import_als_path(path),
+                        "asd" => self.import_asd_path(path),
+                        _ => self.send(Command::EnqueueSong {
+                            path,
+                            play_now: false,
+                        }),
+                    }
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::PickedAls(path) => {
+                if mosh_als::asd::is_asd_path(&path) {
+                    self.import_asd_path(path);
+                } else {
+                    self.import_als_path(path);
+                }
+            }
+            UserEvent::PickedOpenProject(path) => {
+                let s = path.to_string_lossy().to_string();
+                self.editor_ui.project_path = s.clone();
+                self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]);
+            }
+            UserEvent::PickedSaveProject(path) => {
+                let s = path.to_string_lossy().to_string();
+                self.editor_ui.project_path = s.clone();
+                self.run_editor_commands(vec![EditorCommand::SaveProject { path: s }]);
+                if self.pending_quit_after_save {
+                    self.pending_quit_after_save = false;
+                    self.pending_exit = true;
+                }
+            }
+            UserEvent::PickedVideoFile(clip, path) => {
+                let s = path.to_string_lossy().to_string();
+                self.run_editor_commands(vec![EditorCommand::SetVideo {
+                    clip,
+                    path: Some(s),
+                }]);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_exit {
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        if let Some(mode) = self.pending_output_mode.take() {
+            self.output_mode = mode;
+            self.sync_stage_window(event_loop);
+        }
+        if self.next_monitor_check.is_none_or(|at| now >= at) {
+            self.next_monitor_check = Some(now + MONITOR_CHECK);
+            self.refresh_monitors(event_loop);
+            self.sync_stage_window(event_loop);
+            self.sync_preview();
+            self.save_layout();
+            // Crash-recovery autosave every 30s whenever the project has unsaved edits.
+            if self.model.modified() && self.last_autosave.elapsed() >= Duration::from_secs(30) {
+                self.last_autosave = now;
+                if let Some(auto) = crate::settings::autosave_path() {
+                    if let Some(dir) = auto.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let mut snap = self.model.project().clone();
+                    snap.custom_shaders = self.custom_shader_paths.clone();
+                    snap.layer_mix = self
+                        .editor_ui
+                        .layer_mix
+                        .to_saved(snap.session.layers.len());
+                    let _ = mosh_show::io::save(&snap, &auto);
+                }
+            }
+        }
+        self.paint_editor(now);
+        if self.pending_exit {
+            event_loop.exit();
+            return;
+        }
+        // Apply any output mode requested during this paint immediately on the same tick.
+        if let Some(mode) = self.pending_output_mode.take() {
+            self.output_mode = mode;
+            self.sync_stage_window(event_loop);
+        }
+        let mut next = self.next_monitor_check.unwrap_or(now + MONITOR_CHECK);
+        if let Some(editor) = self.editor.as_ref()
+            && let Some(at) = editor.next_paint_at()
+        {
+            next = next.min(at);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+}
+
+fn als_summary_from(path: &Path, info: &mosh_als::AlsInfo) -> AlsSummary {
+    AlsSummary {
+        name: crate::song::display_name(path),
+        path: path.to_string_lossy().to_string(),
+        creator: info.creator.clone(),
+        bpm: info.initial_bpm(),
+        markers: info.locators.len(),
+        sigs: info.time_signatures.len(),
+        scenes: info.scenes.clone(),
+        audio_files: info.audio_files.clone(),
+    }
+}
+
+/// Run the app: the project (`.ron`), Live set (`.als`), or song (`.mp3`/`.wav`) from the first
+/// argument, or the default Autopilot show.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (path, fps) = parse_args(&args);
+    let gpu_override = parse_gpu_arg(&args);
+    let mut als_summary = None;
+    let mut startup_songs = Vec::new();
+    let (project, path, note) = match path {
+        None => (default_project(), None, None),
+        Some(path) => {
+            let p = PathBuf::from(&path);
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if is_supported_audio(&p) {
+                startup_songs.push(p);
+                (default_project(), None, None)
+            } else {
+                match ext.as_str() {
+                    "als" => {
+                        let mut project = default_project();
+                        match mosh_als::read_als(&p) {
+                            Ok(info) => {
+                                let summary = als_summary_from(&p, &info);
+                                let note = format!(
+                                    "imported {} ({} markers, {} time sigs, {} audio clips)",
+                                    summary.name,
+                                    summary.markers,
+                                    summary.sigs,
+                                    summary.audio_files.len()
+                                );
+                                project.arrangement.songs = info.locators;
+                                project.arrangement.sig_map = info.time_signatures;
+                                als_summary = Some(summary);
+                                (project, None, Some(note))
+                            }
+                            Err(error) => (
+                                project,
+                                None,
+                                Some(format!("Live set {path} could not be imported ({error})")),
+                            ),
+                        }
+                    }
+                    "asd" => match mosh_als::read_asd(&p) {
+                        Ok(info) => {
+                            if let Some(audio) = info.companion_audio {
+                                let title = crate::song::display_name(&audio);
+                                startup_songs.push(audio);
+                                let note = info
+                                    .bpm
+                                    .map(|b| {
+                                        format!("loaded {title} with .asd warp grid ({b:.1} BPM)")
+                                    })
+                                    .unwrap_or_else(|| {
+                                        format!("loaded {title} via .asd companion audio")
+                                    });
+                                (default_project(), None, Some(note))
+                            } else {
+                                let note = info
+                                    .bpm
+                                    .map(|b| {
+                                        format!(
+                                            "read .asd tempo {b:.1} BPM (no companion audio found)"
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        format!("no companion audio found for {path}")
+                                    });
+                                (default_project(), None, Some(note))
+                            }
+                        }
+                        Err(error) => (
+                            default_project(),
+                            None,
+                            Some(format!("Ableton .asd {path} could not be read ({error})")),
+                        ),
+                    },
+                    _ => match mosh_show::io::load(&path) {
+                        Ok(mut project) => {
+                            if let Some(dir) = p.parent() {
+                                project.resolve_relative_media(dir);
+                            }
+                            (project, Some(path), None)
+                        }
+                        Err(error) => (
+                            default_project(),
+                            None,
+                            Some(format!(
+                                "project {path} could not be read ({error}); running the default show"
+                            )),
+                        ),
+                    },
+                }
+            }
+        }
+    };
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let mut shell = Shell::new(
+        project,
+        path,
+        note,
+        proxy,
+        fps,
+        gpu_override,
+        als_summary,
+        startup_songs,
+    );
+    event_loop.run_app(&mut shell)?;
+    shell.shutdown();
+    Ok(())
+}
+
+/// The command line: `ilanaVisual [project.ron] [--fps <n>] [--gpu auto|discrete|integrated]`.
+pub fn parse_args(args: &[String]) -> (Option<String>, u32) {
+    let mut path = None;
+    let mut fps = mosh_render::DEFAULT_MAX_FPS;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--fps" => {
+                if let Some(value) = args.get(index + 1).and_then(|value| value.parse().ok()) {
+                    fps = value;
+                }
+                index += 2;
+            }
+            "--gpu" => {
+                index += 2;
+            }
+            other => {
+                if path.is_none() {
+                    path = Some(other.to_string());
+                }
+                index += 1;
+            }
+        }
+    }
+    (path, fps)
+}
+
+/// Parse optional `--gpu auto|discrete|integrated` flag from CLI arguments.
+pub fn parse_gpu_arg(args: &[String]) -> Option<GpuChoice> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--gpu"
+            && let Some(val) = args.get(index + 1)
+        {
+            return Some(GpuChoice::parse(val));
+        }
+        index += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_args, Scene};
+    use mosh_core::{
+        AnalysisFrame, BlendMode, ClipParams, EffectKind, EffectSlot, Layer, LayerState,
+    };
+    use mosh_render::FrameRecorder;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn the_frame_cap_is_a_setting_that_defaults_to_sixty() {
+        assert_eq!(parse_args(&args(&[])), (None, 60));
+        assert_eq!(parse_args(&args(&["show.ron"])), (Some("show.ron".into()), 60));
+        assert_eq!(
+            parse_args(&args(&["show.ron", "--fps", "30"])),
+            (Some("show.ron".into()), 30)
+        );
+        assert_eq!(
+            parse_args(&args(&["--fps", "120", "show.ron"])),
+            (Some("show.ron".into()), 120)
+        );
+        // 0 is the uncapped setting, and a missing or unreadable value leaves the default.
+        assert_eq!(parse_args(&args(&["--fps", "0"])), (None, 0));
+        assert_eq!(parse_args(&args(&["--fps"])), (None, 60));
+        assert_eq!(parse_args(&args(&["--fps", "fast"])), (None, 60));
+    }
+
+    /// A rebuilt layer slot holds black targets, so the mosh buffer that lived in the old ones is
+    /// gone. Without forgetting it, the next P-frame carries black over the whole layer - the
+    /// resize bug: dragging the stage window made a mosh layer go black and stay black.
+    ///
+    /// Offscreen: `Scene::new` builds a device and the visuals with no window, and the check is
+    /// the layer's own picture, read back after a frame.
+    #[test]
+    fn rebuilding_the_slots_forgets_the_mosh_buffer() {
+        fn mean_abs_difference(a: &[u8], b: &[u8]) -> f32 {
+            let sum: u64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| u64::from(x.abs_diff(*y)))
+                .sum();
+            if a.is_empty() {
+                0.0
+            } else {
+                sum as f32 / a.len() as f32
+            }
+        }
+
+        let layers = [Layer::default()];
+        let mut scene = Scene::new((256, 144), &layers).expect("scene");
+        let state = LayerState {
+            layer: 0,
+            clip: Some(1),
+            visualizer: Some("tunnel".to_string()),
+            // p[0] is the scene's clock rate (engine.c's `speed`): at 0 the tunnel stands still,
+            // and a still picture has a zero residual and zero vectors.
+            params: ClipParams {
+                p: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..ClipParams::default()
+            },
+            effects: vec![EffectSlot {
+                kind: EffectKind::Mosh,
+                amount: 0.8,
+                param: 0.0,
+            }],
+            transition: None,
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            seed: 0,
+        };
+        let frame = AnalysisFrame::default();
+        let draw = |scene: &mut Scene, t: f32| -> f32 {
+            // Field-by-field, so the device and the layer's slot are not borrowed through `self`.
+            let gpu = scene.gpu.as_ref().expect("device");
+            let visuals = scene.visuals.as_mut().expect("visuals");
+            let mut recorder = FrameRecorder::new(gpu);
+            visuals
+                .draw_layer(&mut recorder, &mut scene.slots[0], &state, &frame, t)
+                .expect("draw layer");
+            gpu.wait_frame(recorder.submit());
+            let slot = &scene.slots[0];
+            mean_abs_difference(&gpu.read_back(slot.output()), &gpu.read_back(&slot.scene))
+        };
+
+        // The scene animates with `t`, so a carried buffer differs from this frame's scene.
+        let mut carried = 0.0;
+        for step in 0..6 {
+            carried = draw(&mut scene, step as f32 * 0.2);
+        }
+        scene.rebuild_slots(&layers);
+        let rebuilt = draw(&mut scene, 1.2);
+        println!(
+            "mosh 0.8, tunnel: carried {carried:.2}/255 from the scene, first frame after a slot \
+             rebuild {rebuilt:.2}/255"
+        );
+        assert!(
+            carried > 1.0,
+            "the mosh did not carry anything ({carried:.2}/255)"
+        );
+        assert!(
+            rebuilt < 0.01,
+            "after rebuilding the slots the first mosh frame was not an I-frame \
+             ({rebuilt:.2}/255 from the scene): the buffer that survived held black"
+        );
+    }
+}

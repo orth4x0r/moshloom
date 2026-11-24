@@ -26,6 +26,7 @@ mod browser;
 mod detail;
 mod monitor;
 mod session;
+mod settings_modal;
 mod topbar;
 pub mod widgets;
 
@@ -135,6 +136,28 @@ pub enum UiAction {
     SongClearQueue,
     /// Eject the current song and return audio input to Live / Loopback.
     SongEject,
+    /// Set built-in song player speaker output volume (`0.0..=1.0`).
+    SongSetVolume(f32),
+    /// Multiply the current tempo by `factor` (e.g. `0.5` for ÷2, `2.0` for ×2).
+    NudgeBpmFactor(f32),
+    /// Scrub standalone Arrangement playhead to `ppq` beats.
+    ScrubArrangement(f64),
+    /// Persist & apply updated Audio/MIDI/Recording/GPU settings.
+    UpdateSettings(crate::settings::AppSettings),
+    /// Re-enumerate Windows audio & MIDI devices.
+    RefreshDevices,
+    /// Open the MP4 recordings folder in Windows Explorer.
+    OpenRecordFolder,
+    /// Install the built `mosh-tap` VST3 plugin for Ableton Live.
+    InstallTapPlugin,
+    /// Recover the crash-recovery autosave project.
+    RecoverAutosave,
+    /// Dismiss and remove the crash-recovery autosave banner.
+    DismissAutosave,
+    /// Unsaved-changes close guard: save project and exit.
+    ConfirmQuitSave,
+    /// Unsaved-changes close guard: discard edits and exit immediately.
+    ConfirmQuitDiscard,
     /// Open native Windows file picker to open a `.ron` show project.
     PickOpenProject,
     /// Open native Windows Save As dialog to save the current `.ron` show project.
@@ -346,6 +369,28 @@ pub struct EditorUi {
     pub song: crate::song::SongState,
     /// Metadata and discovered audio clips from the most recently imported `.als` Live set.
     pub als_summary: Option<AlsSummary>,
+    /// Persisted Audio/MIDI/Recording/GPU user preferences.
+    pub settings: crate::settings::AppSettings,
+    /// Whether the Settings modal window is currently open.
+    pub settings_open: bool,
+    /// Enumerated WASAPI render devices (for Loopback picker).
+    pub render_devices: Vec<String>,
+    /// Enumerated WASAPI capture devices (for Line-In / Mic picker).
+    pub input_devices: Vec<String>,
+    /// Enumerated OS MIDI input ports.
+    pub midi_ports: Vec<String>,
+    /// Currently connected hardware MIDI port name, if any.
+    pub connected_midi: Option<String>,
+    /// Active Vulkan GPU name reported by the render thread.
+    pub gpu_name: String,
+    /// True when the native Spout2 sender (`ilanaVisual`) is actively broadcasting.
+    pub spout_active: bool,
+    /// Ableton Tap VST3 plugin installation status.
+    pub tap_status: crate::settings::TapPluginStatus,
+    /// True when an unsaved crash-recovery `autosave.ron` exists on disk.
+    pub autosave_available: bool,
+    /// True when the user clicked Close with unsaved changes.
+    pub quit_confirm_open: bool,
     /// The dice button's generator state.
     pub seed_state: u64,
 }
@@ -393,6 +438,17 @@ impl Default for EditorUi {
             custom_shaders: Vec::new(),
             song: crate::song::SongState::default(),
             als_summary: None,
+            settings: crate::settings::AppSettings::default(),
+            settings_open: false,
+            render_devices: Vec::new(),
+            input_devices: Vec::new(),
+            midi_ports: Vec::new(),
+            connected_midi: None,
+            gpu_name: String::new(),
+            spout_active: false,
+            tap_status: crate::settings::TapPluginStatus::default(),
+            autosave_available: false,
+            quit_confirm_open: false,
             seed_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -562,6 +618,12 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     if model.panels().help {
         help(root, &mut out);
     }
+    if state.settings_open {
+        settings_modal::draw_settings(root.ctx(), state);
+    }
+    if state.quit_confirm_open {
+        settings_modal::draw_quit_confirm(root.ctx(), state, model, &mut out);
+    }
 
     // Tab is a view switch here, not a walk through the widgets: give back the focus egui just
     // moved, unless it is in a text field (where Tab and every other key belong to the field).
@@ -701,6 +763,12 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 if !state.midi_learn_mode {
                     state.midi_armed = None;
                     state.actions.push(UiAction::ArmMidiLearn(None));
+                }
+            }
+            if pressed(Key::Comma) {
+                state.settings_open = !state.settings_open;
+                if state.settings_open {
+                    state.actions.push(UiAction::RefreshDevices);
                 }
             }
         }
@@ -857,7 +925,7 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     painter.text(
         egui::pos2(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "Supports .mp3 / .wav · .als / .asd Ableton · .mp4 / .mov video · .wgsl shaders · .ron",
+        "Supports mp3/wav/flac/ogg/m4a · als/asd · mp4/mov video · wgsl shaders · ron",
         theme::small(),
         theme::DIM,
     );
@@ -1000,7 +1068,17 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                 state.actions.push(UiAction::PickSaveProject);
             }
         }
-        left_edge = save_r.right() + pad;
+        let setup_r = button(save_r.right() + 4.0, 50.0);
+        if widgets::flat_button(ui, setup_r, "status_setup", "Setup", state.settings_open)
+            .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
+            .clicked()
+        {
+            state.settings_open = !state.settings_open;
+            if state.settings_open {
+                state.actions.push(UiAction::RefreshDevices);
+            }
+        }
+        left_edge = setup_r.right() + pad;
     }
     let detail = button(rect.right() - pad - 64.0, 64.0);
     if widgets::flat_button(ui, detail, "toggle_detail", "Detail", panels.detail)

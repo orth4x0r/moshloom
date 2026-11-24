@@ -1,0 +1,379 @@
+//! Context tab 2 of the bottom inspector: Layer properties, Blend/Kind, internal resolution
+//! scale (`0.35×` / `0.5×` / `0.75×` / `1.0×`), Opacity, Bypass/Solo, and Crossfader Bus.
+
+use egui::{Align2, Pos2, Sense, Stroke, StrokeKind, Vec2};
+
+use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
+use crate::editor::theme;
+use crate::editor::ui::detail::{
+    LAYER_BLENDS, LAYER_KINDS, column, heading, toggle_button, value_bar,
+};
+use crate::editor::ui::widgets;
+use crate::editor::ui::{DetailTab, EditorUi, UiAction};
+use crate::monitor::CrossfaderBus;
+
+const LAYER_SCALES: [(f32, &str); 4] = [
+    (0.35, "0.35×"),
+    (0.5, "0.5×"),
+    (0.75, "0.75×"),
+    (1.0, "1.0×"),
+];
+
+pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    let project = model.project();
+    let layers = &project.session.layers;
+    if layers.is_empty() {
+        return;
+    }
+    let idx = state.selected_layer.min(layers.len() - 1);
+    let layer = &layers[idx];
+    let status = model.status();
+
+    egui::ScrollArea::horizontal()
+        .id_salt("detail_layer_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+
+                // Column 1: Layer switcher + Kind + Blend
+                column(ui, 260.0, height, |ui| {
+                    heading(ui, "SELECT LAYER");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (i, l) in layers.iter().enumerate() {
+                            let selected = i == idx;
+                            let accent = theme::kind_color(l.kind);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                theme::RADIUS,
+                                if selected {
+                                    theme::RAISED
+                                } else if resp.hovered() {
+                                    theme::HOVER
+                                } else {
+                                    theme::SLOT
+                                },
+                            );
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    theme::RADIUS,
+                                    Stroke::new(1.5, accent),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            ui.painter().circle_filled(
+                                Pos2::new(r.left() + 8.0, r.center().y),
+                                3.0,
+                                accent,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.left() + 16.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("L{}", i + 1),
+                                theme::small(),
+                                if selected { theme::TEXT } else { theme::DIM },
+                            );
+                            if resp.clicked() {
+                                state.selected_layer = i;
+                            }
+                        }
+                        if layers.len() < MAX_LAYERS {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                theme::RADIUS,
+                                if resp.hovered() {
+                                    theme::HOVER
+                                } else {
+                                    theme::RAISED
+                                },
+                            );
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "+",
+                                theme::body(),
+                                theme::TEXT,
+                            );
+                            if resp.on_hover_text("add a new compositing layer").clicked() {
+                                out.push(Command::AddLayer);
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    heading(ui, "LAYER KIND");
+                    let (kind_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
+                    let kind_labels: Vec<&str> = LAYER_KINDS.iter().map(|(_, n)| *n).collect();
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        kind_rect,
+                        "layer_tab_kind",
+                        &kind_labels,
+                        LAYER_KINDS.iter().position(|(k, _)| *k == layer.kind),
+                        &[
+                            "procedural shader visualizer",
+                            "video, camera, or text overlay",
+                            "post-processing adjustment layer",
+                            "luminance mask for layers beneath",
+                        ],
+                    ) {
+                        out.push(Command::SetLayerKind {
+                            layer: idx,
+                            kind: LAYER_KINDS[i].0,
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    heading(ui, "BLEND MODE");
+                    let (blend_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
+                    let blend_labels: Vec<&str> = LAYER_BLENDS.iter().map(|(_, n)| *n).collect();
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        blend_rect,
+                        "layer_tab_blend",
+                        &blend_labels,
+                        LAYER_BLENDS.iter().position(|(b, _)| *b == layer.blend),
+                        &[
+                            "alpha composite",
+                            "additive glow",
+                            "soft screen blend",
+                            "multiply darken",
+                            "black becomes transparent",
+                        ],
+                    ) {
+                        out.push(Command::SetLayerBlend {
+                            layer: idx,
+                            blend: LAYER_BLENDS[i].0,
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    heading(ui, "RENDER RESOLUTION");
+                    let (scale_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(252.0, 22.0), Sense::hover());
+                    let scale_labels: Vec<&str> = LAYER_SCALES.iter().map(|(_, l)| *l).collect();
+                    let active_scale = LAYER_SCALES
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| {
+                            (a.1.0 - layer.internal_scale)
+                                .abs()
+                                .total_cmp(&(b.1.0 - layer.internal_scale).abs())
+                        })
+                        .map(|(i, _)| i);
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        scale_rect,
+                        ("layer_tab_scale", idx),
+                        &scale_labels,
+                        active_scale,
+                        &[
+                            "0.35× internal scale — fastest GPU performance for heavy shaders",
+                            "0.5× internal scale — balanced default",
+                            "0.75× internal scale — sharper detail",
+                            "1.0× full stage resolution — crispest for Text & Video overlays",
+                        ],
+                    ) {
+                        out.push(Command::SetLayerScale {
+                            layer: idx,
+                            scale: LAYER_SCALES[i].0,
+                        });
+                    }
+                });
+
+                // Column 2: Layer Opacity + Live Bypass/Solo + Crossfader Bus + Transport
+                column(ui, 260.0, height, |ui| {
+                    heading(ui, "LEVEL & PERFORMANCE MIX");
+                    let (op_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(248.0, 24.0), Sense::hover());
+                    let accent = theme::kind_color(layer.kind);
+                    if let Some(opacity) = value_bar(
+                        ui,
+                        op_rect,
+                        ("layer_tab_op", idx),
+                        "Layer Opacity",
+                        layer.opacity,
+                        1.0,
+                        theme::dimmed(accent, 0.35),
+                        accent,
+                        "layer compositing opacity",
+                    ) {
+                        out.push(Command::SetLayerOpacity {
+                            layer: idx,
+                            opacity,
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    let bypassed = state.layer_mix.is_bypassed(idx);
+                    let soloed = state.layer_mix.is_soloed(idx);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (b_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            b_rect,
+                            ("layer_tab_bypass", idx),
+                            if bypassed { "Bypassed (ON)" } else { "Bypass" },
+                            bypassed,
+                            theme::AMBER,
+                            theme::ON_ACCENT,
+                            "mute this layer immediately in the compositor without stopping playback",
+                        ) {
+                            state.layer_mix.toggle_bypass(idx);
+                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                        }
+                        let (s_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            s_rect,
+                            ("layer_tab_solo", idx),
+                            if soloed { "Soloed (ON)" } else { "Solo" },
+                            soloed,
+                            theme::ACCENT,
+                            theme::ON_ACCENT,
+                            "isolate this layer on the stage output",
+                        ) {
+                            state.layer_mix.toggle_solo(idx);
+                            state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    heading(ui, "CROSSFADER BUS");
+                    let (bus_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(248.0, 22.0), Sense::hover());
+                    let buses = [CrossfaderBus::Thru, CrossfaderBus::A, CrossfaderBus::B];
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        bus_rect,
+                        ("layer_tab_bus", idx),
+                        &["Thru (All)", "Bus A", "Bus B"],
+                        buses.iter().position(|b| *b == state.layer_mix.bus_of(idx)),
+                        &[
+                            "unaffected by the A/B crossfader",
+                            "assigned to deck A (full at left)",
+                            "assigned to deck B (full at right)",
+                        ],
+                    ) {
+                        state.layer_mix.set_bus(idx, buses[i]);
+                        state.actions.push(UiAction::SetLayerMix(state.layer_mix));
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (stop_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
+                        if widgets::flat_button(
+                            ui,
+                            stop_rect,
+                            ("layer_tab_stop", idx),
+                            "Stop Layer",
+                            false,
+                        )
+                        .on_hover_text("stop clip playback on this layer at launch quantize")
+                        .clicked()
+                        {
+                            out.push(Command::StopLayer(idx));
+                        }
+                        if layers.len() > 1 {
+                            let (rm_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
+                            if widgets::flat_button(
+                                ui,
+                                rm_rect,
+                                ("layer_tab_remove", idx),
+                                "Remove Layer",
+                                false,
+                            )
+                            .on_hover_text("delete this layer from the project")
+                            .clicked()
+                            {
+                                out.push(Command::RemoveLayer(idx));
+                            }
+                        }
+                    });
+                });
+
+                // Column 3: Live Layer Status
+                column(ui, 240.0, height, |ui| {
+                    heading(ui, "LIVE LAYER STATUS");
+                    let playing = status.playing.get(idx).copied().flatten();
+                    let queued_scene = status.queued.get(idx).copied().flatten();
+                    let playing_name = playing
+                        .and_then(|id| model.clip(id))
+                        .map_or("— (stopped)", |c| c.name.as_str());
+                    let queued_name = queued_scene
+                        .and_then(|scene| project.session.scenes.get(usize::from(scene)))
+                        .and_then(|row| row.cells.get(idx).copied().flatten())
+                        .and_then(|id| model.clip(id))
+                        .map_or("—", |c| c.name.as_str());
+
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(230.0, 74.0), Sense::hover());
+                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
+                    ui.painter()
+                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
+                        Align2::LEFT_CENTER,
+                        format!("Playing: {playing_name}"),
+                        theme::body(),
+                        theme::TEXT,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
+                        Align2::LEFT_CENTER,
+                        format!("Queued:  {queued_name}"),
+                        theme::small(),
+                        theme::DIM,
+                    );
+                    let mix_note = if state.layer_mix.is_bypassed(idx) {
+                        "Muted by Bypass"
+                    } else if state.layer_mix.has_solo() && !state.layer_mix.is_soloed(idx) {
+                        "Dimmed (another layer is soloed)"
+                    } else if state.layer_mix.is_soloed(idx) {
+                        "Solo active"
+                    } else {
+                        "Active in program mix"
+                    };
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 58.0),
+                        Align2::LEFT_CENTER,
+                        mix_note,
+                        theme::small(),
+                        theme::ACCENT,
+                    );
+
+                    if let Some(clip_id) = playing {
+                        ui.add_space(4.0);
+                        let (btn, _) =
+                            ui.allocate_exact_size(Vec2::new(150.0, 24.0), Sense::hover());
+                        if widgets::flat_button(
+                            ui,
+                            btn,
+                            "inspect_playing_clip",
+                            "Inspect Playing Clip",
+                            false,
+                        )
+                        .clicked()
+                        {
+                            out.push(Command::SelectClip(Some(clip_id)));
+                            state.detail_tab = DetailTab::Clip;
+                        }
+                    }
+                });
+            });
+        });
+}

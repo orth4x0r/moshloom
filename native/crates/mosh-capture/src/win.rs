@@ -25,7 +25,9 @@ use wasapi::{
     SampleType, StreamMode, WasapiError, WaveFormat, initialize_mta,
 };
 
-use crate::{BLOCK_FRAMES, BlockAssembler, CaptureError, Counters, RING_BLOCKS, blocks_behind};
+use crate::{
+    BLOCK_FRAMES, BlockAssembler, CaptureError, CaptureKind, Counters, RING_BLOCKS, blocks_behind,
+};
 
 /// The most zero blocks one wake-up may synthsize before resyncing the clock. A longer stall is
 /// a late thread, not silence we owe the consumer.
@@ -46,14 +48,12 @@ fn device_error(error: WasapiError) -> CaptureError {
     }
 }
 
-/// Friendly names of the render endpoints, in enumeration order. Empty when enumeration itself
-/// fails: this feeds a device picker, and `Loopback::start` is where a failure gets reported.
-pub(crate) fn list_render_devices() -> Vec<String> {
+fn list_devices_for(direction: Direction) -> Vec<String> {
     let _ = initialize_mta();
     let Ok(enumerator) = DeviceEnumerator::new() else {
         return Vec::new();
     };
-    let Ok(collection) = enumerator.get_device_collection(Direction::Render) else {
+    let Ok(collection) = enumerator.get_device_collection(direction) else {
         return Vec::new();
     };
     let count = collection.get_nbr_devices().unwrap_or(0);
@@ -66,6 +66,17 @@ pub(crate) fn list_render_devices() -> Vec<String> {
                 .ok()
         })
         .collect()
+}
+
+/// Friendly names of the render endpoints, in enumeration order. Empty when enumeration itself
+/// fails: this feeds a device picker, and `Loopback::start` is where a failure gets reported.
+pub(crate) fn list_render_devices() -> Vec<String> {
+    list_devices_for(Direction::Render)
+}
+
+/// Friendly names of the capture endpoints (microphones, line-in, audio interfaces).
+pub(crate) fn list_input_devices() -> Vec<String> {
+    list_devices_for(Direction::Capture)
 }
 
 /// Pick a render endpoint by friendly name: an exact match wins, otherwise the first
@@ -104,19 +115,23 @@ struct Stream {
     max_frames: usize,
 }
 
-/// Open loopback capture of `device` (default render endpoint when `None`).
-fn open(device: Option<&str>) -> Result<Stream, CaptureError> {
+/// Open loopback capture (Render device) or line-in/mic capture (Capture device).
+fn open(kind: CaptureKind, device: Option<&str>) -> Result<Stream, CaptureError> {
     let _ = initialize_mta();
     let enumerator = DeviceEnumerator::new().map_err(device_error)?;
+    let endpoint_dir = match kind {
+        CaptureKind::Loopback => Direction::Render,
+        CaptureKind::Input => Direction::Capture,
+    };
     let device = match device {
         Some(name) => {
             let collection = enumerator
-                .get_device_collection(Direction::Render)
+                .get_device_collection(endpoint_dir)
                 .map_err(device_error)?;
             find_device(&collection, name)?
         }
         None => enumerator
-            .get_default_device(Direction::Render)
+            .get_default_device(endpoint_dir)
             .map_err(device_error)?,
     };
 
@@ -210,13 +225,14 @@ impl Drop for StopOnDrop<'_> {
 
 /// The capture thread: open the endpoint, hand its format back, then stream until `stop`.
 pub(crate) fn run(
+    kind: CaptureKind,
     device: Option<String>,
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     error: Arc<OnceLock<CaptureError>>,
     ready: SyncSender<Result<Opened, CaptureError>>,
 ) {
-    let stream = match open(device.as_deref()) {
+    let stream = match open(kind, device.as_deref()) {
         Ok(stream) => stream,
         Err(failure) => {
             let _ = ready.send(Err(failure));

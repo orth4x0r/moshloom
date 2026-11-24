@@ -60,14 +60,20 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
-/// Open the native Windows file picker for `.mp3`, `.wav`, `.als`, or `.asd` files (multi-select).
-/// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
+/// Open the native Windows file picker for audio songs (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`)
+/// or Ableton files (`.als`, `.asd`), multi-select. Never modifies working directory.
 pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
     open_files_dialog(
-        "Songs & Ableton (*.mp3;*.wav;*.als;*.asd)\0*.mp3;*.wav;*.als;*.asd\0Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0",
+        "Songs & Ableton (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.als;*.asd)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.als;*.asd\0Audio Songs (*.mp3;*.wav;*.flac;*.ogg;*.m4a)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0",
         "Add Song(s) or Ableton Live (.als / .asd) — ilanaVisual\0",
         true,
     )
+}
+
+/// Open a folder in Windows Explorer (e.g. the MP4 recordings folder).
+pub fn open_folder_in_explorer(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
 }
 
 /// Open the native Windows file picker for an Ableton Live Set (`.als`) or Analysis file (`.asd`).

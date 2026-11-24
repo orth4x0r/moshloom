@@ -90,7 +90,7 @@ pub fn project(mode: ShowMode, clips: Vec<Clip>, session: SessionGrid) -> Projec
         presets: Vec::new(),
         session,
         arrangement: Arrangement::default(),
-        midi_learn: Vec::new(),
+        ..Project::default()
     }
 }
 
@@ -114,6 +114,7 @@ pub fn preset(name: &str, visualizer: &str, p: [f32; 8], seed: u64) -> Preset {
         name: name.to_string(),
         visualizer: visualizer.to_string(),
         params: ClipParams { p, palette: 3, seed },
+        ..Preset::default()
     }
 }
 

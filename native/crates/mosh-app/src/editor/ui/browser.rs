@@ -354,8 +354,8 @@ fn draw_songs(
     ui.painter().text(
         add_rect.center(),
         Align2::CENTER_CENTER,
-        "+ Add Song (.mp3 / .wav)",
-        theme::strong(),
+        "+ Add Song (mp3/wav/flac/ogg/m4a)",
+        theme::small(),
         if add_resp.hovered() {
             theme::ON_ACCENT
         } else {
@@ -401,7 +401,7 @@ fn draw_songs(
     }
 
     ui.add_space(2.0);
-    hint(ui, "or drag & drop .mp3 / .wav / .als / .asd");
+    hint(ui, "or drag & drop mp3/wav/flac/ogg/m4a · als/asd");
     ui.add_space(6.0);
 
     if state.song.loading {
@@ -429,7 +429,7 @@ fn draw_songs(
             0.0
         };
 
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 92.0), Sense::hover());
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 126.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
         ui.painter().rect_stroke(
             card,
@@ -444,10 +444,17 @@ fn draw_songs(
         );
 
         let inner = card.shrink2(Vec2::new(9.0, 6.0));
+        let status_lbl = if state.song.streaming {
+            if playing { "STREAMING" } else { "PAUSED (STRM)" }
+        } else if playing {
+            "NOW PLAYING"
+        } else {
+            "PAUSED"
+        };
         ui.painter().text(
             Pos2::new(inner.left(), inner.top()),
             Align2::LEFT_TOP,
-            if playing { "NOW PLAYING" } else { "PAUSED" },
+            status_lbl,
             egui::FontId::proportional(9.0),
             if playing { theme::ACCENT } else { theme::AMBER },
         );
@@ -511,8 +518,8 @@ fn draw_songs(
 
         // Track title.
         let title_rect = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.top() + 15.0),
-            Pos2::new(inner.right(), inner.top() + 33.0),
+            Pos2::new(inner.left(), inner.top() + 14.0),
+            Pos2::new(inner.right(), inner.top() + 31.0),
         );
         clipped_text(
             ui.painter(),
@@ -523,10 +530,10 @@ fn draw_songs(
             theme::TEXT,
         );
 
-        // Interactive scrub bar.
+        // Interactive waveform + scrub bar.
         let scrub_hit = Rect::from_min_size(
-            Pos2::new(inner.left(), inner.top() + 34.0),
-            Vec2::new(inner.width(), 14.0),
+            Pos2::new(inner.left(), inner.top() + 33.0),
+            Vec2::new(inner.width(), 24.0),
         );
         let scrub_resp = ui
             .interact(
@@ -535,27 +542,57 @@ fn draw_songs(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Click or drag to seek");
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(scrub_hit.left(), scrub_hit.center().y - 2.5),
-            Vec2::new(scrub_hit.width(), 5.0),
-        );
-        ui.painter().rect_filled(bar_rect, 2.5, theme::SLOT);
-        ui.painter().rect_filled(
-            Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 5.0)),
-            2.5,
-            if playing { theme::ACCENT } else { theme::AMBER },
-        );
+            .on_hover_text("Click or drag waveform to seek");
+        ui.painter().rect_filled(scrub_hit, 3.0, theme::SLOT);
+        let active_col = if playing { theme::ACCENT } else { theme::AMBER };
+        if !state.song.peaks.is_empty() {
+            let n = state.song.peaks.len();
+            let step = scrub_hit.width() / n as f32;
+            let mid_y = scrub_hit.center().y;
+            let max_half = scrub_hit.height() * 0.44;
+            for (i, &peak) in state.song.peaks.iter().enumerate() {
+                let x = scrub_hit.left() + (i as f32 + 0.5) * step;
+                let bin_frac = (i as f32 + 0.5) / n as f32;
+                let half = (peak * max_half).max(1.5);
+                let col = if bin_frac <= frac {
+                    active_col
+                } else {
+                    theme::alpha(theme::DIM, 0.55)
+                };
+                ui.painter().vline(
+                    x,
+                    (mid_y - half)..=(mid_y + half),
+                    egui::Stroke::new((step * 0.72).clamp(1.0, 2.5), col),
+                );
+            }
+            let head_x = scrub_hit.left() + scrub_hit.width() * frac;
+            ui.painter().vline(
+                head_x,
+                scrub_hit.y_range(),
+                egui::Stroke::new(1.5, theme::TEXT),
+            );
+        } else {
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(scrub_hit.left() + 2.0, scrub_hit.center().y - 2.5),
+                Vec2::new((scrub_hit.width() - 4.0).max(1.0), 5.0),
+            );
+            ui.painter().rect_filled(bar_rect, 2.5, theme::RAISED);
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 5.0)),
+                2.5,
+                active_col,
+            );
+        }
         if (scrub_resp.clicked() || scrub_resp.dragged())
             && dur > 0.01
             && let Some(ptr) = scrub_resp.interact_pointer_pos()
         {
-            let target = ((ptr.x - bar_rect.left()) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let target = ((ptr.x - scrub_hit.left()) / scrub_hit.width().max(1.0)).clamp(0.0, 1.0);
             state.actions.push(UiAction::SongSeek(f64::from(target) * dur));
         }
 
-        // Time readout & transport controls.
-        let time_y = inner.top() + 50.0;
+        // Time readout.
+        let time_y = inner.top() + 59.0;
         ui.painter().text(
             Pos2::new(inner.left(), time_y),
             Align2::LEFT_TOP,
@@ -570,6 +607,53 @@ fn draw_songs(
             egui::FontId::proportional(9.5),
             theme::FAINT,
         );
+
+        // Speaker volume bar (attenuates speakers only; visuals stay full-scale).
+        let vol_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.top() + 74.0),
+            Vec2::new(inner.width(), 15.0),
+        );
+        let vol_resp = ui
+            .interact(
+                vol_rect,
+                ui.scope_id().with("song_volume"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("Speaker output volume (drag; double-click for 100%). Visual analysis stays full-scale.");
+        let vol = state.song.volume.clamp(0.0, 1.0);
+        ui.painter().rect_filled(vol_rect, 3.0, theme::SLOT);
+        ui.painter().rect_filled(
+            Rect::from_min_size(vol_rect.min, Vec2::new(vol_rect.width() * vol, vol_rect.height())),
+            3.0,
+            theme::ACCENT_DIM,
+        );
+        ui.painter().text(
+            Pos2::new(vol_rect.left() + 5.0, vol_rect.center().y),
+            Align2::LEFT_CENTER,
+            "Vol",
+            egui::FontId::proportional(9.0),
+            theme::DIM,
+        );
+        ui.painter().text(
+            Pos2::new(vol_rect.right() - 5.0, vol_rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{}%", (vol * 100.0).round() as u32),
+            egui::FontId::proportional(9.0),
+            theme::TEXT,
+        );
+        if vol_resp.double_clicked() {
+            state.song.volume = 1.0;
+            state.settings.song_volume = 1.0;
+            state.actions.push(UiAction::SongSetVolume(1.0));
+        } else if (vol_resp.clicked() || vol_resp.dragged())
+            && let Some(ptr) = vol_resp.interact_pointer_pos()
+        {
+            let next = ((ptr.x - vol_rect.left()) / vol_rect.width().max(1.0)).clamp(0.0, 1.0);
+            state.song.volume = next;
+            state.settings.song_volume = next;
+            state.actions.push(UiAction::SongSetVolume(next));
+        }
 
         let btn_y = inner.bottom() - 20.0;
         let play_w = (inner.width() - 4.0) * 0.56;
@@ -1129,6 +1213,34 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 
 /// New / open / save, the recent list and the Live-set import.
 fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    if state.autosave_available {
+        let avail = ui.available_width();
+        let (banner, _) = ui.allocate_exact_size(Vec2::new(avail, 46.0), Sense::hover());
+        ui.painter().rect_filled(banner, theme::RADIUS, theme::AMBER_DIM);
+        ui.painter().rect_stroke(
+            banner,
+            theme::RADIUS,
+            egui::Stroke::new(1.0, theme::AMBER),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            Pos2::new(banner.left() + 8.0, banner.top() + 11.0),
+            Align2::LEFT_CENTER,
+            "Autosave snapshot found",
+            theme::small(),
+            theme::AMBER,
+        );
+        let rec_r = Rect::from_min_size(Pos2::new(banner.left() + 8.0, banner.bottom() - 22.0), Vec2::new(92.0, 18.0));
+        let dis_r = Rect::from_min_size(Pos2::new(rec_r.right() + 6.0, banner.bottom() - 22.0), Vec2::new(66.0, 18.0));
+        if widgets::flat_button(ui, rec_r, "autosave_recover", "Recover", true).clicked() {
+            state.actions.push(UiAction::RecoverAutosave);
+        }
+        if widgets::flat_button(ui, dis_r, "autosave_dismiss", "Dismiss", false).clicked() {
+            state.actions.push(UiAction::DismissAutosave);
+        }
+        ui.add_space(4.0);
+    }
+
     let current = model.path().unwrap_or("not saved yet");
     hint(
         ui,

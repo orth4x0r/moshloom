@@ -29,8 +29,61 @@
 //! reallocates once. A layer with no frame draws transparent black, so a stopped overlay never
 //! shows a stale picture.
 
-use mosh_render::upload::{BlockFormat, CoverPass, HapCoverPass, VideoTexture};
+use mosh_core::ClipParams;
+use mosh_render::upload::{BlockFormat, CoverPass, HapCoverPass, OverlayTransform, VideoTexture};
 use mosh_render::{FrameRecorder, Gpu, LayerTarget, RenderError};
+
+/// The eight parameters of an `"overlay"` (Video) clip — all neutral at `0.0` so a default clip
+/// draws unmodified cover-scaled video at `1.0x` speed (matching `camera`):
+/// - `p[0]` Speed: `0.0` = `1.0x`, `1.0` = `4.0x`
+/// - `p[1]` Zoom: `0.0` = `1.0x`, `1.0` = `3.0x`
+/// - `p[2]` Fit: `0.0` = Cover (fill/crop), `1.0` = Contain (letterbox)
+/// - `p[3]` Luma Key: `0.0` = Off, `> 0.0` keys dark pixels transparent
+/// - `p[4]` Mirror: `0..0.25` Off, `0.25..0.5` Horiz, `0.5..0.75` Vert, `0.75..1.0` Quad
+/// - `p[5]` Loop: `< 0.5` Forward loop, `>= 0.5` Ping-Pong
+/// - `p[6]` Rotate: `0.0` = `0°`, `0.0..1.0` = `0°..360°`
+/// - `p[7]` Bright: `0.0` = `1.0x`, `1.0` = `2.0x`
+pub const PARAMS: [&str; 8] = [
+    "Speed", "Zoom", "Fit", "Luma Key", "Mirror", "Loop", "Rotate", "Bright",
+];
+
+/// Map `p[0]` to a playback speed multiplier (`0.0 -> 1.0x`, `1.0 -> 4.0x`).
+pub fn playback_speed(p0: f32) -> f64 {
+    1.0 + f64::from(p0.clamp(0.0, 1.0)) * 3.0
+}
+
+/// True when `p[5]` selects ping-pong looping (`>= 0.5`).
+pub fn is_ping_pong(p5: f32) -> bool {
+    p5 >= 0.5
+}
+
+/// Convert a clip's `ClipParams` into the GPU overlay shader's [`OverlayTransform`].
+/// Strictly neutral (`OverlayTransform::default()`) when `params.p == [0.0; 8]`.
+pub fn transform_from_params(params: &ClipParams) -> OverlayTransform {
+    let p = params.p;
+    let zoom = 1.0 + p[1].clamp(0.0, 1.0) * 2.0;
+    let fit = p[2].clamp(0.0, 1.0);
+    let luma_key = p[3].clamp(0.0, 1.0);
+    let mirror = if p[4] < 0.25 {
+        0
+    } else if p[4] < 0.5 {
+        1
+    } else if p[4] < 0.75 {
+        2
+    } else {
+        3
+    };
+    let rotation_rad = p[6].clamp(0.0, 1.0) * std::f32::consts::TAU;
+    let brightness = 1.0 + p[7].clamp(0.0, 1.0);
+    OverlayTransform {
+        zoom,
+        fit,
+        luma_key,
+        mirror,
+        rotation_rad,
+        brightness,
+    }
+}
 
 /// The shader module this pass needs (`mosh-shaders/wgsl/overlay_video.wgsl`).
 const SHADER: &str = "overlay_video";
@@ -199,13 +252,43 @@ impl OverlayLayer {
         layer: usize,
         dst: &LayerTarget,
     ) -> Result<(), RenderError> {
+        self.draw_transformed(rec, layer, dst, OverlayTransform::default())
+    }
+
+    /// Draw `layer`'s latest picture into `dst`, applying the clip's [`ClipParams`].
+    pub fn draw_with_params(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        layer: usize,
+        dst: &LayerTarget,
+        params: &ClipParams,
+    ) -> Result<(), RenderError> {
+        self.draw_transformed(rec, layer, dst, transform_from_params(params))
+    }
+
+    fn draw_transformed(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        layer: usize,
+        dst: &LayerTarget,
+        xform: OverlayTransform,
+    ) -> Result<(), RenderError> {
         match self.layers.get_mut(layer).and_then(Option::as_mut) {
-            Some(LayerTexture::Bgra(video)) => self.cover.record(rec, video.as_mut(), dst),
+            Some(LayerTexture::Bgra(video)) => {
+                self.cover.record_transformed(rec, video.as_mut(), dst, xform)
+            }
             Some(LayerTexture::Hap(hap)) => {
                 let Some(pass) = self.hap.as_mut() else {
                     return Err(RenderError::MissingFeature("textureCompressionBC"));
                 };
-                pass.record(rec, &mut hap.color, hap.alpha.as_mut(), dst, hap.display)
+                pass.record_transformed(
+                    rec,
+                    &mut hap.color,
+                    hap.alpha.as_mut(),
+                    dst,
+                    hap.display,
+                    xform,
+                )
             }
             None => rec.clear(dst),
         }

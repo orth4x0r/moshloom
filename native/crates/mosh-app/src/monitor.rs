@@ -420,6 +420,36 @@ impl LayerMix {
             self.bus[i] = CrossfaderBus::Thru;
         }
     }
+
+    /// Convert to serializable `mosh_core::SavedLayerMix` slice for saving inside `.ron` projects.
+    pub fn to_saved(&self, layer_count: usize) -> Vec<mosh_core::SavedLayerMix> {
+        (0..layer_count.min(8))
+            .map(|i| mosh_core::SavedLayerMix {
+                bypass: self.bypass[i],
+                solo: self.solo[i],
+                bus: match self.bus[i] {
+                    CrossfaderBus::Thru => mosh_core::CrossfaderAssign::Thru,
+                    CrossfaderBus::A => mosh_core::CrossfaderAssign::A,
+                    CrossfaderBus::B => mosh_core::CrossfaderAssign::B,
+                },
+            })
+            .collect()
+    }
+
+    /// Restore from persisted `Project::layer_mix`.
+    pub fn from_saved(saved: &[mosh_core::SavedLayerMix], layer_count: usize) -> Self {
+        let mut mix = LayerMix::default();
+        for (i, item) in saved.iter().take(layer_count.min(8)).enumerate() {
+            mix.bypass[i] = item.bypass;
+            mix.solo[i] = item.solo;
+            mix.bus[i] = match item.bus {
+                mosh_core::CrossfaderAssign::Thru => CrossfaderBus::Thru,
+                mosh_core::CrossfaderAssign::A => CrossfaderBus::A,
+                mosh_core::CrossfaderAssign::B => CrossfaderBus::B,
+            };
+        }
+        mix
+    }
 }
 
 /// Resolve an explicit [`OutputMode`] into a concrete [`StageWindow`] placement.

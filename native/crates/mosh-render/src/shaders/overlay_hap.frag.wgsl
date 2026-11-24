@@ -29,6 +29,8 @@ struct Cover {
     tex: vec2<f32>,
     mode: f32,
     pad: f32,
+    transform: vec4<f32>,
+    extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cover: Cover;
@@ -53,20 +55,37 @@ fn ycocg_to_rgb(color: vec4<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    // Cover: the larger of the two axis scales fills the target and crops the other axis. The
-    // crop is centred, so the visible fraction of the source is dst / (src * scale).
-    let scale = max(cover.dst.x / cover.src.x, cover.dst.y / cover.src.y);
-    let visible = cover.dst / (cover.src * scale);
+    var p = uv - vec2<f32>(0.5, 0.5);
+    let mirror = u32(cover.transform.w + 0.5);
+    if (mirror == 1u || mirror == 3u) {
+        p.x = -abs(p.x);
+    }
+    if (mirror == 2u || mirror == 3u) {
+        p.y = -abs(p.y);
+    }
+    let rot = cover.extra.x;
+    if (abs(rot) > 1e-4) {
+        let aspect = cover.dst.x / max(cover.dst.y, 1.0);
+        let c = cos(rot);
+        let s = sin(rot);
+        let q = vec2<f32>(p.x * aspect, p.y);
+        let r = vec2<f32>(q.x * c - q.y * s, q.x * s + q.y * c);
+        p = vec2<f32>(r.x / aspect, r.y);
+    }
+
+    let cover_scale = max(cover.dst.x / cover.src.x, cover.dst.y / cover.src.y);
+    let contain_scale = min(cover.dst.x / cover.src.x, cover.dst.y / cover.src.y);
+    let base_scale = mix(cover_scale, contain_scale, clamp(cover.transform.y, 0.0, 1.0));
+    let zoom = max(cover.transform.x, 0.05);
+    let visible = cover.dst / (cover.src * base_scale * zoom);
     let source_uv = vec2<f32>(
-        0.5 + (uv.x - 0.5) * visible.x,
-        0.5 + (uv.y - 0.5) * visible.y,
+        0.5 + p.x * visible.x,
+        0.5 + p.y * visible.y,
     );
-    // The texture is the display size rounded up to whole 4x4 blocks, so the display picture is
-    // its top-left corner.
-    let texel_uv = source_uv * (cover.src / cover.tex);
+    let in_bounds = source_uv.x >= 0.0 && source_uv.x <= 1.0 && source_uv.y >= 0.0 && source_uv.y <= 1.0;
+    let clamped_uv = clamp(source_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let texel_uv = clamped_uv * (cover.src / cover.tex);
     let color = textureSample(color_texture, color_sampler, texel_uv);
-    // Sampled unconditionally: WGSL wants uniform control flow around implicit derivatives. When
-    // the clip has no separate alpha plane the caller binds the same texture here.
     let second = textureSample(alpha_texture, alpha_sampler, texel_uv).r;
 
     let mode = u32(cover.mode);
@@ -74,7 +93,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var alpha = 1.0;
 
     if ((mode & 8u) != 0u) {
-        // HapA: the sole plane is a BC4 alpha mask, shown as a white silhouette.
         rgb = vec3<f32>(1.0);
         alpha = color.r;
     } else {
@@ -88,6 +106,14 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             alpha = second;
         }
     }
+
+    let luma_key = clamp(cover.transform.z, 0.0, 1.0);
+    if (luma_key > 0.001) {
+        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        alpha = alpha * smoothstep(luma_key * 0.85, luma_key + 0.12, luma);
+    }
+    alpha = select(0.0, alpha, in_bounds);
+    rgb = rgb * max(cover.extra.y, 0.0);
 
     // Premultiplied: the layer's blend is "over" with premultiplied source.
     return vec4<f32>(rgb * alpha, alpha);

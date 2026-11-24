@@ -612,13 +612,13 @@ fn presets_are_browsed_applied_and_deleted() {
     assert_eq!(presets.len(), 1);
     assert_eq!(presets[0].visualizer, "text");
 
-    // Applied to a tunnel clip: the look changes, and the clip gets a text source to fill.
+    // Applied to a tunnel clip: the full look transfers, including the saved text source.
     let target = model.project().session.scenes[3].cells[0].expect("another clip");
     model.apply(Command::SelectClip(Some(target))).expect("select");
     model.apply(Command::ApplyPreset { index: 0 }).expect("apply");
     let clip = model.clip(target).expect("clip");
     assert_eq!(clip.visualizer, "text");
-    assert_eq!(clip.video.as_deref(), Some("text:"));
+    assert_eq!(clip.video.as_deref(), Some("text: hello\nworld "));
     assert_eq!(MediaKind::of(&clip.visualizer), MediaKind::Text);
 
     // Back to a scene: the media source goes with the visualizer that read it.

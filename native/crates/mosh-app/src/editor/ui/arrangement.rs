@@ -265,8 +265,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
     let ruler_response = ui
         .interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag())
-        .on_hover_text("drag to scroll, double-click to add a song marker");
-    if ruler_response.dragged() {
+        .on_hover_text("click or Shift+drag to scrub playhead · drag to scroll · double-click to add a song marker");
+    let shift = ui.input(|i| i.modifiers.shift);
+    if (ruler_response.clicked() || (ruler_response.dragged() && shift))
+        && let Some(pos) = ruler_response.interact_pointer_pos()
+    {
+        let ppq = axis.ppq(pos.x).max(0.0);
+        let target = if snap && !shift {
+            snap_to_bar(sig_map, ppq)
+        } else {
+            ppq
+        };
+        state.follow = false;
+        state.actions.push(crate::editor::ui::UiAction::ScrubArrangement(target));
+    } else if ruler_response.dragged() {
         state.scroll_beats = (state.scroll_beats
             - f64::from(ruler_response.drag_delta().x / axis.px_per_beat))
         .clamp(0.0, max_scroll);

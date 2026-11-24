@@ -65,14 +65,43 @@ use crate::target::LayerTarget;
 /// `B,G,R,X` in memory; sampled as `B8G8R8A8_UNORM` the red byte lands in the red channel.
 pub const VIDEO_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
-/// Bytes of the cover pass's uniform block: `dst_size` and `src_size` as two `vec2<f32>`.
+/// Bytes of the cover pass's uniform block: `dst`, `src`, `transform`, `extra`.
 /// Keep in sync with `mosh-shaders/wgsl/overlay_video.wgsl`.
-pub const COVER_UNIFORM_BYTES: u64 = 16;
+pub const COVER_UNIFORM_BYTES: u64 = 48;
 
-/// Bytes of the HAP cover pass's uniform block: `dst`, `src`, `tex` as three `vec2<f32>`, then
-/// the mode and one padding float. Keep in sync with
-/// `mosh-render/src/shaders/overlay_hap.frag.wgsl`.
-pub const HAP_COVER_UNIFORM_BYTES: u64 = 32;
+/// Bytes of the HAP cover pass's uniform block: `dst`, `src`, `tex`, `mode`, `pad`, `transform`, `extra`.
+/// Keep in sync with `mosh-render/src/shaders/overlay_hap.frag.wgsl`.
+pub const HAP_COVER_UNIFORM_BYTES: u64 = 64;
+
+/// Transform & keying parameters for video overlays (neutral default matches classic cover pass).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayTransform {
+    /// Zoom scale (`1.0` = neutral).
+    pub zoom: f32,
+    /// `0.0` = Cover (crop to fill), `1.0` = Contain (letterbox/pillarbox).
+    pub fit: f32,
+    /// Luma-key threshold (`0.0` = off, `> 0.0` keys dark pixels transparent).
+    pub luma_key: f32,
+    /// Mirror mode: `0` = off, `1` = horizontal, `2` = vertical, `3` = quad.
+    pub mirror: u32,
+    /// Rotation in radians around center.
+    pub rotation_rad: f32,
+    /// Brightness multiplier (`1.0` = neutral).
+    pub brightness: f32,
+}
+
+impl Default for OverlayTransform {
+    fn default() -> Self {
+        OverlayTransform {
+            zoom: 1.0,
+            fit: 0.0,
+            luma_key: 0.0,
+            mirror: 0,
+            rotation_rad: 0.0,
+            brightness: 1.0,
+        }
+    }
+}
 
 /// GPU allocations this module has made (images, buffers and the memory behind them).
 static GPU_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -478,8 +507,19 @@ impl CoverPass {
         video: &mut VideoTexture,
         dst: &LayerTarget,
     ) -> Result<(), RenderError> {
+        self.record_transformed(rec, video, dst, OverlayTransform::default())
+    }
+
+    /// Like [`Self::record`], applying zoom, fit/contain, luma key, mirror, rotation & brightness.
+    pub fn record_transformed(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        video: &mut VideoTexture,
+        dst: &LayerTarget,
+        xform: OverlayTransform,
+    ) -> Result<(), RenderError> {
         rec.upload_video(video)?;
-        let uniforms = cover_uniforms(dst.width(), dst.height(), video.width, video.height);
+        let uniforms = cover_uniforms(dst.width(), dst.height(), video.width, video.height, xform);
         rec.draw_video(&self.pipeline, dst, &uniforms, video)
     }
 
@@ -565,9 +605,22 @@ impl HapCoverPass {
         &mut self,
         rec: &mut FrameRecorder<'_>,
         color: &mut VideoTexture,
+        alpha: Option<&mut VideoTexture>,
+        dst: &LayerTarget,
+        display: (u32, u32),
+    ) -> Result<(), RenderError> {
+        self.record_transformed(rec, color, alpha, dst, display, OverlayTransform::default())
+    }
+
+    /// Like [`Self::record`], applying [`OverlayTransform`].
+    pub fn record_transformed(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        color: &mut VideoTexture,
         mut alpha: Option<&mut VideoTexture>,
         dst: &LayerTarget,
         display: (u32, u32),
+        xform: OverlayTransform,
     ) -> Result<(), RenderError> {
         let Some(format) = color.plane_format() else {
             return Err(RenderError::FormatUnsupported(color.format()));
@@ -581,6 +634,7 @@ impl HapCoverPass {
             color.width(),
             color.height(),
             mode,
+            xform,
         );
         rec.upload_video(color)?;
         if let Some(alpha) = alpha.as_deref_mut() {
@@ -599,17 +653,32 @@ impl HapCoverPass {
     }
 }
 
-/// The cover pass's uniform block: destination size and video size, both in pixels.
-fn cover_uniforms(dst_w: u32, dst_h: u32, src_w: u32, src_h: u32) -> [u8; COVER_UNIFORM_BYTES as usize] {
+/// The cover pass's uniform block: destination size, video size, transform, extra.
+fn cover_uniforms(
+    dst_w: u32,
+    dst_h: u32,
+    src_w: u32,
+    src_h: u32,
+    xform: OverlayTransform,
+) -> [u8; COVER_UNIFORM_BYTES as usize] {
     let mut block = [0u8; COVER_UNIFORM_BYTES as usize];
-    block[0..4].copy_from_slice(&(dst_w as f32).to_le_bytes());
-    block[4..8].copy_from_slice(&(dst_h as f32).to_le_bytes());
-    block[8..12].copy_from_slice(&(src_w as f32).to_le_bytes());
-    block[12..16].copy_from_slice(&(src_h as f32).to_le_bytes());
+    let mut put = |offset: usize, value: f32| {
+        block[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, dst_w as f32);
+    put(4, dst_h as f32);
+    put(8, src_w as f32);
+    put(12, src_h as f32);
+    put(16, xform.zoom);
+    put(20, xform.fit);
+    put(24, xform.luma_key);
+    put(28, xform.mirror as f32);
+    put(32, xform.rotation_rad);
+    put(36, xform.brightness);
     block
 }
 
-/// The HAP cover pass's uniform block: destination, display size, padded texture size, mode.
+/// The HAP cover pass's uniform block: destination, display size, padded texture size, mode, transform.
 #[allow(clippy::too_many_arguments)]
 fn hap_uniforms(
     dst_w: u32,
@@ -619,6 +688,7 @@ fn hap_uniforms(
     tex_w: u32,
     tex_h: u32,
     mode: f32,
+    xform: OverlayTransform,
 ) -> [u8; HAP_COVER_UNIFORM_BYTES as usize] {
     let mut block = [0u8; HAP_COVER_UNIFORM_BYTES as usize];
     let mut put = |offset: usize, value: f32| {
@@ -631,6 +701,12 @@ fn hap_uniforms(
     put(16, tex_w as f32);
     put(20, tex_h as f32);
     put(24, mode);
+    put(32, xform.zoom);
+    put(36, xform.fit);
+    put(40, xform.luma_key);
+    put(44, xform.mirror as f32);
+    put(48, xform.rotation_rad);
+    put(52, xform.brightness);
     block
 }
 

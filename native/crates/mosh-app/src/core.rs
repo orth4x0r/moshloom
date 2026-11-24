@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use mosh_analysis::{AnalysisConfig, Analyzer};
-use mosh_capture::Loopback;
+use mosh_capture::{CaptureKind, Loopback};
 use mosh_core::{
     ArrClip, AudioBlock, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind, EffectSlot,
     EventFlags, FollowAction, LaunchQuantize, Layer, MidiBinding, MidiEvent, ParamRange, Project,
@@ -107,6 +107,14 @@ pub trait ControlSource: Send {
     }
     /// Light a pad at `(x, y)`, `y` from the top row. Only a pad controller does anything here.
     fn set_pad(&mut self, _x: u8, _y: u8, _colour: mosh_midi::PadColor) {}
+    /// Friendly OS port name if this is a hardware MIDI controller.
+    fn port_name(&self) -> Option<&str> {
+        None
+    }
+    /// False if a USB MIDI port has been unplugged since it was opened.
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// The tap plugin's audio ring, with Ableton's transport.
@@ -150,14 +158,40 @@ impl AudioSource for PluginInput {
     }
 }
 
-/// WASAPI loopback of the default render endpoint: the fallback audio input.
+/// Runtime configuration for WASAPI capture (Loopback or Mic/Line-In) + input gain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioCaptureConfig {
+    pub kind: CaptureKind,
+    pub device: Option<String>,
+    pub allow_plugin: bool,
+    pub gain: f32,
+}
+
+impl Default for AudioCaptureConfig {
+    fn default() -> Self {
+        Self {
+            kind: CaptureKind::Loopback,
+            device: None,
+            allow_plugin: true,
+            gain: 1.0,
+        }
+    }
+}
+
+/// WASAPI loopback or line-in/mic capture: the fallback or explicit audio input.
 pub struct LoopbackInput {
     capture: Loopback,
 }
 
 impl LoopbackInput {
     pub fn open() -> Option<LoopbackInput> {
-        Loopback::start(None).ok().map(|capture| LoopbackInput { capture })
+        Self::open_with(CaptureKind::Loopback, None)
+    }
+
+    pub fn open_with(kind: CaptureKind, device: Option<&str>) -> Option<LoopbackInput> {
+        Loopback::start_with_kind(kind, device)
+            .ok()
+            .map(|capture| LoopbackInput { capture })
     }
 }
 
@@ -221,6 +255,12 @@ impl ApcInput {
             .map(|controller| ApcInput { controller })
     }
 
+    pub fn open_port(port_name: &str) -> Option<ApcInput> {
+        mosh_midi::Controller::open_port(port_name)
+            .ok()
+            .map(|controller| ApcInput { controller })
+    }
+
     /// Light a pad, if a controller with an output port is attached.
     pub fn set_pad(&mut self, x: u8, y: u8, colour: mosh_midi::PadColor) {
         self.controller.set_pad(x, y, colour);
@@ -258,9 +298,18 @@ impl ControlSource for ApcInput {
     fn set_pad(&mut self, x: u8, y: u8, colour: mosh_midi::PadColor) {
         self.controller.set_pad(x, y, colour);
     }
+
+    fn port_name(&self) -> Option<&str> {
+        let name = self.controller.port_name();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.controller.is_port_present()
+    }
 }
 
-/// The audio inputs, with the built-in song player and loopback fallback policy.
+/// The audio inputs, with the built-in song player and loopback/line-in fallback policy.
 pub struct InputMux {
     song: Option<Box<dyn AudioSource>>,
     plugin: Option<Box<dyn AudioSource>>,
@@ -273,6 +322,7 @@ pub struct InputMux {
     grace: Duration,
     /// The shell's mux opens its sources itself; a test's mux is handed them.
     auto_open: bool,
+    capture_cfg: AudioCaptureConfig,
     plugin_retry_at: Option<Instant>,
     loopback_retry_at: Option<Instant>,
     fallbacks: u32,
@@ -293,11 +343,32 @@ impl InputMux {
             plugin_dead_since: None,
             grace: PLUGIN_GRACE,
             auto_open: false,
+            capture_cfg: AudioCaptureConfig::default(),
             plugin_retry_at: None,
             loopback_retry_at: None,
             fallbacks: 0,
             switches: 0,
         }
+    }
+
+    /// Reconfigure WASAPI capture mode/device/gain live (reopens capture cleanly).
+    pub fn configure_audio(&mut self, cfg: AudioCaptureConfig) {
+        let device_changed = self.capture_cfg.kind != cfg.kind
+            || self.capture_cfg.device != cfg.device
+            || self.capture_cfg.allow_plugin != cfg.allow_plugin;
+        self.capture_cfg = cfg;
+        if device_changed && self.auto_open {
+            self.loopback = None;
+            self.loopback_retry_at = None;
+            if !self.capture_cfg.allow_plugin {
+                self.plugin = None;
+                self.plugin_dead_since = None;
+            }
+        }
+    }
+
+    pub fn audio_gain(&self) -> f32 {
+        self.capture_cfg.gain.clamp(0.25, 4.0)
     }
 
     /// Attach the built-in song player's audio source (takes priority while a song is loaded).
@@ -385,16 +456,24 @@ impl InputMux {
             }
         }
 
-        if self.plugin.is_none() && self.auto_open && retry_due(&mut self.plugin_retry_at, now) {
+        if self.plugin.is_none()
+            && self.auto_open
+            && self.capture_cfg.allow_plugin
+            && retry_due(&mut self.plugin_retry_at, now)
+        {
             self.plugin = PluginInput::open().map(|input| Box::new(input) as Box<dyn AudioSource>);
         }
 
-        let plugin_alive = match self.plugin.as_mut() {
-            Some(plugin) => {
-                self.plugin_scratch.clear();
-                plugin.poll(&mut self.plugin_scratch)
+        let plugin_alive = if self.capture_cfg.allow_plugin {
+            match self.plugin.as_mut() {
+                Some(plugin) => {
+                    self.plugin_scratch.clear();
+                    plugin.poll(&mut self.plugin_scratch)
+                }
+                None => false,
             }
-            None => false,
+        } else {
+            false
         };
 
         let kind = self.decide(plugin_alive, now);
@@ -418,8 +497,11 @@ impl InputMux {
             && kind != SourceKind::Plugin
             && retry_due(&mut self.loopback_retry_at, now)
         {
-            self.loopback =
-                LoopbackInput::open().map(|input| Box::new(input) as Box<dyn AudioSource>);
+            self.loopback = LoopbackInput::open_with(
+                self.capture_cfg.kind,
+                self.capture_cfg.device.as_deref(),
+            )
+            .map(|input| Box::new(input) as Box<dyn AudioSource>);
         }
         let loopback_alive = match self.loopback.as_mut() {
             Some(capture) => {
@@ -575,6 +657,8 @@ pub struct Controls {
     sources: Vec<Box<dyn ControlSource>>,
     auto_open: bool,
     retry_at: Option<Instant>,
+    health_check_at: Option<Instant>,
+    preferred_port: Option<String>,
     bindings: Vec<MidiBinding>,
 }
 
@@ -585,6 +669,8 @@ impl Controls {
             sources,
             auto_open: false,
             retry_at: None,
+            health_check_at: None,
+            preferred_port: None,
             bindings: Vec::new(),
         }
     }
@@ -596,6 +682,26 @@ impl Controls {
         controls.auto_open = true;
         controls.try_open_controls();
         controls
+    }
+
+    /// Switch the preferred MIDI input port live (`None` = Auto APC / first port).
+    pub fn set_preferred_port(&mut self, port: Option<String>) {
+        if self.preferred_port == port {
+            return;
+        }
+        self.preferred_port = port;
+        if self.auto_open {
+            self.sources.retain(|s| s.label() != "apc");
+            self.retry_at = None;
+            self.try_open_controls();
+        }
+    }
+
+    /// Friendly name of the currently connected hardware MIDI port, if any.
+    pub fn connected_port(&self) -> Option<String> {
+        self.sources
+            .iter()
+            .find_map(|s| s.port_name().map(str::to_string))
     }
 
     /// Replace the learned MIDI bindings across every connected MIDI source.
@@ -619,6 +725,19 @@ impl Controls {
         now: Instant,
         arm_target: &mut Option<ControlEvent>,
     ) -> Option<MidiBinding> {
+        // Periodic USB MIDI hot-plug check: drop unplugged controllers so they auto-reopen on replug.
+        if self.auto_open
+            && self
+                .health_check_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+        {
+            self.health_check_at = Some(now);
+            let before = self.sources.len();
+            self.sources.retain(|s| s.is_alive());
+            if self.sources.len() < before {
+                self.retry_at = None;
+            }
+        }
         if self.auto_open
             && retry_due(&mut self.retry_at, now)
             && (self.sources.len() < 2 || self.missing("apc") || self.missing("control"))
@@ -659,13 +778,17 @@ impl Controls {
         {
             self.sources.push(Box::new(input));
         }
-        if self.missing("apc")
-            && let Some(mut input) = ApcInput::open()
-        {
-            if !self.bindings.is_empty() {
-                input.set_midi_learn(&self.bindings);
+        if self.missing("apc") {
+            let opened = match self.preferred_port.as_deref() {
+                Some(name) if !name.trim().is_empty() => ApcInput::open_port(name),
+                _ => ApcInput::open(),
+            };
+            if let Some(mut input) = opened {
+                if !self.bindings.is_empty() {
+                    input.set_midi_learn(&self.bindings);
+                }
+                self.sources.push(Box::new(input));
             }
-            self.sources.push(Box::new(input));
         }
     }
 }
@@ -801,6 +924,8 @@ pub struct AppCore {
     controls: Controls,
     /// Manual / tap-tempo beat clock override.
     clock: ManualClock,
+    /// Optional standalone Arrangement playhead scrub position (beats), cleared when Live drives transport.
+    manual_ppq: Option<f64>,
     /// True while the built-in Song Player is paused (prevents stale `playing: true` stalling launches).
     song_paused: bool,
     /// Armed MIDI Learn target (`Some(template)` captures the next incoming MIDI Note/CC).
@@ -844,6 +969,7 @@ impl AppCore {
             inputs,
             controls,
             clock: ManualClock::default(),
+            manual_ppq: None,
             song_paused: false,
             midi_learn_arm: None,
             blocks: Vec::new(),
@@ -877,6 +1003,34 @@ impl AppCore {
     /// Current manual BPM override, if active.
     pub fn manual_bpm(&self) -> Option<f32> {
         self.clock.bpm()
+    }
+
+    /// Reconfigure WASAPI audio capture mode, device, and input gain live.
+    pub fn set_audio_config(&mut self, cfg: AudioCaptureConfig) {
+        self.inputs.configure_audio(cfg);
+    }
+
+    /// Switch the preferred MIDI input port live (`None` = Auto APC / first port).
+    pub fn set_midi_port(&mut self, port: Option<String>) {
+        self.controls.set_preferred_port(port);
+    }
+
+    /// Friendly name of the currently connected hardware MIDI controller, if any.
+    pub fn connected_midi_port(&self) -> Option<String> {
+        self.controls.connected_port()
+    }
+
+    /// Scrub the standalone Arrangement playhead to `ppq` beats (useful when Ableton Live is not playing).
+    pub fn scrub_ppq(&mut self, ppq: f64) {
+        let clamped = ppq.max(0.0);
+        self.manual_ppq = Some(clamped);
+        self.clock.ppq = clamped;
+        self.note_playhead(clamped);
+    }
+
+    /// Raw audio blocks received during the most recent `step()` (forwarded to the MP4 AAC recorder).
+    pub fn last_audio_blocks(&self) -> &[AudioBlock] {
+        &self.blocks
     }
 
     /// Arm (or cancel with `None`) MIDI Learn for the next incoming Note/CC message.
@@ -998,15 +1152,27 @@ impl AppCore {
             }
         }
 
+        let gain = self.inputs.audio_gain();
+        let apply_gain = (gain - 1.0).abs() > 1e-3 && source != SourceKind::Song;
         for index in 0..self.blocks.len() {
             if let Some(transport) = self.blocks[index].transport {
+                if source == SourceKind::Plugin && transport.playing {
+                    self.manual_ppq = None;
+                }
                 self.note_playhead(transport.ppq);
             }
             // A stem block goes in before the master block it belongs to.
             self.stems.feed(&mut self.analyzer, index);
-            self.analyzer.push(&self.blocks[index]);
+            if apply_gain {
+                let mut scaled = self.blocks[index].clone();
+                for s in &mut scaled.samples {
+                    *s = (*s * gain).clamp(-1.0, 1.0);
+                }
+                self.analyzer.push(&scaled);
+            } else {
+                self.analyzer.push(&self.blocks[index]);
+            }
         }
-        self.blocks.clear();
 
         let mut analysis = self.analyzer.take_frame();
         if source == SourceKind::Song && self.song_paused {
@@ -1014,6 +1180,19 @@ impl AppCore {
         }
         if self.clock.bpm().is_some() {
             self.clock.apply(&mut analysis, now);
+            if self.manual_ppq.is_some() {
+                self.manual_ppq = Some(analysis.ppq);
+            }
+        } else if let Some(ppq) = self.manual_ppq
+            && source != SourceKind::Plugin
+        {
+            let beat_index = ppq.floor() as i64;
+            let bar_index = beat_index.div_euclid(4);
+            analysis.ppq = ppq;
+            analysis.beat_index = beat_index;
+            analysis.bar_index = bar_index;
+            analysis.beat_phase = ppq.rem_euclid(1.0) as f32;
+            analysis.bar_phase = (ppq.rem_euclid(4.0) / 4.0) as f32;
         }
         // What the performer asked for this frame is "queued" until the show plays it.
         self.grid

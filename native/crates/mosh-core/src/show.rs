@@ -274,6 +274,37 @@ pub struct Preset {
     pub name: String,
     pub visualizer: VisualizerId,
     pub params: ClipParams,
+    /// Optional full-look fields saved alongside visualizer & params (backwards compatible).
+    #[serde(default)]
+    pub effects: Vec<EffectSlot>,
+    #[serde(default)]
+    pub ranges: Option<[[ParamRange; 8]; 4]>,
+    #[serde(default)]
+    pub pulse_depth: Option<[f32; 4]>,
+    #[serde(default)]
+    pub param_mods: [ParamMod; 8],
+    #[serde(default)]
+    pub video: Option<String>,
+}
+
+/// Crossfader bus assignment persisted in project files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CrossfaderAssign {
+    #[default]
+    Thru,
+    A,
+    B,
+}
+
+/// Persisted per-layer mixer state (bypass, solo, crossfader A/B bus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavedLayerMix {
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub bus: CrossfaderAssign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -298,6 +329,12 @@ pub struct Project {
     /// Learned MIDI controller bindings saved with the show.
     #[serde(default)]
     pub midi_learn: Vec<crate::MidiBinding>,
+    /// Custom `.wgsl` shader file paths registered in this show (reloaded on open).
+    #[serde(default)]
+    pub custom_shaders: Vec<String>,
+    /// Per-layer mixer overrides (bypass, solo, crossfader A/B bus).
+    #[serde(default)]
+    pub layer_mix: Vec<SavedLayerMix>,
 }
 
 impl Default for Project {
@@ -310,7 +347,44 @@ impl Default for Project {
             session: SessionGrid::default(),
             arrangement: Arrangement::default(),
             midi_learn: Vec::new(),
+            custom_shaders: Vec::new(),
+            layer_mix: Vec::new(),
         }
+    }
+}
+
+impl Project {
+    /// Resolve any missing video file paths relative to `project_dir` (checking both the raw
+    /// relative path and `<project_dir>/<filename>` / `<project_dir>/media/<filename>`).
+    /// Leaves `camera:` and `text:` sources untouched. Returns the number of paths updated.
+    pub fn resolve_relative_media(&mut self, project_dir: &std::path::Path) -> usize {
+        let mut resolved = 0usize;
+        for clip in &mut self.clips {
+            let Some(src) = clip.video.as_ref() else {
+                continue;
+            };
+            if src.starts_with("camera:") || src.starts_with("text:") || src.is_empty() {
+                continue;
+            }
+            let p = std::path::Path::new(src);
+            if p.is_file() {
+                continue;
+            }
+            let mut candidates = Vec::new();
+            if p.is_relative() {
+                candidates.push(project_dir.join(p));
+            }
+            if let Some(name) = p.file_name() {
+                candidates.push(project_dir.join(name));
+                candidates.push(project_dir.join("media").join(name));
+                candidates.push(project_dir.join("videos").join(name));
+            }
+            if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+                clip.video = Some(found.to_string_lossy().to_string());
+                resolved += 1;
+            }
+        }
+        resolved
     }
 }
 

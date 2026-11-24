@@ -347,8 +347,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.actions.push(UiAction::TapTempo);
     }
 
+    let bpm_area = Rect::from_min_max(area.min, Pos2::new(area.right() - 18.0, area.bottom()));
     let bpm_resp = ui
-        .interact(area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
+        .interact(bpm_area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
         .on_hover_text(if status.manual_bpm {
             "Manual BPM override active.\nDrag up/down to adjust (40..240 BPM), double-click for Auto."
@@ -356,9 +357,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             "Live/loopback tempo.\nDrag up/down to override manually, or press T / click TAP."
         });
     painter.text(
-        area.left_center(),
+        bpm_area.left_center(),
         Align2::LEFT_CENTER,
-        format!("{:.1}", status.tempo_bpm),
+        format!("{:.0}", status.tempo_bpm),
         theme::big(),
         if status.manual_bpm {
             theme::AMBER
@@ -380,6 +381,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             };
             let next = (base + dy * 0.25).clamp(40.0, 240.0);
             state.actions.push(UiAction::SetManualBpm(Some(next)));
+        }
+    }
+
+    // Compact ×2 / ÷2 octave-flip buttons tucked cleanly inside the right edge of TEMPO.
+    let x2_rect = Rect::from_min_size(Pos2::new(area.right() - 17.0, area.top() + 1.0), Vec2::new(17.0, 11.0));
+    let d2_rect = Rect::from_min_size(Pos2::new(area.right() - 17.0, area.top() + 14.0), Vec2::new(17.0, 11.0));
+    for (r, id, lbl, factor, tip) in [
+        (x2_rect, "bpm_x2", "×2", 2.0f32, "Double tempo (×2) — fix half-time BPM lock"),
+        (d2_rect, "bpm_d2", "÷2", 0.5f32, "Halve tempo (÷2) — fix double-time BPM lock"),
+    ] {
+        let resp = ui
+            .interact(r, ui.scope_id().with(id), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        painter.rect_filled(
+            r,
+            2.0,
+            if resp.hovered() { theme::ACCENT_DIM } else { theme::RAISED },
+        );
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            lbl,
+            egui::FontId::proportional(8.0),
+            if resp.hovered() { theme::ACCENT } else { theme::DIM },
+        );
+        if resp.clicked() {
+            state.actions.push(UiAction::NudgeBpmFactor(factor));
         }
     }
 
@@ -629,18 +658,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     let rec_label = if state.recording {
                         format!("Stop Recording MP4 ({:.0}s)", state.record_elapsed_s)
                     } else {
-                        "Record MP4 (H.264 720p)".to_string()
+                        let audio_tag = if state.settings.record_audio { "+AAC" } else { "" };
+                        format!(
+                            "Record MP4 ({}{audio_tag})",
+                            state.settings.record_resolution.label()
+                        )
                     };
                     if ui.selectable_label(state.recording, rec_label).clicked() {
                         state.actions.push(UiAction::ToggleRecording);
                     }
-                    let shm_label = if state.virtual_out {
+                    let shm_label = if state.virtual_out && state.spout_active {
+                        "Spout2 + SHM Out: LIVE (ilanaVisual)"
+                    } else if state.virtual_out {
                         "Virtual Out SHM: ON (Local\\ilanaVisual_Output)"
                     } else {
-                        "Virtual Out SHM (OBS / Bridge Stream)"
+                        "Virtual Out (Spout2 + SHM for OBS/Resolume)"
                     };
                     if ui.selectable_label(state.virtual_out, shm_label).clicked() {
                         state.actions.push(UiAction::ToggleVirtualOut);
+                    }
+                    ui.separator();
+                    if ui.button("Settings (Audio, MIDI, GPU, Rec)…  Ctrl+,").clicked() {
+                        state.settings_open = true;
+                        state.actions.push(UiAction::RefreshDevices);
                     }
                 })
                 .response

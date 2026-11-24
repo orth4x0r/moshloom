@@ -111,7 +111,17 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-/// The render endpoints this machine can capture, by friendly name, in enumeration order.
+/// Which kind of WASAPI audio endpoint to capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// System speaker output loopback (`Direction::Render` with `AUDCLNT_STREAMFLAGS_LOOPBACK`).
+    #[default]
+    Loopback,
+    /// Physical or virtual audio input: microphone, line-in, or audio interface (`Direction::Capture`).
+    Input,
+}
+
+/// The render endpoints this machine can capture via loopback, by friendly name, in enumeration order.
 ///
 /// An enumeration failure returns an empty list: this is a picker, not a start path, and the
 /// caller finds out what is wrong from [`Loopback::start`].
@@ -119,7 +129,12 @@ pub fn list_render_devices() -> Vec<String> {
     win::list_render_devices()
 }
 
-/// A running loopback capture. Drop it to stop and join the capture thread.
+/// The capture endpoints (microphones, line-in, audio interface inputs) this machine can open.
+pub fn list_input_devices() -> Vec<String> {
+    win::list_input_devices()
+}
+
+/// A running loopback or line-in/mic capture. Drop it to stop and join the capture thread.
 pub struct Loopback {
     consumer: rtrb::Consumer<f32>,
     sample_rate: u32,
@@ -137,6 +152,12 @@ impl Loopback {
     /// Returns once the endpoint is open and the stream is running, or with the reason it is
     /// not. Errors after that point surface through [`Loopback::error`].
     pub fn start(device: Option<&str>) -> Result<Self, CaptureError> {
+        Self::start_with_kind(CaptureKind::Loopback, device)
+    }
+
+    /// Start capturing from either a render endpoint (`CaptureKind::Loopback`) or a capture
+    /// endpoint (`CaptureKind::Input`, e.g. microphone or audio interface line-in).
+    pub fn start_with_kind(kind: CaptureKind, device: Option<&str>) -> Result<Self, CaptureError> {
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
         let error: Arc<OnceLock<CaptureError>> = Arc::new(OnceLock::new());
@@ -152,7 +173,7 @@ impl Loopback {
             let error = Arc::clone(&error);
             std::thread::Builder::new()
                 .name("mosh-capture".into())
-                .spawn(move || win::run(requested, stop, counters, error, ready_tx))
+                .spawn(move || win::run(kind, requested, stop, counters, error, ready_tx))
                 .map_err(|e| CaptureError::Thread(e.to_string()))?
         };
 

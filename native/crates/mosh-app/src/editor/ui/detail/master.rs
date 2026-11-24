@@ -1,0 +1,444 @@
+//! Context tab 3 of the bottom inspector: Master Output Mix, Default Transition,
+//! Resolume Stage Routing, MP4 Recording, Spout2 Virtual Output, and Settings shortcut.
+
+use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
+use mosh_core::TransitionKind;
+
+use crate::editor::model::{Command, EditorModel};
+use crate::editor::theme;
+use crate::editor::ui::detail::{TRANSITIONS, column, heading, toggle_button, value_bar};
+use crate::editor::ui::widgets;
+use crate::editor::ui::{EditorUi, UiAction};
+use crate::monitor::{MonitorSource, OutputMode};
+
+pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    let status = model.status();
+    let project = model.project();
+
+    egui::ScrollArea::horizontal()
+        .id_salt("detail_master_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+
+                // Column 1: Master Mix controls
+                column(ui, 268.0, height, |ui| {
+                    heading(ui, "MASTER OUTPUT MIX");
+                    let mut changed = false;
+                    let (op_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 24.0), Sense::hover());
+                    if let Some(opacity) = value_bar(
+                        ui,
+                        op_rect,
+                        "master_tab_opacity",
+                        "Master Opacity",
+                        state.master.opacity,
+                        1.0,
+                        if state.master.blackout {
+                            theme::DANGER_DIM
+                        } else {
+                            theme::ACCENT_DIM
+                        },
+                        if state.master.blackout {
+                            theme::DANGER
+                        } else {
+                            theme::ACCENT
+                        },
+                        "master output dimmer applied after compositing",
+                    ) {
+                        state.master.opacity = opacity;
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    let (xf_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
+                    if let Some(x) = crate::editor::ui::monitor::crossfader_bar(
+                        ui,
+                        xf_rect,
+                        "master_tab_xfade",
+                        state.master.crossfader,
+                    ) {
+                        state.master.crossfader = x;
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (bo_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            bo_rect,
+                            "master_tab_bo",
+                            "Blackout (Shift+B)",
+                            state.master.blackout,
+                            theme::DANGER,
+                            theme::ON_ACCENT,
+                            "instant fade to black on stage and monitor",
+                        ) {
+                            state.master.blackout = !state.master.blackout;
+                            changed = true;
+                        }
+                        let (h_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(126.0, 24.0), Sense::hover());
+                        if toggle_button(
+                            ui,
+                            h_rect,
+                            "master_tab_hold",
+                            "Hold (Shift+H)",
+                            state.master.hold,
+                            theme::AMBER,
+                            theme::ON_ACCENT,
+                            "freeze current frame on output",
+                        ) {
+                            state.master.hold = !state.master.hold;
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    let (src_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
+                    let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
+                    if let Some(i) = widgets::segmented(
+                        ui,
+                        src_rect,
+                        "master_tab_monitor_src",
+                        &["Program Output", "Selected Clip"],
+                        sources
+                            .iter()
+                            .position(|s| *s == state.master.monitor_source),
+                        &[
+                            "show final composited program",
+                            "isolate the selected clip's layer in the internal monitor",
+                        ],
+                    ) {
+                        state.master.monitor_source = sources[i];
+                        changed = true;
+                    }
+
+                    if changed {
+                        state.actions.push(UiAction::SetMasterMix(state.master));
+                    }
+                });
+
+                // Column 2: Resolume-style Default Transition (scene/clip auto-transition)
+                column(ui, 248.0, height, |ui| {
+                    heading(ui, "DEFAULT TRANSITION");
+                    let def = project.session.default_transition;
+                    let tr_w = 240.0;
+                    let (kind_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 24.0), Sense::hover());
+                    let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
+                    if let Some(index) = widgets::segmented(
+                        ui,
+                        kind_rect,
+                        "master_default_transition_kind",
+                        &labels,
+                        TRANSITIONS.iter().position(|(kind, _)| *kind == def.kind),
+                        &[
+                            "default transition: instant hard cut between scenes/clips",
+                            "default transition: smooth crossfade between scenes/clips",
+                            "default transition: datamosh displacement between scenes/clips",
+                            "default transition: liquid melt between scenes/clips",
+                            "default transition: strobe flash between scenes/clips",
+                        ],
+                    ) {
+                        let kind = TRANSITIONS[index].0;
+                        let beats = if kind == TransitionKind::Cut {
+                            0.0
+                        } else if def.beats <= 0.0 {
+                            2.0
+                        } else {
+                            def.beats
+                        };
+                        out.push(Command::SetDefaultTransition { kind, beats });
+                    }
+
+                    ui.add_space(4.0);
+                    let (time_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
+                    if let Some(beats) = crate::editor::ui::monitor::transition_time_fader(
+                        ui,
+                        time_rect,
+                        "master_default_transition_time",
+                        def.beats,
+                        def.kind == TransitionKind::Cut,
+                    ) {
+                        let kind = if beats > 0.0 && def.kind == TransitionKind::Cut {
+                            TransitionKind::Crossfade
+                        } else {
+                            def.kind
+                        };
+                        out.push(Command::SetDefaultTransition { kind, beats });
+                    }
+
+                    ui.add_space(4.0);
+                    let presets: [(f32, &str); 5] = [
+                        (0.5, "0.5b"),
+                        (1.0, "1b"),
+                        (2.0, "2b"),
+                        (4.0, "4b"),
+                        (8.0, "8b"),
+                    ];
+                    let (preset_row, _) =
+                        ui.allocate_exact_size(Vec2::new(tr_w, 22.0), Sense::hover());
+                    let gap = 4.0;
+                    let chip_w =
+                        (tr_w - gap * (presets.len() as f32 - 1.0)) / presets.len() as f32;
+                    for (i, (beats, label)) in presets.iter().enumerate() {
+                        let chip = Rect::from_min_size(
+                            Pos2::new(
+                                preset_row.left() + i as f32 * (chip_w + gap),
+                                preset_row.top(),
+                            ),
+                            Vec2::new(chip_w, 22.0),
+                        );
+                        let active = def.kind != TransitionKind::Cut
+                            && (def.beats - *beats).abs() < 0.05;
+                        if widgets::flat_button(
+                            ui,
+                            chip,
+                            ("master_tr_preset", i),
+                            label,
+                            active,
+                        )
+                        .on_hover_text(format!("Set default transition duration to {beats} beats"))
+                        .clicked()
+                        {
+                            let kind = if def.kind == TransitionKind::Cut {
+                                TransitionKind::Crossfade
+                            } else {
+                                def.kind
+                            };
+                            out.push(Command::SetDefaultTransition {
+                                kind,
+                                beats: *beats,
+                            });
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Applies to all scenes & clips unless overridden in the Clip tab.",
+                        )
+                        .font(theme::small())
+                        .color(theme::FAINT),
+                    );
+                });
+
+                // Column 3: Stage Output Routing (Resolume targets)
+                column(ui, 268.0, height, |ui| {
+                    heading(ui, "STAGE OUTPUT ROUTING");
+                    let mode = state.stage.output_mode;
+                    let btn_w = 260.0;
+
+                    let (off_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
+                    if widgets::flat_button(
+                        ui,
+                        off_rect,
+                        "route_off",
+                        "Off  (Internal Monitor Only)",
+                        mode == OutputMode::Off,
+                    )
+                    .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
+                    }
+
+                    let win_mode = OutputMode::Windowed {
+                        width: 1280,
+                        height: 720,
+                    };
+                    let (win_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
+                    if widgets::flat_button(
+                        ui,
+                        win_rect,
+                        "route_win",
+                        "Windowed Stage  (1280x720)",
+                        matches!(mode, OutputMode::Windowed { .. }),
+                    )
+                    .clicked()
+                    {
+                        state.actions.push(UiAction::SetOutputMode(win_mode));
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("master_displays_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for display in &state.stage.displays {
+                                let target = OutputMode::Fullscreen {
+                                    monitor_index: display.index,
+                                };
+                                let tag = if display.primary { " · Primary" } else { "" };
+                                let label = format!(
+                                    "Display {} — {}x{}{tag}",
+                                    display.index + 1,
+                                    display.width,
+                                    display.height
+                                );
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(btn_w - 6.0, 24.0),
+                                    Sense::hover(),
+                                );
+                                if widgets::flat_button(
+                                    ui,
+                                    r,
+                                    ("route_disp", display.index),
+                                    &label,
+                                    mode == target,
+                                )
+                                .clicked()
+                                {
+                                    state.actions.push(UiAction::SetOutputMode(target));
+                                }
+                            }
+                        });
+                });
+
+                // Column 4: Engine, Capture, Spout2 & Settings
+                column(ui, 218.0, height, |ui| {
+                    heading(ui, "ENGINE & CAPTURE");
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(210.0, 72.0), Sense::hover());
+                    ui.painter().rect_filled(card, 4.0, theme::SLOT);
+                    ui.painter()
+                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 14.0),
+                        Align2::LEFT_CENTER,
+                        format!("Mode: {:?}  ·  {:.1} BPM", project.mode, status.tempo_bpm),
+                        theme::body(),
+                        theme::TEXT,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card.left() + 10.0, card.top() + 34.0),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "Intensity L{}  ·  GPU {:.1} ms",
+                            status.level.clamp(1, 4),
+                            status.gpu_ms
+                        ),
+                        theme::small(),
+                        theme::DIM,
+                    );
+                    let gpu_label = if state.gpu_name.is_empty() {
+                        format!(
+                            "Layers: {}  ·  Clips: {}",
+                            project.session.layers.len(),
+                            project.clips.len()
+                        )
+                    } else {
+                        state.gpu_name.clone()
+                    };
+                    crate::editor::ui::widgets::clipped_text(
+                        ui.painter(),
+                        egui::Rect::from_min_max(
+                            Pos2::new(card.left() + 10.0, card.top() + 46.0),
+                            Pos2::new(card.right() - 8.0, card.bottom() - 4.0),
+                        ),
+                        Align2::LEFT_CENTER,
+                        &gpu_label,
+                        theme::small(),
+                        theme::FAINT,
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (rec_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                        let rec_lbl = if state.recording {
+                            format!("Stop REC {:.0}s", state.record_elapsed_s)
+                        } else {
+                            "Record MP4".to_string()
+                        };
+                        if toggle_button(
+                            ui,
+                            rec_rect,
+                            "master_rec_mp4",
+                            &rec_lbl,
+                            state.recording,
+                            theme::DANGER,
+                            theme::ON_ACCENT,
+                            "Record H.264 + AAC MP4 output (configure in Settings)",
+                        ) {
+                            state.actions.push(UiAction::ToggleRecording);
+                        }
+                        let (shm_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                        let out_lbl = if state.virtual_out && state.spout_active {
+                            "Spout2: LIVE"
+                        } else if state.virtual_out {
+                            "SHM: Live"
+                        } else {
+                            "Spout2 / SHM"
+                        };
+                        if toggle_button(
+                            ui,
+                            shm_rect,
+                            "master_shm_out",
+                            out_lbl,
+                            state.virtual_out,
+                            theme::ACCENT,
+                            theme::ON_ACCENT,
+                            "Broadcast live frames via Spout2 (\"ilanaVisual\") + SHM to OBS/Resolume",
+                        ) {
+                            state.actions.push(UiAction::ToggleVirtualOut);
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let (midi_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                        let count = project.midi_learn.len();
+                        let midi_lbl = if state.midi_learn_mode {
+                            "MIDI: ON".to_string()
+                        } else if count > 0 {
+                            format!("MIDI ({count})")
+                        } else {
+                            "MIDI Learn".to_string()
+                        };
+                        if toggle_button(
+                            ui,
+                            midi_rect,
+                            "master_midi_toggle",
+                            &midi_lbl,
+                            state.midi_learn_mode,
+                            theme::PURPLE,
+                            theme::ON_ACCENT,
+                            "Toggle MIDI Learn mode (Ctrl+M)",
+                        ) {
+                            state.midi_learn_mode = !state.midi_learn_mode;
+                            if !state.midi_learn_mode {
+                                state.midi_armed = None;
+                                state.actions.push(UiAction::ArmMidiLearn(None));
+                            }
+                        }
+                        let (set_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                        if widgets::flat_button(
+                            ui,
+                            set_rect,
+                            "master_settings",
+                            "Settings…",
+                            state.settings_open,
+                        )
+                        .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
+                        .clicked()
+                        {
+                            state.settings_open = true;
+                            state.actions.push(UiAction::RefreshDevices);
+                        }
+                    });
+                });
+            });
+        });
+}

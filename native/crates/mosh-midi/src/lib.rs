@@ -74,6 +74,8 @@ pub struct Controller {
     /// True only when connected to a genuine Akai APC mini; generic MIDI ports only fire learned
     /// bindings so ordinary keyboards/faderboxes never trigger unintended APC clip launches.
     is_apc: bool,
+    /// OS port name this controller was opened from (used for UI display and hot-plug checks).
+    port_name: String,
     learn: MidiLearn,
     /// Held for its lifetime: dropping the connection closes the port.
     _input: Option<MidiInputConnection<SyncSender<Vec<u8>>>>,
@@ -114,6 +116,52 @@ impl Controller {
         Ok(Controller {
             model,
             is_apc: true,
+            port_name,
+            learn: MidiLearn::default(),
+            _input: Some(input),
+            output,
+            rx,
+        })
+    }
+
+    /// Opens a specific MIDI input port by friendly name (exact match first, then substring).
+    /// Automatically enables APC mini pad mapping and LED feedback if the port is an APC mini.
+    pub fn open_port(wanted: &str) -> Result<Controller, MidiError> {
+        let mut midi_in = MidiInput::new(CLIENT_NAME).map_err(|e| MidiError::Init(e.to_string()))?;
+        midi_in.ignore(Ignore::All);
+        let ports = midi_in.ports();
+        let needle = wanted.to_lowercase();
+        let mut chosen: Option<(MidiInputPort, String)> = None;
+        for port in ports {
+            let Ok(name) = midi_in.port_name(&port) else {
+                continue;
+            };
+            if name == wanted {
+                chosen = Some((port, name));
+                break;
+            }
+            if chosen.is_none() && name.to_lowercase().contains(&needle) {
+                chosen = Some((port, name));
+            }
+        }
+        let (port, port_name) = chosen.ok_or(MidiError::NoApcMini)?;
+        let apc_model = ApcModel::from_port_name(&port_name);
+        let (tx, rx) = sync_channel(QUEUE);
+        let input = midi_in
+            .connect(
+                &port,
+                CLIENT_NAME,
+                move |_timestamp, message, tx: &mut SyncSender<Vec<u8>>| {
+                    if let Err(TrySendError::Full(_)) = tx.try_send(message.to_vec()) {}
+                },
+                tx,
+            )
+            .map_err(|e| MidiError::Connect(e.kind().to_string()))?;
+        let output = apc_model.and_then(|model| open_output(&port_name, model));
+        Ok(Controller {
+            model: apc_model.unwrap_or(ApcModel::Mk1),
+            is_apc: apc_model.is_some(),
+            port_name,
             learn: MidiLearn::default(),
             _input: Some(input),
             output,
@@ -131,6 +179,7 @@ impl Controller {
         midi_in.ignore(Ignore::All);
         let ports = midi_in.ports();
         let port = ports.first().ok_or(MidiError::NoApcMini)?;
+        let port_name = midi_in.port_name(port).unwrap_or_else(|_| "MIDI".to_string());
         let (tx, rx) = sync_channel(QUEUE);
         let input = midi_in
             .connect(
@@ -145,6 +194,7 @@ impl Controller {
         Ok(Controller {
             model: ApcModel::Mk1,
             is_apc: false,
+            port_name,
             learn: MidiLearn::default(),
             _input: Some(input),
             output: None,
@@ -160,6 +210,22 @@ impl Controller {
     /// True when the open port is an Akai APC mini (supports built-in grid map & pad LEDs).
     pub fn is_apc(&self) -> bool {
         self.is_apc
+    }
+
+    /// The OS port name this controller is connected to.
+    pub fn port_name(&self) -> &str {
+        &self.port_name
+    }
+
+    /// Checks whether this controller's MIDI input port is still enumerated by the OS
+    /// (used to detect USB unplug/replug without blocking).
+    pub fn is_port_present(&self) -> bool {
+        if self.port_name.is_empty() {
+            return true;
+        }
+        port_names()
+            .map(|names| names.iter().any(|n| n == &self.port_name))
+            .unwrap_or(false)
     }
 
     /// Every control event received since the last call.
@@ -323,6 +389,7 @@ mod tests {
         Controller {
             model: ApcModel::Mk1,
             is_apc: true,
+            port_name: String::new(),
             learn: MidiLearn::default(),
             _input: None,
             output: None,

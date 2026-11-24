@@ -1,75 +1,165 @@
-//! Built-in audio song player & Up-Next queue (`.mp3` / `.wav`).
+//! Built-in audio Song Player & Up-Next Queue (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`).
 //!
-//! Decodes audio files via [`mosh_analysis::offline::read_audio`] on a background thread,
-//! streams stereo PCM to the Windows default audio device via `winmm.dll` (`waveOut*`), and
-//! pushes lockstep 256-frame [`mosh_core::AudioBlock`] chunks into `AppCore`'s [`crate::core::InputMux`]
-//! so visuals react in exact sync with what the user hears.
+//! Plays loaded songs straight to the default Windows audio output via `winmm::waveOut` (with a
+//! real-time volume control) while streaming matching 256-frame `AudioBlock` chunks into the
+//! visual analyzer at full scale so muting speakers never kills the visuals.
+//!
+//! Memory strategy:
+//! - Standard songs (compressed size <= 20 MB and duration <= 10 min) decode into compact stereo
+//!   `i16` PCM (half the RAM of `f32`, instant scrub + 128-bin waveform preview).
+//! - Long tracks / DJ mixes stream directly from disk via Symphonia with constant ~4 MB RAM and
+//!   support seeking via `FormatReader::seek`.
 
 use std::collections::VecDeque;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mosh_core::AudioBlock;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 use crate::core::AudioSource;
 
-/// Analysis block cadence (matches `mosh_analysis::offline::BLOCK_FRAMES`).
-const ANALYSIS_BLOCK: usize = 256;
-/// Audio output buffer size in stereo frames (~23 ms at 44.1 kHz).
-const OUT_CHUNK: usize = 1024;
-/// Maximum queued analysis blocks between playback thread and render thread.
-const BLOCK_QUEUE: usize = 64;
+/// Audio file extensions supported by the built-in Song Player.
+pub const SUPPORTED_AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac"];
 
-/// Snapshot of the built-in song player & queue sent to the UI.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// True if `path` has a supported audio extension.
+pub fn is_supported_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|ext| SUPPORTED_AUDIO_EXTS.contains(&ext.as_str()))
+}
+
+/// Frames per analysis block pushed into `mosh-analysis` (matches `mosh-capture` / `mosh-tap`).
+const ANALYSIS_BLOCK: usize = 256;
+/// Frames per `waveOut` playback chunk (~21 ms at 48 kHz: tight latency, smooth buffering).
+const OUT_CHUNK: usize = 1024;
+/// Maximum queued analysis blocks waiting for the render thread.
+const BLOCK_QUEUE: usize = 64;
+/// Number of waveform peak bins rendered on the scrub bar.
+pub const WAVEFORM_BINS: usize = 96;
+/// Tracks longer than this threshold (in seconds) stream from disk instead of buffering in RAM.
+const STREAMING_THRESHOLD_S: f64 = 600.0;
+/// Files larger than this byte size stream from disk unless duration metadata says otherwise.
+const STREAMING_THRESHOLD_BYTES: u64 = 24 * 1024 * 1024;
+
+/// Snapshot of the built-in song player & queue mirrored to the control window UI.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SongState {
-    /// Currently loaded song display name (empty when no song is loaded).
     pub current: Option<String>,
-    /// True while a song is actively playing.
     pub playing: bool,
-    /// True while a song file is decoding on a background thread.
     pub loading: bool,
-    /// Current playback position in seconds.
+    pub streaming: bool,
     pub position_s: f64,
-    /// Total duration of the current song in seconds.
     pub duration_s: f64,
-    /// BPM locked from a sibling Ableton `.asd` warp analysis file, if present.
+    pub volume: f32,
+    /// Optional Ableton `.asd` BPM locked from a sibling `.asd` file.
     pub asd_bpm: Option<f32>,
-    /// Number of Ableton `.asd` warp markers active for the current track.
+    /// Number of warp markers read from the sibling `.asd` file.
     pub asd_markers: usize,
-    /// Display names of upcoming songs in the Up-Next queue.
+    /// Downsampled peak amplitude envelope (`0.0..=1.0`) for the waveform scrub bar.
+    pub peaks: Vec<f32>,
     pub queue: Vec<String>,
 }
 
-/// Decoded stereo audio track held in memory (`frames[i] = [L, R]`).
+impl Default for SongState {
+    fn default() -> Self {
+        SongState {
+            current: None,
+            playing: false,
+            loading: false,
+            streaming: false,
+            position_s: 0.0,
+            duration_s: 0.0,
+            volume: 1.0,
+            asd_bpm: None,
+            asd_markers: 0,
+            peaks: Vec::new(),
+            queue: Vec::new(),
+        }
+    }
+}
+
+/// Either compact stereo 16-bit PCM in memory or a streaming disk track for long DJ mixes.
+#[derive(Clone)]
+pub enum TrackStorage {
+    InMemory(Arc<Vec<[i16; 2]>>),
+    Streaming { total_frames: usize },
+}
+
+/// Loaded audio track metadata + PCM storage (or streaming handle).
 #[derive(Clone)]
 pub struct DecodedTrack {
     pub name: String,
     pub path: PathBuf,
     pub sample_rate: u32,
-    pub frames: Arc<Vec<[f32; 2]>>,
+    pub storage: TrackStorage,
+    pub peaks: Vec<f32>,
     /// Optional Ableton `.asd` warp grid found beside this audio file.
     pub asd: Option<mosh_als::AsdInfo>,
 }
 
 impl DecodedTrack {
+    pub fn total_frames(&self) -> usize {
+        match &self.storage {
+            TrackStorage::InMemory(frames) => frames.len(),
+            TrackStorage::Streaming { total_frames } => *total_frames,
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        matches!(self.storage, TrackStorage::Streaming { .. })
+    }
+
     pub fn duration_s(&self) -> f64 {
         if self.sample_rate == 0 {
             0.0
         } else {
-            self.frames.len() as f64 / f64::from(self.sample_rate)
+            self.total_frames() as f64 / f64::from(self.sample_rate)
         }
     }
 
-    /// Decode an `.mp3` or `.wav` file into interleaved stereo `f32` frames, automatically
-    /// loading a sibling Ableton `.asd` warp-analysis sidecar if one exists beside the file.
+    /// Load an `.mp3`, `.wav`, `.flac`, `.ogg`, or `.m4a` file. Short/medium tracks decode into
+    /// compact stereo `i16` PCM with a 96-bin peak waveform; long mixes stream from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let name = display_name(&path);
+        let asd = mosh_als::find_companion_asd(&path)
+            .and_then(|p| mosh_als::read_asd(&p).ok())
+            .filter(|info| info.bpm.is_some() || !info.warp_markers.is_empty());
+
+        // Probe metadata first so very long DJ sets stream cleanly without a multi-GB RAM spike.
+        if let Ok(meta) = probe_audio_metadata(&path) {
+            let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let dur_s = meta.total_frames as f64 / f64::from(meta.sample_rate.max(1));
+            if meta.total_frames > 0
+                && (dur_s > STREAMING_THRESHOLD_S || file_bytes > STREAMING_THRESHOLD_BYTES)
+            {
+                return Ok(DecodedTrack {
+                    name,
+                    path,
+                    sample_rate: meta.sample_rate.max(8_000),
+                    storage: TrackStorage::Streaming {
+                        total_frames: meta.total_frames,
+                    },
+                    peaks: Vec::new(),
+                    asd,
+                });
+            }
+        }
+
         let (samples, sample_rate, channels) =
             mosh_analysis::offline::read_audio(&path).map_err(|e| e.to_string())?;
         let ch = usize::from(channels.max(1));
@@ -79,19 +169,84 @@ impl DecodedTrack {
             let base = i * ch;
             let l = samples[base];
             let r = if ch >= 2 { samples[base + 1] } else { l };
-            frames.push([l, r]);
+            frames.push([
+                (l.clamp(-1.0, 1.0) * 32_767.0).round() as i16,
+                (r.clamp(-1.0, 1.0) * 32_767.0).round() as i16,
+            ]);
         }
-        let asd = mosh_als::find_companion_asd(&path)
-            .and_then(|p| mosh_als::read_asd(&p).ok())
-            .filter(|info| info.bpm.is_some() || !info.warp_markers.is_empty());
+        let peaks = compute_peaks_i16(&frames, WAVEFORM_BINS);
         Ok(DecodedTrack {
             name,
             path,
             sample_rate: sample_rate.max(8_000),
-            frames: Arc::new(frames),
+            storage: TrackStorage::InMemory(Arc::new(frames)),
+            peaks,
             asd,
         })
     }
+}
+
+struct AudioMeta {
+    sample_rate: u32,
+    total_frames: usize,
+}
+
+fn probe_audio_metadata(path: &Path) -> Result<AudioMeta, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let track = probed
+        .format
+        .default_track()
+        .ok_or_else(|| "no audio track".to_string())?;
+    let sr = track.codec_params.sample_rate.unwrap_or(0);
+    let n_frames = track.codec_params.n_frames.unwrap_or(0) as usize;
+    Ok(AudioMeta {
+        sample_rate: sr,
+        total_frames: n_frames,
+    })
+}
+
+/// Compute `bins` downsampled peak amplitudes (`0.0..=1.0`) from stereo `i16` PCM.
+pub fn compute_peaks_i16(frames: &[[i16; 2]], bins: usize) -> Vec<f32> {
+    if frames.is_empty() || bins == 0 {
+        return Vec::new();
+    }
+    let mut peaks = vec![0.0f32; bins];
+    let n = frames.len();
+    for (b, slot) in peaks.iter_mut().enumerate() {
+        let start = (b * n) / bins;
+        let end = (((b + 1) * n) / bins).max(start + 1).min(n);
+        let step = ((end - start) / 64).max(1);
+        let mut max_amp = 0i32;
+        let mut idx = start;
+        while idx < end {
+            let [l, r] = frames[idx];
+            max_amp = max_amp.max(i32::from(l).abs()).max(i32::from(r).abs());
+            idx += step;
+        }
+        *slot = (max_amp as f32 / 32_767.0).clamp(0.0, 1.0);
+    }
+    // Normalise mildly so quiet masters still show a clear silhouette.
+    let peak_max = peaks.iter().copied().fold(0.0f32, f32::max);
+    if peak_max > 0.05 && peak_max < 0.85 {
+        let scale = 0.9 / peak_max;
+        for p in &mut peaks {
+            *p = (*p * scale).min(1.0);
+        }
+    }
+    peaks
 }
 
 /// Clean short display title for an audio file path.
@@ -110,17 +265,28 @@ struct PlaybackControl {
     finished: AtomicBool,
     frame_pos: AtomicUsize,
     seek_target: AtomicU64, // u64::MAX = no pending seek, else target frame index
+    volume_bits: AtomicU32,
 }
 
 impl PlaybackControl {
-    fn new() -> Self {
+    fn new(volume: f32) -> Self {
         PlaybackControl {
             playing: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             frame_pos: AtomicUsize::new(0),
             seek_target: AtomicU64::new(u64::MAX),
+            volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
         }
+    }
+
+    fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    fn set_volume(&self, v: f32) {
+        self.volume_bits
+            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -133,16 +299,24 @@ struct ActivePlayback {
 }
 
 impl ActivePlayback {
-    fn start(track: DecodedTrack) -> Self {
-        let ctl = Arc::new(PlaybackControl::new());
+    fn start(track: DecodedTrack, volume: f32) -> Self {
+        let ctl = Arc::new(PlaybackControl::new(volume));
         let (tx, rx) = sync_channel::<AudioBlock>(BLOCK_QUEUE);
         let t_ctl = Arc::clone(&ctl);
-        let t_frames = Arc::clone(&track.frames);
         let sample_rate = track.sample_rate;
         let t_asd = track.asd.clone();
+        let storage = track.storage.clone();
+        let path = track.path.clone();
         let thread = std::thread::Builder::new()
             .name("mosh-song-audio".into())
-            .spawn(move || playback_loop(t_frames, sample_rate, t_asd, t_ctl, tx))
+            .spawn(move || match storage {
+                TrackStorage::InMemory(frames) => {
+                    playback_loop_memory(frames, sample_rate, t_asd, t_ctl, tx)
+                }
+                TrackStorage::Streaming { total_frames } => {
+                    playback_loop_streaming(path, sample_rate, total_frames, t_asd, t_ctl, tx)
+                }
+            })
             .ok();
         ActivePlayback {
             track,
@@ -169,9 +343,14 @@ impl ActivePlayback {
         self.ctl.playing.store(play, Ordering::Relaxed);
     }
 
+    fn set_volume(&self, volume: f32) {
+        self.ctl.set_volume(volume);
+    }
+
     fn seek_s(&self, seconds: f64) {
-        let max_frame = self.track.frames.len().saturating_sub(1);
-        let target = ((seconds.max(0.0) * f64::from(self.track.sample_rate)) as usize).min(max_frame);
+        let max_frame = self.track.total_frames().saturating_sub(1);
+        let target =
+            ((seconds.max(0.0) * f64::from(self.track.sample_rate)) as usize).min(max_frame);
         self.ctl.finished.store(false, Ordering::Relaxed);
         self.ctl.seek_target.store(target as u64, Ordering::Release);
     }
@@ -192,20 +371,17 @@ enum LoadResult {
     Failed { seq: u64, name: String, error: String },
 }
 
-/// Manages the currently playing song, background decoding, and the Up-Next song queue.
+/// Manages the currently playing song, background decoding, volume, and the Up-Next song queue.
 pub struct SongDeck {
     active: Option<ActivePlayback>,
     queue: VecDeque<PathBuf>,
     loading: usize,
-    /// Monotonic generation incremented on eject / explicit play_now so stale decodes are ignored.
     decode_gen: u64,
+    volume: f32,
     load_tx: SyncSender<LoadResult>,
     load_rx: Receiver<LoadResult>,
-    /// Incremented whenever the active song changes so `AppCore` can fire `SONG_START`.
     song_changes: u64,
-    /// Shared analysis receiver drained by [`SongAudioSource`].
     shared_blocks: Arc<Mutex<VecDeque<AudioBlock>>>,
-    /// True while a song is actively loaded (even if paused, unless ejected).
     loaded_flag: Arc<AtomicBool>,
 }
 
@@ -223,6 +399,7 @@ impl SongDeck {
             queue: VecDeque::new(),
             loading: 0,
             decode_gen: 0,
+            volume: 1.0,
             load_tx,
             load_rx,
             song_changes: 0,
@@ -237,6 +414,18 @@ impl SongDeck {
             blocks: Arc::clone(&self.shared_blocks),
             loaded: Arc::clone(&self.loaded_flag),
         }
+    }
+
+    /// Set speaker playback volume (`0.0..=1.0`). Does not attenuate visual analysis.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(active) = self.active.as_ref() {
+            active.set_volume(self.volume);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
     }
 
     /// Add `path` to the deck: plays immediately if nothing is loaded (or `force_play_now` is true),
@@ -296,7 +485,6 @@ impl SongDeck {
     }
 
     /// Eject the current song and return audio input to Ableton Live / System Loopback.
-    /// Also invalidates any in-flight background decode so it cannot resurrect after Eject.
     pub fn eject(&mut self) {
         self.decode_gen = self.decode_gen.wrapping_add(1);
         self.active = None;
@@ -337,8 +525,9 @@ impl SongDeck {
                             .and_then(|a| a.bpm)
                             .map(|b| format!(", ASD {b:.1} BPM"))
                             .unwrap_or_default();
+                        let mode_note = if track.is_streaming() { ", streaming" } else { "" };
                         let msg = format!(
-                            "playing song: {} ({:.0}s, {} Hz{asd_note})",
+                            "playing song: {} ({:.0}s, {} Hz{mode_note}{asd_note})",
                             track.name,
                             track.duration_s(),
                             track.sample_rate
@@ -356,7 +545,6 @@ impl SongDeck {
             }
         }
 
-        // Forward audio blocks from active playback thread into the shared AudioSource queue.
         if let Some(active) = self.active.as_mut() {
             if let Ok(mut out) = self.shared_blocks.lock() {
                 while let Ok(block) = active.rx.try_recv() {
@@ -372,7 +560,6 @@ impl SongDeck {
                     self.start_decode(next_path, true);
                     notes.push(format!("advancing queue -> {next_name}"));
                 } else {
-                    // Loop smoothly when no further songs are queued.
                     active.seek_s(0.0);
                     active.set_playing(true);
                 }
@@ -388,20 +575,26 @@ impl SongDeck {
                 current: Some(active.track.name.clone()),
                 playing: active.is_playing(),
                 loading: self.loading > 0,
+                streaming: active.track.is_streaming(),
                 position_s: active.position_s(),
                 duration_s: active.track.duration_s(),
+                volume: self.volume,
                 asd_bpm: active.track.asd.as_ref().and_then(|a| a.bpm),
                 asd_markers: active.track.asd.as_ref().map_or(0, |a| a.warp_markers.len()),
+                peaks: active.track.peaks.clone(),
                 queue,
             },
             None => SongState {
                 current: None,
                 playing: false,
                 loading: self.loading > 0,
+                streaming: false,
                 position_s: 0.0,
                 duration_s: 0.0,
+                volume: self.volume,
                 asd_bpm: None,
                 asd_markers: 0,
+                peaks: Vec::new(),
                 queue,
             },
         }
@@ -412,7 +605,7 @@ impl SongDeck {
         if let Ok(mut q) = self.shared_blocks.lock() {
             q.clear();
         }
-        self.active = Some(ActivePlayback::start(track));
+        self.active = Some(ActivePlayback::start(track, self.volume));
         self.loaded_flag.store(true, Ordering::Release);
         self.song_changes = self.song_changes.wrapping_add(1);
     }
@@ -459,10 +652,39 @@ impl AudioSource for SongAudioSource {
     }
 }
 
-/// Playback worker: streams stereo 16-bit PCM to Windows `waveOut` (when available) while pacing
-/// 256-frame `AudioBlock` chunks to the analyzer in exact real time.
-fn playback_loop(
-    frames: Arc<Vec<[f32; 2]>>,
+fn push_analysis_blocks(
+    slice: &[[i16; 2]],
+    cursor: usize,
+    sample_rate: u32,
+    asd: Option<&mosh_als::AsdInfo>,
+    tx: &SyncSender<AudioBlock>,
+) {
+    let mut block_offset = 0usize;
+    for block_slice in slice.chunks(ANALYSIS_BLOCK) {
+        let mut samples = Vec::with_capacity(block_slice.len() * 2);
+        for &[l, r] in block_slice {
+            samples.push(f32::from(l) / 32_768.0);
+            samples.push(f32::from(r) / 32_768.0);
+        }
+        let frame_idx = cursor + block_offset;
+        let time_s = frame_idx as f64 / f64::from(sample_rate);
+        let transport = asd.and_then(|info| info.transport_at(time_s, frame_idx as u64, true));
+        let block = AudioBlock {
+            sample_rate,
+            channels: 2,
+            samples,
+            transport,
+        };
+        block_offset += block_slice.len();
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(block) {
+            break;
+        }
+    }
+}
+
+/// Playback worker for compact in-memory stereo `i16` tracks.
+fn playback_loop_memory(
+    frames: Arc<Vec<[i16; 2]>>,
     sample_rate: u32,
     asd: Option<mosh_als::AsdInfo>,
     ctl: Arc<PlaybackControl>,
@@ -497,7 +719,6 @@ fn playback_loop(
         if !ctl.playing.load(Ordering::Relaxed) {
             if was_playing {
                 was_playing = false;
-                // Flush queued speaker audio immediately so Pause is instant instead of trailing.
                 #[cfg(windows)]
                 if let Some(w) = wave.as_mut() {
                     w.reset();
@@ -529,43 +750,196 @@ fn playback_loop(
 
         let end = (cursor + OUT_CHUNK).min(total);
         let slice = &frames[cursor..end];
+        let vol = ctl.volume();
 
-        // 1. Write stereo 16-bit PCM to speakers via Windows waveOut.
         #[cfg(windows)]
         if let Some(w) = wave.as_mut() {
-            w.write_f32_stereo(slice);
+            w.write_i16_stereo(slice, vol);
         }
 
-        // 2. Push matching 256-frame interleaved stereo AudioBlocks into the analyzer,
-        // attaching exact Ableton `.asd` warp-grid transport when available.
-        let mut block_offset = 0usize;
-        for block_slice in slice.chunks(ANALYSIS_BLOCK) {
-            let mut samples = Vec::with_capacity(block_slice.len() * 2);
-            for &[l, r] in block_slice {
-                samples.push(l);
-                samples.push(r);
-            }
-            let frame_idx = cursor + block_offset;
-            let time_s = frame_idx as f64 / f64::from(sample_rate);
-            let transport = asd
-                .as_ref()
-                .and_then(|info| info.transport_at(time_s, frame_idx as u64, true));
-            let block = AudioBlock {
-                sample_rate,
-                channels: 2,
-                samples,
-                transport,
-            };
-            block_offset += block_slice.len();
-            if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(block) {
-                break;
-            }
-        }
+        push_analysis_blocks(slice, cursor, sample_rate, asd.as_ref(), &tx);
 
         cursor = end;
         ctl.frame_pos.store(cursor, Ordering::Relaxed);
 
-        // Pace output smoothly in real time (waveOut's 4-slot ring provides additional backpressure).
+        next_wall += chunk_dur;
+        let now = Instant::now();
+        if next_wall > now {
+            std::thread::sleep((next_wall - now).min(Duration::from_millis(25)));
+        } else if now.saturating_duration_since(next_wall) > Duration::from_millis(120) {
+            next_wall = now;
+        }
+    }
+}
+
+/// Low-RAM streaming playback worker for long audio files / DJ mixes (> 10 min or > 24 MB).
+fn playback_loop_streaming(
+    path: PathBuf,
+    sample_rate: u32,
+    total_frames: usize,
+    asd: Option<mosh_als::AsdInfo>,
+    ctl: Arc<PlaybackControl>,
+    tx: SyncSender<AudioBlock>,
+) {
+    let Ok(file) = std::fs::File::open(&path) else {
+        ctl.finished.store(true, Ordering::Release);
+        return;
+    };
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let Ok(probed) = symphonia::default::get_probe().format(
+        &hint,
+        stream,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) else {
+        ctl.finished.store(true, Ordering::Release);
+        return;
+    };
+    let mut format = probed.format;
+    let Some(track) = format.default_track() else {
+        ctl.finished.store(true, Ordering::Release);
+        return;
+    };
+    let track_id = track.id;
+    let params = track.codec_params.clone();
+    let Ok(mut decoder) = symphonia::default::get_codecs().make(&params, &DecoderOptions::default())
+    else {
+        ctl.finished.store(true, Ordering::Release);
+        return;
+    };
+
+    #[cfg(windows)]
+    let mut wave = win_wave::WaveOut::open(sample_rate).ok();
+
+    let mut pending: VecDeque<[i16; 2]> = VecDeque::with_capacity(OUT_CHUNK * 4);
+    let mut chunk_buf: Vec<[i16; 2]> = Vec::with_capacity(OUT_CHUNK);
+    let mut sbuf: Option<SampleBuffer<f32>> = None;
+    let mut cursor: usize = 0;
+    let mut eof = false;
+    let mut was_playing = true;
+    let mut next_wall = Instant::now();
+    let chunk_dur = Duration::from_secs_f64(OUT_CHUNK as f64 / f64::from(sample_rate.max(1)));
+
+    while !ctl.stop.load(Ordering::Acquire) {
+        let seek = ctl.seek_target.swap(u64::MAX, Ordering::AcqRel);
+        if seek != u64::MAX {
+            let target_frame = (seek as usize).min(total_frames.saturating_sub(1));
+            let target_s = target_frame as f64 / f64::from(sample_rate.max(1));
+            let time = Time::new(target_s.floor() as u64, target_s.fract());
+            if format
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time,
+                        track_id: Some(track_id),
+                    },
+                )
+                .is_ok()
+            {
+                decoder.reset();
+                pending.clear();
+                cursor = target_frame;
+                eof = false;
+                ctl.frame_pos.store(cursor, Ordering::Relaxed);
+                #[cfg(windows)]
+                if let Some(w) = wave.as_mut() {
+                    w.reset();
+                }
+                next_wall = Instant::now();
+            }
+        }
+
+        if !ctl.playing.load(Ordering::Relaxed) {
+            if was_playing {
+                was_playing = false;
+                #[cfg(windows)]
+                if let Some(w) = wave.as_mut() {
+                    w.reset();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            next_wall = Instant::now();
+            continue;
+        }
+        was_playing = true;
+
+        // Decode packets on demand until we have at least OUT_CHUNK frames ready.
+        while pending.len() < OUT_CHUNK && !eof {
+            match format.next_packet() {
+                Ok(packet) => {
+                    if packet.track_id() != track_id {
+                        continue;
+                    }
+                    match decoder.decode(&packet) {
+                        Ok(decoded) => {
+                            let spec = *decoded.spec();
+                            let n_frames = decoded.frames();
+                            let ch = spec.channels.count().max(1);
+                            if sbuf.as_ref().is_none_or(|b| b.capacity() < n_frames) {
+                                sbuf = Some(SampleBuffer::<f32>::new(n_frames as u64, spec));
+                            }
+                            if let Some(buf) = sbuf.as_mut() {
+                                buf.copy_interleaved_ref(decoded);
+                                let samples = buf.samples();
+                                for i in 0..n_frames {
+                                    let base = i * ch;
+                                    let l = samples[base];
+                                    let r = if ch >= 2 { samples[base + 1] } else { l };
+                                    pending.push_back([
+                                        (l.clamp(-1.0, 1.0) * 32_767.0).round() as i16,
+                                        (r.clamp(-1.0, 1.0) * 32_767.0).round() as i16,
+                                    ]);
+                                }
+                            }
+                        }
+                        Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                    }
+                }
+                Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    eof = true;
+                    break;
+                }
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+
+        if pending.is_empty() {
+            ctl.finished.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(12));
+            next_wall = Instant::now();
+            continue;
+        }
+
+        chunk_buf.clear();
+        let take = pending.len().min(OUT_CHUNK);
+        for _ in 0..take {
+            if let Some(frame) = pending.pop_front() {
+                chunk_buf.push(frame);
+            }
+        }
+
+        let vol = ctl.volume();
+        #[cfg(windows)]
+        if let Some(w) = wave.as_mut() {
+            w.write_i16_stereo(&chunk_buf, vol);
+        }
+
+        push_analysis_blocks(&chunk_buf, cursor, sample_rate, asd.as_ref(), &tx);
+
+        cursor = cursor.saturating_add(chunk_buf.len());
+        ctl.frame_pos.store(cursor, Ordering::Relaxed);
+
         next_wall += chunk_dur;
         let now = Instant::now();
         if next_wall > now {
@@ -682,13 +1056,12 @@ mod win_wave {
             })
         }
 
-        pub(super) fn write_f32_stereo(&mut self, frames: &[[f32; 2]]) {
+        pub(super) fn write_i16_stereo(&mut self, frames: &[[i16; 2]], volume: f32) {
             let idx = self.next_slot;
             self.next_slot = (self.next_slot + 1) % self.slots.len();
             let slot = &mut self.slots[idx];
 
             if slot.in_flight {
-                // Wait briefly until the audio driver finishes consuming this ring buffer slot.
                 let mut waited = 0u32;
                 while (unsafe { ptr::read_volatile(&slot.hdr.flags) } & WHDR_DONE) == 0
                     && waited < 40
@@ -708,9 +1081,17 @@ mod win_wave {
 
             slot.pcm.clear();
             slot.pcm.reserve(frames.len() * 2);
-            for &[l, r] in frames {
-                slot.pcm.push((l.clamp(-1.0, 1.0) * 32767.0).round() as i16);
-                slot.pcm.push((r.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            let vol = volume.clamp(0.0, 1.0);
+            if (vol - 1.0).abs() < 1e-4 {
+                for &[l, r] in frames {
+                    slot.pcm.push(l);
+                    slot.pcm.push(r);
+                }
+            } else {
+                for &[l, r] in frames {
+                    slot.pcm.push((f32::from(l) * vol).round() as i16);
+                    slot.pcm.push((f32::from(r) * vol).round() as i16);
+                }
             }
 
             slot.hdr.data = slot.pcm.as_mut_ptr().cast::<u8>();
@@ -780,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_wav_and_manages_queue() {
+    fn decodes_wav_peaks_volume_and_queue() {
         let dir = std::env::temp_dir().join("ilana_song_test");
         let _ = std::fs::create_dir_all(&dir);
         let p1 = dir.join("Midnight Drive.wav");
@@ -791,16 +1172,20 @@ mod tests {
         let track = DecodedTrack::load(&p1).expect("load wav");
         assert_eq!(track.name, "Midnight Drive");
         assert_eq!(track.sample_rate, 44_100);
-        assert_eq!(track.frames.len(), 2048);
+        assert_eq!(track.total_frames(), 2048);
+        assert_eq!(track.peaks.len(), WAVEFORM_BINS);
+        assert!(track.peaks.iter().any(|&p| p > 0.2));
 
         let mut deck = SongDeck::new();
+        deck.set_volume(0.65);
+        assert!((deck.volume() - 0.65).abs() < 1e-4);
+
         let _ = deck.enqueue(p1.clone(), true);
         let _ = deck.enqueue(p2.clone(), false);
         assert_eq!(deck.state().queue, vec!["Solar Pulse".to_string()]);
         deck.remove_queued(0);
         assert!(deck.state().queue.is_empty());
 
-        // Ejecting while a decode is in flight increments decode_gen so stale decodes are ignored.
         deck.eject();
         std::thread::sleep(Duration::from_millis(80));
         let _ = deck.poll();
@@ -808,5 +1193,15 @@ mod tests {
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn recognizes_extended_audio_formats() {
+        assert!(is_supported_audio(Path::new("track.mp3")));
+        assert!(is_supported_audio(Path::new("track.WAV")));
+        assert!(is_supported_audio(Path::new("track.flac")));
+        assert!(is_supported_audio(Path::new("track.ogg")));
+        assert!(is_supported_audio(Path::new("track.m4a")));
+        assert!(!is_supported_audio(Path::new("video.mp4")));
     }
 }

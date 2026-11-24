@@ -49,7 +49,7 @@ mod mov;
 pub mod record;
 mod win;
 
-pub use record::{RecordStats, VideoRecorder};
+pub use record::{RecordConfig, RecordStats, VideoRecorder};
 
 /// A decoded frame. Exactly one of the two payloads holds the picture:
 ///
@@ -277,16 +277,17 @@ impl VideoSource {
     /// `None` only when the clip cannot produce a frame at all; the reason is in
     /// [`VideoSource::last_error`].
     pub fn frame_at(&mut self, t_s: f64) -> Option<&VideoFrame> {
+        self.frame_at_ex(t_s, false)
+    }
+
+    /// Like [`Self::frame_at`], with optional ping-pong (forward then backward) looping.
+    pub fn frame_at_ex(&mut self, t_s: f64, ping_pong: bool) -> Option<&VideoFrame> {
         let duration = self.info.duration_s;
         if !duration.is_finite() || duration <= 0.0 {
             return None;
         }
         let frame_dt = self.frame_dt();
-
-        let mut t = if t_s.is_finite() { t_s % duration } else { 0.0 };
-        if t < 0.0 {
-            t += duration;
-        }
+        let t = map_loop_time(t_s, duration, ping_pong);
 
         let seek = match self.cur_pts_s {
             None => true,
@@ -352,6 +353,44 @@ impl VideoSource {
     }
 }
 
+/// Maps an unbounded playback time `t_s` into `[0, duration_s)` with either standard forward
+/// looping (`ping_pong = false`) or triangle-wave ping-pong looping (`ping_pong = true`).
+pub fn map_loop_time(t_s: f64, duration_s: f64, ping_pong: bool) -> f64 {
+    if !t_s.is_finite() || !duration_s.is_finite() || duration_s <= 0.0 {
+        return 0.0;
+    }
+    if !ping_pong {
+        let mut t = t_s % duration_s;
+        if t < 0.0 {
+            t += duration_s;
+        }
+        return t;
+    }
+    let period = duration_s * 2.0;
+    let mut phase = t_s % period;
+    if phase < 0.0 {
+        phase += period;
+    }
+    if phase <= duration_s {
+        phase.min(duration_s - 1e-6).max(0.0)
+    } else {
+        (period - phase).min(duration_s - 1e-6).max(0.0)
+    }
+}
+
 fn frame_len(w: u32, h: u32) -> usize {
     (w as usize).saturating_mul(h as usize).saturating_mul(4)
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::map_loop_time;
+
+    #[test]
+    fn ping_pong_folds_back_smoothly() {
+        assert!((map_loop_time(0.5, 2.0, true) - 0.5).abs() < 1e-5);
+        assert!((map_loop_time(2.5, 2.0, true) - 1.5).abs() < 1e-5);
+        assert!((map_loop_time(3.9, 2.0, true) - 0.1).abs() < 1e-5);
+        assert!((map_loop_time(4.5, 2.0, true) - 0.5).abs() < 1e-5);
+    }
 }
