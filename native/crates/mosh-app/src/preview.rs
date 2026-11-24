@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 
 use mosh_core::{AnalysisFrame, ClipParams};
 
-/// The preview's width in pixels; its height follows the stage's aspect. The top-right Output
-/// Monitor dock draws it ~256 points wide (448 pixels on a 175% display), so 480x270 stays crisp.
-pub const PREVIEW_WIDTH: u32 = 480;
+/// The preview's width in pixels; its height follows the stage's aspect. 640x360 stays sharp
+/// even when the performer expands the Output Monitor dock wide for big live monitoring.
+pub const PREVIEW_WIDTH: u32 = 640;
 /// The preview's refresh rate: matches the control window's 30 fps ceiling.
 pub const PREVIEW_FPS: u32 = 30;
 /// A thumbnail's size: 16:9, as large as the detail panel draws it on a high-DPI display.
@@ -272,10 +272,10 @@ mod tests {
 
     #[test]
     fn the_preview_keeps_the_stage_aspect() {
-        // 1080p: 480 x 270, exactly 16:9.
-        assert_eq!(preview_size((1920, 1080), PREVIEW_WIDTH), (480, 270));
+        // 1080p: 640 x 360, exactly 16:9.
+        assert_eq!(preview_size((1920, 1080), PREVIEW_WIDTH), (640, 360));
         // The laptop panel is 16:10.
-        assert_eq!(preview_size((2560, 1600), PREVIEW_WIDTH), (480, 300));
+        assert_eq!(preview_size((2560, 1600), PREVIEW_WIDTH), (640, 400));
         // A windowed stage that is smaller than the preview is not enlarged.
         assert_eq!(preview_size((64, 36), PREVIEW_WIDTH), (64, 36));
         // Odd sizes round up to even ones; degenerate sizes still give an image.
@@ -283,10 +283,10 @@ mod tests {
         assert_eq!(preview_size((0, 0), PREVIEW_WIDTH), (16, 16));
         assert_eq!(preview_size((8, 8), PREVIEW_WIDTH), (16, 16));
         // A portrait stage does not make a tower: at most twice as tall as wide.
-        assert_eq!(preview_size((1080, 3840), PREVIEW_WIDTH), (480, 960));
-        // 480 x 270 RGBA at 30 fps.
+        assert_eq!(preview_size((1080, 3840), PREVIEW_WIDTH), (640, 1280));
+        // 640 x 360 RGBA at 30 fps.
         let (width, height) = preview_size((1920, 1080), PREVIEW_WIDTH);
-        assert_eq!(width * height * 4 * PREVIEW_FPS, 15_552_000);
+        assert_eq!(width * height * 4 * PREVIEW_FPS, 27_648_000);
     }
 
     #[test]

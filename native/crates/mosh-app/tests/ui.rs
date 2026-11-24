@@ -1285,11 +1285,12 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 10] = [
+    let shots: [Shot; 11] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-big-preview", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280", (1280.0, 800.0), View::Arrangement, true, true, false),
         ("arrangement-1920", (1920.0, 1080.0), View::Arrangement, true, true, false),
@@ -1310,6 +1311,9 @@ fn screenshots() {
         }
         if name.ends_with("-master") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
+        }
+        if name.ends_with("-big-preview") {
+            harness.state.preview_expanded = true;
         }
         harness.state.recent = vec!["C:/shows/spring tour.ron".into(), "C:/shows/demo.ron".into()];
         let preview = synthetic_picture(96, 54, 0x5e_e6_c8_40_90_c0_11);
@@ -1565,6 +1569,17 @@ fn midi_learn_mode_tap_tempo_and_crossfader_ui() {
         "expected ArmMidiLearn(None), got {:?}",
         exit_actions
     );
+
+    // Expanded preview mode widens the Output Monitor dock substantially and stays idle.
+    let norm_w = harness.state.panel_rects[2].expect("monitor rect").width();
+    harness.state.preview_expanded = true;
+    harness.idle(&model);
+    let big_w = harness.state.panel_rects[2].expect("expanded monitor rect").width();
+    assert!(
+        big_w > norm_w + 150.0,
+        "expanded preview should widen monitor dock: norm={norm_w}, big={big_w}"
+    );
+    harness.state.preview_expanded = false;
 
     // Idle silence holds after MIDI Learn + Tap Tempo interactions.
     let mut idle_out = harness.idle(&model);

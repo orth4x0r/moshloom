@@ -420,6 +420,24 @@ fn clip_column(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        } else {
+            // Simulation / media layers without static thumbnails get a clean semantic badge.
+            let label = catalog_entry(&clip.visualizer)
+                .map_or(clip.visualizer.as_str(), |e| e.name)
+                .to_uppercase();
+            ui.painter().rect_filled(
+                picture,
+                3.0,
+                theme::alpha(theme::BG, 0.35),
+            );
+            clipped_text(
+                ui.painter(),
+                picture.shrink2(Vec2::new(4.0, 0.0)),
+                Align2::CENTER_CENTER,
+                &label,
+                theme::small(),
+                theme::ON_ACCENT,
+            );
         }
         ui.painter()
             .rect_stroke(picture, 3.0, theme::line(), StrokeKind::Inside);
@@ -647,8 +665,8 @@ fn params_column(
     let width = ui.available_width();
     let active_layer = state.selected_layer;
 
-    heading(ui, "PARAMETERS   drag track · ~ audio mod · teal band = intensity range");
-    ui.spacing_mut().item_spacing.y = 2.0;
+    heading(ui, "PARAMETERS   drag · Shift=fine · dbl-click=reset · ~ audio mod");
+    ui.spacing_mut().item_spacing.y = 1.5;
 
     let labels = param_labels(&clip.visualizer);
     let two = width >= 620.0;
@@ -658,13 +676,13 @@ fn params_column(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let name_w = 78.0;
-            let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, 18.0), Sense::hover());
+            let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, 16.0), Sense::hover());
             clipped_text(
                 ui.painter(),
                 name,
                 Align2::LEFT_CENTER,
                 labels[index],
-                theme::body(),
+                theme::small(),
                 theme::TEXT,
             );
 
@@ -679,7 +697,7 @@ fn params_column(
             let mod_w = 34.0;
             let range = clip.ranges[slot][index];
             let track_w = (row_width - name_w - mod_w - 2.0 * 40.0 - 20.0).max(48.0);
-            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 18.0), Sense::hover());
+            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 16.0), Sense::hover());
             let dragged_param = param_track(
                 ui,
                 track_rect,
@@ -712,7 +730,8 @@ fn params_column(
 
             // Per-parameter audio modulation routing button (`~` or `LOW`/`MID`/`HI`/`RMS`/`BRT`/`ONS`/`BEAT`).
             let (mod_rect, mod_resp) =
-                ui.allocate_exact_size(Vec2::new(mod_w, 18.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(mod_w, 16.0), Sense::click());
+            let mod_resp = mod_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let mod_on = pm.source != AudioModSource::None;
             ui.painter().rect_filled(
                 mod_rect,
@@ -811,7 +830,7 @@ fn params_column(
             let (mut lo, mut hi) = (range.lo, range.hi);
             let a = ui
                 .add_sized(
-                    Vec2::new(38.0, 18.0),
+                    Vec2::new(38.0, 16.0),
                     egui::DragValue::new(&mut lo)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -820,7 +839,7 @@ fn params_column(
                 .on_hover_text("lowest value at this intensity level");
             let b = ui
                 .add_sized(
-                    Vec2::new(38.0, 18.0),
+                    Vec2::new(38.0, 16.0),
                     egui::DragValue::new(&mut hi)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -890,14 +909,15 @@ fn param_track(
 ) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(format!(
-            "value {:.2}  (range {:.2}..{:.2})",
+            "Value: {:.2}  (intensity range {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset (0.50)",
             value, lo, hi
         ));
     let painter = ui.painter();
     let track = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + 3.0),
-        Pos2::new(rect.right(), rect.bottom() - 3.0),
+        Pos2::new(rect.left(), rect.top() + 2.0),
+        Pos2::new(rect.right(), rect.bottom() - 2.0),
     );
     painter.rect_filled(track, 3.0, theme::SLOT);
 
@@ -912,7 +932,7 @@ fn param_track(
         Pos2::new(to_x(lo_c), track.top() + 1.0),
         Pos2::new(to_x(hi_c).max(to_x(lo_c) + 2.0), track.bottom() - 1.0),
     );
-    painter.rect_filled(band, 2.0, theme::alpha(theme::ACCENT, 0.24));
+    painter.rect_filled(band, 2.0, theme::alpha(theme::ACCENT, 0.22));
     painter.vline(band.left(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
     painter.vline(band.right(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
 
@@ -944,13 +964,47 @@ fn param_track(
         },
     );
 
+    // Subtle live numeric readout on hover/drag so you see exact precision without leaving the track.
+    if response.hovered() || response.dragged() {
+        let readout = format!("{:.2}", value);
+        let align_right = value < 0.68;
+        painter.text(
+            Pos2::new(
+                if align_right {
+                    track.right() - 4.0
+                } else {
+                    track.left() + 4.0
+                },
+                track.center().y,
+            ),
+            if align_right {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            },
+            readout,
+            egui::FontId::proportional(9.5),
+            theme::TEXT,
+        );
+    }
+
     let border = if response.hovered() || response.dragged() {
-        Stroke::new(1.0, theme::ACCENT_DIM)
+        Stroke::new(1.0, theme::ACCENT)
     } else {
         theme::line()
     };
     painter.rect_stroke(track, 3.0, border, StrokeKind::Inside);
 
+    if response.double_clicked() {
+        return Some(0.5);
+    }
+    if response.dragged() && ui.input(|i| i.modifiers.shift) {
+        let dx = response.drag_delta().x;
+        if dx.abs() > 0.05 {
+            return Some((value + (dx / inner_w) * 0.2).clamp(0.0, 1.0));
+        }
+        return None;
+    }
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -1182,6 +1236,7 @@ fn fx_chip(ui: &mut egui::Ui, label: &str, on: bool, is_mosh: bool) -> egui::Res
         .layout_no_wrap(label.to_string(), theme::small(), theme::TEXT);
     let size = Vec2::new(galley.size().x + 12.0, 19.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let (accent, accent_dim) = if is_mosh {
         (theme::AMBER, theme::AMBER_DIM)
     } else {
@@ -2121,15 +2176,23 @@ fn value_bar(
 ) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
-        .on_hover_text(tip);
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+        .on_hover_text(format!("{tip}\nDrag left/right · Double-click to reset"));
     let painter = ui.painter();
     let v = value.clamp(0.0, 1.0);
-    painter.rect_filled(rect, 3.0, theme::BG);
+    painter.rect_filled(rect, 3.0, theme::SLOT);
     let fill_w = (rect.width() * v).round();
     if fill_w > 0.5 {
         let filled = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(filled, 3.0, fill_color);
-        painter.vline(filled.right(), rect.y_range(), Stroke::new(1.5, edge_color));
+        painter.rect_filled(filled, 3.0, theme::alpha(fill_color, 0.72));
+        // Only draw the leading edge indicator when it won't cut through left/right labels.
+        if fill_w < rect.width() - 1.5 {
+            painter.vline(
+                filled.right(),
+                (rect.top() + 2.0)..=(rect.bottom() - 2.0),
+                Stroke::new(1.5, theme::alpha(edge_color, 0.85)),
+            );
+        }
     }
     painter.rect_stroke(
         rect,
@@ -2142,19 +2205,23 @@ fn value_bar(
         StrokeKind::Inside,
     );
     painter.text(
-        Pos2::new(rect.left() + 6.0, rect.center().y),
+        Pos2::new(rect.left() + 7.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         theme::small(),
         theme::TEXT,
     );
     painter.text(
-        Pos2::new(rect.right() - 6.0, rect.center().y),
+        Pos2::new(rect.right() - 7.0, rect.center().y),
         Align2::RIGHT_CENTER,
         format!("{}%", (v * 100.0).round() as u32),
         theme::small(),
-        theme::DIM,
+        theme::TEXT,
     );
+    if response.double_clicked() {
+        let reset = if label == "Layer Opacity" { 1.0 } else { 0.5 };
+        return Some(reset);
+    }
     if (response.dragged() || response.clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -2176,6 +2243,7 @@ fn toggle_button(
 ) -> bool {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
     let fill = if active {
         active_bg

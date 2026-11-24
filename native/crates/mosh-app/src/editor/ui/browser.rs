@@ -11,7 +11,7 @@
 //!   selected clip.
 //! * **Show**: the project file (new, open, save, the recent list) and the Live-set import.
 
-use egui::{Align2, Pos2, Rect, Sense, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
 use mosh_core::EffectKind;
 
 use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
@@ -69,11 +69,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             BrowserTab::Presets => "filter presets",
             BrowserTab::Show => "",
         };
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text(hint_text)
-                .desired_width(f32::INFINITY),
-        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let clear_w = if state.filter.is_empty() { 0.0 } else { 22.0 };
+            let edit_w = (ui.available_width() - clear_w).max(60.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.filter)
+                    .hint_text(hint_text)
+                    .desired_width(edit_w),
+            );
+            if !state.filter.is_empty()
+                && ui
+                    .add_sized(Vec2::new(19.0, 20.0), egui::Button::new("×"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Clear search filter")
+                    .clicked()
+            {
+                state.filter.clear();
+            }
+        });
     }
     ui.spacing_mut().item_spacing.y = 2.0;
     let filter = state.filter.trim().to_lowercase();
@@ -207,10 +221,10 @@ fn draw_fx(
 ) {
     let selected = model.selected_clip();
     if selected.is_none() {
-        hint(ui, "Select a clip first to add or toggle FX devices.");
+        hint(ui, "Drag any FX card onto a Session slot, or select a clip first.");
         ui.add_space(4.0);
     } else {
-        hint(ui, "Click a device to add/remove on selected clip:");
+        hint(ui, "Click to toggle on selected clip · Drag onto any Session slot:");
         ui.add_space(4.0);
     }
     for (kind, name, desc) in FX_CATALOG {
@@ -410,6 +424,7 @@ fn row(
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click_and_drag());
+    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
     let painter = ui.painter();
     if response.hovered() || response.dragged() {
         painter.rect_filled(rect, theme::RADIUS, theme::HOVER);
@@ -542,5 +557,38 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         .clicked()
     {
         out.push(Command::ImportAls { path: als });
+    }
+
+    ui.add_space(theme::GAP * 3.0);
+    let drop_w = ui.available_width();
+    let (drop_rect, _) = ui.allocate_exact_size(Vec2::new(drop_w, 46.0), Sense::hover());
+    ui.painter().rect_filled(drop_rect, theme::RADIUS, theme::SLOT);
+    ui.painter()
+        .rect_stroke(drop_rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
+    ui.painter().text(
+        Pos2::new(drop_rect.center().x, drop_rect.top() + 15.0),
+        Align2::CENTER_CENTER,
+        "Drag & drop files anywhere",
+        theme::small(),
+        theme::TEXT,
+    );
+    ui.painter().text(
+        Pos2::new(drop_rect.center().x, drop_rect.top() + 31.0),
+        Align2::CENTER_CENTER,
+        ".mp4 / .mov · .wgsl · .als · .ron",
+        egui::FontId::proportional(10.0),
+        theme::FAINT,
+    );
+
+    ui.add_space(theme::GAP * 2.0);
+    if ui
+        .button("Reset panel sizes")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Restore Browser, Detail, and Output Monitor to default dimensions")
+        .clicked()
+    {
+        state.saved_panels = None;
+        state.preview_expanded = false;
+        ui.ctx().memory_mut(|m| m.data.clear());
     }
 }

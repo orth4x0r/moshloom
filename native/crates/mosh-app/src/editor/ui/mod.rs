@@ -282,6 +282,8 @@ pub struct EditorUi {
     pub panel_rects: [Option<Rect>; 3],
     /// Restored resizable panel dimensions `[browser_w, detail_h, monitor_w]` from `windows.txt`.
     pub saved_panels: Option<[u32; 3]>,
+    /// Expand the right Output Monitor dock wide (~48% of window) for big live visual previewing.
+    pub preview_expanded: bool,
     /// Ableton-style MIDI Learn mode (`Ctrl+M` or top-bar `MIDI` button).
     pub midi_learn_mode: bool,
     /// The control currently armed and waiting for an incoming MIDI message.
@@ -333,6 +335,7 @@ impl Default for EditorUi {
             header_probe: Vec::new(),
             panel_rects: [None; 3],
             saved_panels: None,
+            preview_expanded: false,
             midi_learn_mode: false,
             midi_armed: None,
             recording: false,
@@ -480,9 +483,14 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     }
     let dock_w = monitor::dock_width(window_w, model.panels().monitor);
     if dock_w > 0.0 {
-        let monitor_max = (window_w * 0.44).clamp(220.0, 520.0);
-        let resp = egui::Panel::right("monitor")
-            .default_size(def_monitor.clamp(220.0, monitor_max))
+        let monitor_max = (window_w * 0.62).clamp(240.0, 820.0);
+        let (panel_id, panel_def) = if state.preview_expanded {
+            ("monitor_expanded", (window_w * 0.48).clamp(420.0, monitor_max))
+        } else {
+            ("monitor", def_monitor.clamp(220.0, monitor_max))
+        };
+        let resp = egui::Panel::right(panel_id)
+            .default_size(panel_def)
             .size_range(220.0..=monitor_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL))
@@ -496,6 +504,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             View::Session => session::draw(ui, state, model, &mut out),
         });
 
+    draw_resize_grips(root, state.panel_rects);
     drag_label(root);
     if let Some(file_name) = state.hovered_file.as_deref() {
         file_drop_overlay(root, file_name);
@@ -808,10 +817,130 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
 
     let browser = button(rect.left() + pad, 72.0);
     if widgets::flat_button(ui, browser, "toggle_browser", "Browser", panels.browser)
-        .on_hover_text("visualizers, FX, presets, the show file (B)")
+        .on_hover_text("toggle left Browser panel (B)")
         .clicked()
     {
         out.push(Command::SetBrowser(!panels.browser));
+    }
+    let mut left_edge = browser.right() + pad;
+    // One-click Undo / Redo / Save controls in the status strip for effortless discoverability.
+    if rect.width() >= 960.0 {
+        let undo_r = button(left_edge, 44.0);
+        let can_undo = model.can_undo();
+        let undo_resp = ui
+            .interact(undo_r, ui.scope_id().with("status_undo"), Sense::click())
+            .on_hover_cursor(if can_undo {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Default
+            })
+            .on_hover_text("Undo last edit (Ctrl+Z)");
+        ui.painter().rect_filled(
+            undo_r,
+            theme::RADIUS,
+            if can_undo && undo_resp.hovered() {
+                theme::HOVER
+            } else {
+                theme::SLOT
+            },
+        );
+        ui.painter().text(
+            undo_r.center(),
+            Align2::CENTER_CENTER,
+            "Undo",
+            theme::small(),
+            if can_undo { theme::TEXT } else { theme::FAINT },
+        );
+        if can_undo && undo_resp.clicked() {
+            out.push(Command::Undo);
+        }
+
+        let redo_r = button(undo_r.right() + 3.0, 44.0);
+        let can_redo = model.can_redo();
+        let redo_resp = ui
+            .interact(redo_r, ui.scope_id().with("status_redo"), Sense::click())
+            .on_hover_cursor(if can_redo {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Default
+            })
+            .on_hover_text("Redo edit (Ctrl+Y)");
+        ui.painter().rect_filled(
+            redo_r,
+            theme::RADIUS,
+            if can_redo && redo_resp.hovered() {
+                theme::HOVER
+            } else {
+                theme::SLOT
+            },
+        );
+        ui.painter().text(
+            redo_r.center(),
+            Align2::CENTER_CENTER,
+            "Redo",
+            theme::small(),
+            if can_redo { theme::TEXT } else { theme::FAINT },
+        );
+        if can_redo && redo_resp.clicked() {
+            out.push(Command::Redo);
+        }
+
+        let save_r = button(redo_r.right() + 4.0, 48.0);
+        let modified = model.modified();
+        let save_resp = ui
+            .interact(save_r, ui.scope_id().with("status_save"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if modified {
+                "Unsaved changes — click or press Ctrl+S to save show"
+            } else {
+                "Save show (Ctrl+S)"
+            });
+        ui.painter().rect_filled(
+            save_r,
+            theme::RADIUS,
+            if modified {
+                if save_resp.hovered() {
+                    theme::AMBER
+                } else {
+                    theme::AMBER_DIM
+                }
+            } else if save_resp.hovered() {
+                theme::HOVER
+            } else {
+                theme::SLOT
+            },
+        );
+        if modified {
+            ui.painter().rect_stroke(
+                save_r,
+                theme::RADIUS,
+                egui::Stroke::new(1.0, theme::AMBER),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            save_r.center(),
+            Align2::CENTER_CENTER,
+            if modified { "Save*" } else { "Save" },
+            theme::small(),
+            if modified && save_resp.hovered() {
+                theme::ON_ACCENT
+            } else if modified {
+                theme::AMBER
+            } else {
+                theme::DIM
+            },
+        );
+        if save_resp.clicked() {
+            if model.path().is_some() {
+                out.push(Command::Save);
+            } else {
+                out.push(Command::SaveProject {
+                    path: state.project_path.clone(),
+                });
+            }
+        }
+        left_edge = save_r.right() + pad;
     }
     let detail = button(rect.right() - pad - 64.0, 64.0);
     if widgets::flat_button(ui, detail, "toggle_detail", "Detail", panels.detail)
@@ -923,15 +1052,17 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         if state.midi_armed.is_some() {
             "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)"
         } else {
-            "MIDI LEARN — click any highlighted control to arm, right-click to clear (Ctrl+M to exit)"
+            "MIDI LEARN — click any purple control to arm, right-click to clear (Ctrl+M to exit)"
         }
+    } else if state.recording {
+        "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
     } else if model.modified() {
-        "edits land on the next bar  -  Ctrl+S saves  -  ? for shortcuts"
+        "Edits land on next bar · Drag Visuals/FX to grid · Drop .mp4/.wgsl anywhere · ? shortcuts"
     } else {
-        "Tab switches view  -  edits land on the next bar  -  ? for shortcuts"
+        "Click play triangle to launch · Drag panel edges to resize · Drop .mp4/.wgsl · ? shortcuts"
     };
     let message = Rect::from_min_max(
-        egui::pos2(browser.right() + pad * 1.5, rect.top()),
+        egui::pos2(left_edge + pad * 0.5, rect.top()),
         egui::pos2(right_edge - pad, rect.bottom()),
     );
     widgets::clipped_text(
@@ -946,6 +1077,46 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             theme::FAINT
         },
     );
+}
+
+/// Subtle visual grip pills along resizable panel edges so users immediately notice panels can be
+/// dragged wider or taller (highlights in accent when the pointer nears the edge).
+fn draw_resize_grips(ui: &mut egui::Ui, rects: [Option<Rect>; 3]) {
+    let ctx = ui.ctx();
+    let pointer = ctx.pointer_hover_pos();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("panel_resize_grips"),
+    ));
+    let pill = |center: egui::Pos2, vertical: bool| {
+        let hot = pointer.is_some_and(|p| {
+            if vertical {
+                (p.x - center.x).abs() <= 7.0 && (p.y - center.y).abs() <= 44.0
+            } else {
+                (p.y - center.y).abs() <= 7.0 && (p.x - center.x).abs() <= 64.0
+            }
+        });
+        let color = if hot {
+            theme::ACCENT
+        } else {
+            theme::alpha(theme::DIM, 0.35)
+        };
+        let size = if vertical {
+            egui::vec2(2.5, 28.0)
+        } else {
+            egui::vec2(36.0, 2.5)
+        };
+        painter.rect_filled(Rect::from_center_size(center, size), 1.5, color);
+    };
+    if let Some(browser) = rects[0] {
+        pill(egui::pos2(browser.right() - 1.0, browser.center().y), true);
+    }
+    if let Some(detail) = rects[1] {
+        pill(egui::pos2(detail.center().x, detail.top() + 1.0), false);
+    }
+    if let Some(monitor) = rects[2] {
+        pill(egui::pos2(monitor.left() + 1.0, monitor.center().y), true);
+    }
 }
 
 /// What is being dragged, next to the pointer.

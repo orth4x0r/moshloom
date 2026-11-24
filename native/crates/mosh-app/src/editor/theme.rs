@@ -15,16 +15,16 @@
 
 use egui::{Color32, FontId, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
-pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x1a, 0x20);
-pub const RAISED: Color32 = Color32::from_rgb(0x21, 0x25, 0x2e);
-pub const HOVER: Color32 = Color32::from_rgb(0x2c, 0x32, 0x3d);
-pub const LINE: Color32 = Color32::from_rgb(0x2e, 0x34, 0x3f);
-pub const SLOT: Color32 = Color32::from_rgb(0x13, 0x15, 0x1a);
+pub const BG: Color32 = Color32::from_rgb(0x0c, 0x0e, 0x13);
+pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1f);
+pub const RAISED: Color32 = Color32::from_rgb(0x1f, 0x24, 0x2e);
+pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3f);
+pub const LINE: Color32 = Color32::from_rgb(0x29, 0x30, 0x3e);
+pub const SLOT: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe9, 0xee);
-pub const DIM: Color32 = Color32::from_rgb(0x9a, 0xa3, 0xb2);
-pub const FAINT: Color32 = Color32::from_rgb(0x66, 0x70, 0x80);
+pub const TEXT: Color32 = Color32::from_rgb(0xea, 0xee, 0xf4);
+pub const DIM: Color32 = Color32::from_rgb(0x9d, 0xa7, 0xb8);
+pub const FAINT: Color32 = Color32::from_rgb(0x69, 0x74, 0x86);
 
 /// "Live": playing, the playhead, lit lamps, the level meter.
 pub const ACCENT: Color32 = Color32::from_rgb(0x5e, 0xe6, 0xc8);

@@ -258,6 +258,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let tap_rect = Rect::from_min_size(Pos2::new(area.right() - 28.0, top - 2.0), Vec2::new(28.0, 14.0));
     let tap_resp = ui
         .interact(tap_rect, ui.scope_id().with("tap_tempo"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Tap tempo (T) — sets manual BPM and resyncs beat phase.\nDouble-click BPM to return to Auto.");
     painter.rect_filled(
         tap_rect,
@@ -287,6 +288,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     let bpm_resp = ui
         .interact(area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
         .on_hover_text(if status.manual_bpm {
             "Manual BPM override active.\nDrag up/down to adjust (40..240 BPM), double-click for Auto."
         } else {
@@ -489,7 +491,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         OutputMode::Windowed { .. } => "Window".to_string(),
         OutputMode::Fullscreen { monitor_index } => format!("Disp {}", monitor_index + 1),
     };
-    let dot_color = if mode.is_active() {
+    let dot_color = if state.recording {
+        theme::DANGER
+    } else if mode.is_active() {
         theme::ACCENT
     } else {
         theme::FAINT

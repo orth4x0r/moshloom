@@ -801,8 +801,13 @@ fn slot(
     };
 
     let Some(clip) = clip else {
-        // An empty slot: a quiet well, lit while something is dragged over it.
-        ui.painter().rect_filled(rect, theme::RADIUS, theme::SLOT);
+        // An empty slot: a quiet well with hover `+`, double-click quick-add, and right-click menu.
+        let hovered = response.hovered();
+        ui.painter().rect_filled(
+            rect,
+            theme::RADIUS,
+            if hovered { theme::PANEL } else { theme::SLOT },
+        );
         widgets::kind_texture(ui.painter(), rect, kind);
         if dropping {
             ui.painter().rect_stroke(
@@ -811,10 +816,63 @@ fn slot(
                 Stroke::new(2.0, theme::ACCENT),
                 StrokeKind::Inside,
             );
+        } else if hovered {
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS,
+                Stroke::new(1.0, theme::FAINT),
+                StrokeKind::Inside,
+            );
+            widgets::plus_icon(ui.painter(), rect, theme::DIM);
         }
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(
+                "Empty slot — double-click to add a clip, drag a Visual/FX from the left, or right-click to pick",
+            );
+        if response.double_clicked() {
+            let vis = model
+                .selected_clip()
+                .map(|c| c.visualizer.clone())
+                .unwrap_or_else(|| "tunnel".to_string());
+            state.selected_layer = layer;
+            out.push(Command::SetCell {
+                layer,
+                scene,
+                source: crate::editor::model::ClipSource::Visualizer(vis),
+            });
+        }
+        response.context_menu(|ui| {
+            ui.label(
+                egui::RichText::new("ADD CLIP TO SLOT")
+                    .font(theme::small())
+                    .color(theme::FAINT),
+            );
+            for (id, label) in [
+                ("tunnel", "Tunnel"),
+                ("fluid", "Fluid"),
+                ("spectrum", "Spectrum"),
+                ("kaleido", "Kaleido"),
+                ("overlay", "Video Overlay"),
+                ("text", "Text"),
+                ("camera", "Camera"),
+            ] {
+                if ui.button(label).clicked() {
+                    state.selected_layer = layer;
+                    out.push(Command::SetCell {
+                        layer,
+                        scene,
+                        source: crate::editor::model::ClipSource::Visualizer(id.to_string()),
+                    });
+                    ui.close();
+                }
+            }
+        });
         drop_on(&response, layer, scene, None, out);
         return;
     };
+
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let column = layer.min(7);
     let here = status.scene[column] == Some(scene as u16);
@@ -837,12 +895,14 @@ fn slot(
     );
     widgets::kind_texture(&painter, rect, kind);
 
-    // The launch button.
+    // The launch button: emerald = playing, amber = queued, red = stopping.
     let launch = Rect::from_min_size(rect.min, Vec2::new(LAUNCH, rect.height()));
     let (fill, ink) = if stopping {
         (if flash { theme::DANGER } else { theme::ACCENT }, theme::ON_ACCENT)
-    } else if playing || (queued && flash) {
+    } else if playing {
         (theme::ACCENT, theme::ON_ACCENT)
+    } else if queued {
+        (if flash { theme::AMBER } else { theme::AMBER_DIM }, if flash { theme::ON_ACCENT } else { theme::AMBER })
     } else {
         (theme::dimmed(color, 0.35), theme::TEXT)
     };
@@ -908,27 +968,35 @@ fn slot(
         Align2::LEFT_BOTTOM,
         state_line,
         theme::small(),
-        if playing || queued {
+        if stopping {
+            theme::DANGER
+        } else if playing {
             theme::ACCENT
+        } else if queued {
+            theme::AMBER
         } else {
             theme::FAINT
         },
     );
 
-    if playing || selected || dropping {
+    if playing || queued || selected || dropping {
         painter.rect_stroke(
             rect,
             theme::RADIUS,
             Stroke::new(
-                if dropping { 2.0 } else { 1.0 },
-                if playing || dropping {
+                if dropping || selected { 1.5 } else { 1.0 },
+                if dropping {
+                    theme::ACCENT
+                } else if selected {
+                    theme::TEXT
+                } else if playing {
                     if state.layer_mix.is_active(column) {
                         theme::ACCENT
                     } else {
                         theme::AMBER
                     }
                 } else {
-                    theme::TEXT
+                    theme::AMBER
                 },
             ),
             StrokeKind::Inside,
@@ -1006,6 +1074,7 @@ fn mix_pill(
 ) -> bool {
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
     let fill = if active {
         active_bg

@@ -318,9 +318,12 @@ impl Drop for EditorWindow {
 
 /// Kept out of `new` so the text does not fight the GL setup.
 fn control_attributes(title: &str, place: Option<SavedWindow>) -> WindowAttributes {
-    let attributes = Window::default_attributes()
+    let mut attributes = Window::default_attributes()
         .with_title(title)
         .with_min_inner_size(PhysicalSize::new(800, 560));
+    if let Some(icon) = crate::icon::window_icon() {
+        attributes = attributes.with_window_icon(Some(icon));
+    }
     match place {
         Some(place) => attributes
             .with_inner_size(PhysicalSize::new(place.width, place.height))

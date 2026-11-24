@@ -1884,11 +1884,14 @@ impl Shell {
                     self.stage_applied = target;
                     self.send_replace_surface(Some(monitor));
                 } else {
-                    let attributes = Window::default_attributes()
+                    let mut attributes = Window::default_attributes()
                         .with_title("ilanaVisual - stage (Esc to detach)")
                         .with_visible(true)
                         .with_decorations(false)
                         .with_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                    if let Some(icon) = crate::icon::window_icon() {
+                        attributes = attributes.with_window_icon(Some(icon));
+                    }
                     match event_loop.create_window(attributes) {
                         Ok(window) => {
                             window.focus_window();
@@ -1922,6 +1925,9 @@ impl Shell {
                         .with_title("ilanaVisual - stage (Esc to detach)")
                         .with_visible(true)
                         .with_decorations(true);
+                    if let Some(icon) = crate::icon::window_icon() {
+                        attributes = attributes.with_window_icon(Some(icon));
+                    }
                     if let Some(place) = place {
                         attributes = attributes
                             .with_inner_size(PhysicalSize::new(place.width, place.height))

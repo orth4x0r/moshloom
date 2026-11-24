@@ -49,7 +49,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let avail_w = outer.width().max(100.0);
     let pad = 10.0;
     let inner_w = (avail_w - pad * 2.0).max(80.0);
-    let max_vp_h = (avail_h * 0.42).clamp(96.0, 260.0);
+    // Let the visual preview scale generously when the performer widens the Output Monitor dock
+    // or clicks the "Big" preview toggle — up to 62% of dock height (460 px tall / ~818 px wide).
+    let wide_preview = state.preview_expanded || avail_w >= 340.0;
+    let max_vp_h = if wide_preview {
+        (avail_h * 0.62).clamp(140.0, 460.0)
+    } else {
+        (avail_h * 0.48).clamp(112.0, 320.0)
+    };
     let vp_h = (inner_w * 9.0 / 16.0).round().min(max_vp_h);
 
     // Compute total natural height: if the dock has room, the audio spectrum absorbs spare space;
@@ -69,7 +76,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let mut y = rect.top() + 8.0;
             let inner_left = rect.left() + pad;
 
-            // 1. Header: title, live GPU ms readout, close button.
+            // 1. Header: title, live GPU ms readout, one-click Big/Norm preview toggle, close button.
             let header_h = 18.0;
             caption(&painter, Pos2::new(inner_left, y + 2.0), "OUTPUT MONITOR");
             let close_rect = Rect::from_min_size(
@@ -77,30 +84,83 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Vec2::new(18.0, 18.0),
             );
             if widgets::flat_button(ui, close_rect, "close_monitor", "x", false)
-                .on_hover_text("hide Output Monitor dock")
+                .on_hover_text("Hide Output Monitor dock")
                 .clicked()
             {
                 out.push(Command::SetMonitor(false));
             }
-            let perf = format!("GPU {:.1}ms", status.gpu_ms);
-            painter.text(
-                Pos2::new(close_rect.left() - 8.0, y + 9.0),
-                Align2::RIGHT_CENTER,
-                perf,
-                theme::small(),
-                theme::FAINT,
+            let expand_w = 34.0;
+            let expand_rect = Rect::from_min_size(
+                Pos2::new(close_rect.left() - expand_w - 4.0, y),
+                Vec2::new(expand_w, 18.0),
             );
+            let expand_resp = ui
+                .interact(
+                    expand_rect,
+                    ui.scope_id().with("expand_monitor_preview"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if state.preview_expanded {
+                    "Return Output Monitor to normal width (you can also drag its left border)"
+                } else {
+                    "Expand visual preview wide (you can also drag the panel's left border)"
+                });
+            painter.rect_filled(
+                expand_rect,
+                theme::RADIUS,
+                if state.preview_expanded {
+                    theme::ACCENT_DIM
+                } else if expand_resp.hovered() {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                },
+            );
+            if state.preview_expanded {
+                painter.rect_stroke(
+                    expand_rect,
+                    theme::RADIUS,
+                    Stroke::new(1.0, theme::ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+            painter.text(
+                expand_rect.center(),
+                Align2::CENTER_CENTER,
+                if state.preview_expanded { "Norm" } else { "Big" },
+                egui::FontId::proportional(9.5),
+                if state.preview_expanded {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT
+                },
+            );
+            if expand_resp.clicked() {
+                state.preview_expanded = !state.preview_expanded;
+            }
+            let perf = format!("GPU {:.1}ms", status.gpu_ms);
+            if inner_w >= 210.0 {
+                painter.text(
+                    Pos2::new(expand_rect.left() - 6.0, y + 9.0),
+                    Align2::RIGHT_CENTER,
+                    perf,
+                    theme::small(),
+                    theme::FAINT,
+                );
+            }
             y += header_h + 6.0;
 
-            // 2. 16:9 Live Preview Viewport (grows smoothly when monitor dock is widened).
+            // 2. 16:9 Live Preview Viewport (grows smoothly when monitor dock is widened or Big).
             let vp = Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, vp_h));
             let on = state.preview_enabled();
             let vp_resp = ui
                 .interact(vp, ui.scope_id().with("monitor_viewport"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if on {
-                    "live internal output monitor (click or P to pause preview)"
+                    "Live internal output monitor\nClick (or P): pause/resume · Double-click: Big/Normal size · Drag left border to resize"
                 } else {
-                    "preview paused (click or P to resume)"
+                    "Preview paused\nClick (or P): resume · Double-click: Big/Normal size"
                 });
             painter.rect_filled(vp, 4.0, Color32::from_rgb(8, 9, 12));
             match state.preview.as_ref() {
@@ -193,17 +253,56 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 badge_color,
             );
 
-            let vp_stroke = if state.master.blackout {
+            // Bottom viewport pills when recording or streaming SHM virtual output.
+            if state.recording {
+                let secs = state.record_elapsed_s as u32;
+                let rec_txt = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+                let rec_pill = Rect::from_min_size(
+                    Pos2::new(vp.left() + 6.0, vp.bottom() - 22.0),
+                    Vec2::new(66.0, 16.0),
+                );
+                painter.rect_filled(rec_pill, 3.0, theme::alpha(theme::DANGER_DIM, 0.92));
+                painter.circle_filled(
+                    Pos2::new(rec_pill.left() + 8.0, rec_pill.center().y),
+                    3.0,
+                    theme::DANGER,
+                );
+                painter.text(
+                    Pos2::new(rec_pill.left() + 15.0, rec_pill.center().y),
+                    Align2::LEFT_CENTER,
+                    rec_txt,
+                    egui::FontId::proportional(9.5),
+                    theme::TEXT,
+                );
+            }
+            if state.virtual_out {
+                let shm_pill = Rect::from_min_size(
+                    Pos2::new(vp.right() - 56.0, vp.bottom() - 22.0),
+                    Vec2::new(50.0, 16.0),
+                );
+                painter.rect_filled(shm_pill, 3.0, theme::alpha(Color32::BLACK, 0.76));
+                painter.text(
+                    shm_pill.center(),
+                    Align2::CENTER_CENTER,
+                    "SHM LIVE",
+                    egui::FontId::proportional(9.0),
+                    theme::ACCENT,
+                );
+            }
+
+            let vp_stroke = if state.master.blackout || state.recording {
                 Stroke::new(1.5, theme::DANGER)
             } else if state.master.hold {
                 Stroke::new(1.5, theme::AMBER)
             } else if vp_resp.hovered() {
-                Stroke::new(1.0, theme::FAINT)
+                Stroke::new(1.0, theme::ACCENT_DIM)
             } else {
                 theme::line()
             };
             painter.rect_stroke(vp, 4.0, vp_stroke, StrokeKind::Inside);
-            if vp_resp.clicked() {
+            if vp_resp.double_clicked() {
+                state.preview_expanded = !state.preview_expanded;
+            } else if vp_resp.clicked() {
                 state.preview_on = Some(!on);
             }
             state.preview_shown = on;
@@ -644,8 +743,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 pub fn crossfader_bar(ui: &mut egui::Ui, rect: Rect, salt: &str, value: f32) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(
-            "A/B Crossfader — assign layers to A or B in the mixer footer or Layer tab.\nDrag left/right, double-click to center (50/50).",
+            "A/B Crossfader — assign layers to A or B in the mixer footer or Layer tab.\nDrag left/right, click A/B ends to snap, double-click to center (50/50).",
         );
     let painter = ui.painter();
     let v = value.clamp(0.0, 1.0);
@@ -735,6 +835,7 @@ pub fn transition_time_fader(
 ) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(
             "Default transition time in beats (0..16 beats, 0.25-beat steps)\ndrag left/right, double-click to reset to 2.0 beats",
         );
@@ -813,6 +914,7 @@ fn pill_toggle(
 ) -> bool {
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
     let fill = if active {
         active_bg
@@ -835,6 +937,7 @@ fn pill_toggle(
 fn master_fader(ui: &mut egui::Ui, rect: Rect, opacity: f32, blackout: bool) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with("master_opacity"), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(format!(
             "Master Opacity {:.0}%\ndrag left/right, double-click to reset to 100%",
             opacity * 100.0

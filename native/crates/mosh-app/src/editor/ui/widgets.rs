@@ -62,7 +62,9 @@ pub fn segmented(
             Pos2::new(rect.left() + width * index as f32, rect.top()),
             Vec2::new(width, rect.height()),
         );
-        let mut response = ui.interact(cell, ui.scope_id().with((&id, index)), Sense::click());
+        let mut response = ui
+            .interact(cell, ui.scope_id().with((&id, index)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(tip) = tips.get(index) {
             response = response.on_hover_text(*tip);
         }
@@ -96,6 +98,7 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
         .layout_no_wrap(label.to_string(), theme::body(), theme::TEXT);
     let size = Vec2::new(galley.size().x + theme::GAP * 4.0, 22.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if on {
         theme::ACCENT_DIM
     } else if response.hovered() {
@@ -130,7 +133,9 @@ pub fn flat_button(
     label: &str,
     on: bool,
 ) -> Response {
-    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if on {
         theme::ACCENT_DIM
     } else if response.hovered() {
@@ -139,6 +144,14 @@ pub fn flat_button(
         theme::RAISED
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
+    if on {
+        ui.painter().rect_stroke(
+            rect,
+            theme::RADIUS,
+            Stroke::new(1.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -199,7 +212,9 @@ pub fn icon_button(
     ink: Color32,
     paint: fn(&egui::Painter, Rect, Color32),
 ) -> Response {
-    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if response.hovered() && fill != theme::ACCENT {
         theme::HOVER
     } else {
