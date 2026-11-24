@@ -41,7 +41,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use mosh_core::{SigChange, SongMarker};
@@ -55,12 +55,28 @@ const INITIAL_TIME_SENTINEL: f64 = -1.0e6;
 /// Everything the show imports from a Live set.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AlsInfo {
+    /// Ableton Live version string from `<Ableton Creator="...">`, if present.
+    pub creator: Option<String>,
     /// Arrangement locators, sorted by ppq. `start_ppq` is in beats, never bars.
     pub locators: Vec<SongMarker>,
     /// Time-signature changes, sorted by ppq. Always at least one entry for a real set.
     pub time_signatures: Vec<SigChange>,
     /// Master tempo automation as `(ppq, bpm)`, sorted by ppq.
     pub tempo_points: Vec<(f64, f64)>,
+    /// Named Session view scenes from `<LiveSet><Scenes><Scene>`, in order.
+    pub scenes: Vec<String>,
+    /// Playable `.mp3` / `.wav` audio files referenced by `<AudioClip>` elements that exist on disk.
+    pub audio_files: Vec<PathBuf>,
+}
+
+impl AlsInfo {
+    /// Initial master tempo in BPM, if present and inside a sensible musical range (`20..=300`).
+    pub fn initial_bpm(&self) -> Option<f32> {
+        self.tempo_points
+            .first()
+            .map(|&(_, bpm)| bpm as f32)
+            .filter(|bpm| bpm.is_finite() && (20.0..=300.0).contains(bpm))
+    }
 }
 
 /// Why a set could not be read.
@@ -70,7 +86,7 @@ pub enum AlsError {
     Io(std::io::Error),
     /// The file is not gzipped, so it is not an `.als`.
     NotGzip,
-    /// The XML parsed but holds no `MasterTrack`, so it is not a Live set.
+    /// The XML parsed but holds no `MasterTrack` (Live 9–11) or `MainTrack` (Live 12).
     NotALiveSet,
     /// The gzipped payload is not well-formed XML.
     Xml(quick_xml::Error),
@@ -89,7 +105,7 @@ impl fmt::Display for AlsError {
             AlsError::NotALiveSet => {
                 write!(
                     f,
-                    "the XML has no <MasterTrack>, so it is not an Ableton Live set"
+                    "the XML has no <MasterTrack> or <MainTrack>, so it is not an Ableton Live set"
                 )
             }
             AlsError::Xml(e) => write!(f, "malformed .als XML: {e}"),
@@ -107,9 +123,10 @@ impl std::error::Error for AlsError {
     }
 }
 
-/// Read an `.als` file into the show's data.
+/// Read an `.als` file into the show's data (supports Ableton Live 9–11 `<MasterTrack>` and Live 12 `<MainTrack>`).
 pub fn read_als<P: AsRef<Path>>(path: P) -> Result<AlsInfo, AlsError> {
-    let mut file = File::open(path.as_ref()).map_err(AlsError::Io)?;
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(AlsError::Io)?;
 
     let mut magic = [0_u8; 2];
     if file.read_exact(&mut magic).is_err() || magic != *b"\x1f\x8b" {
@@ -121,15 +138,16 @@ pub fn read_als<P: AsRef<Path>>(path: P) -> Result<AlsInfo, AlsError> {
     let mut xml = Reader::from_reader(BufReader::with_capacity(64 * 1024, gz));
     xml.config_mut().trim_text(true);
 
-    let mut parser = SetParser::default();
+    let als_dir = path.parent().map(Path::to_path_buf);
+    let mut parser = SetParser::with_base_dir(als_dir);
     let mut buf = Vec::new();
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 parser.on_open(&e)?;
-                parser.on_attrs(&e)?;
+                parser.on_attrs(&e, false)?;
             }
-            Ok(Event::Empty(e)) => parser.on_attrs(&e)?,
+            Ok(Event::Empty(e)) => parser.on_attrs(&e, true)?,
             Ok(Event::End(e)) => parser.on_close(e.name().as_ref()),
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -181,10 +199,36 @@ struct Point {
 }
 
 #[derive(Default)]
+struct RemoteableSigDraft {
+    num: Option<u16>,
+    den: Option<u16>,
+    time: Option<f64>,
+}
+
+#[derive(Default)]
+struct FileRefDraft {
+    rel_path: Option<String>,
+    rel_dirs: Vec<String>,
+    abs_path: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Default)]
 struct SetParser {
+    base_dir: Option<PathBuf>,
+    creator: Option<String>,
+
     in_locators: usize,
     locator: Option<LocatorDraft>,
     locators: Vec<SongMarker>,
+
+    in_scenes: bool,
+    scene_depth: usize,
+    scenes: Vec<String>,
+
+    in_sample_ref: usize,
+    file_ref: Option<FileRefDraft>,
+    audio_files: Vec<PathBuf>,
 
     saw_master: bool,
     in_master: bool,
@@ -193,19 +237,33 @@ struct SetParser {
     sig_target: Option<u64>,
     tempo_manual: Option<f64>,
     sig_manual: Option<u64>,
+    remoteable_sig: Option<RemoteableSigDraft>,
+    remoteable_sigs: Vec<SigChange>,
 
     envelope: Option<EnvelopeDraft>,
     envelopes: Vec<EnvelopeDraft>,
 }
 
 impl SetParser {
+    fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
+        SetParser {
+            base_dir,
+            ..SetParser::default()
+        }
+    }
+
     /// Structural elements: the ones that open and close a region we care about.
     fn on_open(&mut self, e: &BytesStart<'_>) -> Result<(), AlsError> {
         let name = e.name();
         match name.as_ref() {
             "Locators" => self.in_locators += 1,
             "Locator" if self.in_locators > 0 => self.locator = Some(LocatorDraft::default()),
-            "MasterTrack" => {
+            "Scenes" => self.in_scenes = true,
+            "Scene" if self.in_scenes && self.scene_depth == 0 => self.scene_depth = 1,
+            _ if self.scene_depth > 0 => self.scene_depth += 1,
+            "SampleRef" => self.in_sample_ref += 1,
+            "FileRef" if self.in_sample_ref > 0 => self.file_ref = Some(FileRefDraft::default()),
+            "MasterTrack" | "MainTrack" => {
                 self.saw_master = true;
                 self.in_master = true;
                 self.field = None;
@@ -217,6 +275,9 @@ impl SetParser {
             }
             "Tempo" if self.in_master => self.field = Some(MasterField::Tempo),
             "TimeSignature" if self.in_master => self.field = Some(MasterField::TimeSignature),
+            "RemoteableTimeSignature" if self.in_master => {
+                self.remoteable_sig = Some(RemoteableSigDraft::default());
+            }
             "AutomationEnvelope" if self.in_master => {
                 self.envelope = Some(EnvelopeDraft {
                     pointee: None,
@@ -230,14 +291,40 @@ impl SetParser {
 
     /// Attribute-carrying tags: `Start` and `Empty` both land here, since Live writes most of
     /// them self-closed.
-    fn on_attrs(&mut self, e: &BytesStart<'_>) -> Result<(), AlsError> {
+    fn on_attrs(&mut self, e: &BytesStart<'_>, is_empty: bool) -> Result<(), AlsError> {
         let name = e.name();
         match name.as_ref() {
+            "Ableton" => {
+                if self.creator.is_none() {
+                    self.creator = attr_str(e, "Creator")?;
+                }
+            }
             "Time" => {
                 if let Some(locator) = self.locator.as_mut()
                     && let Some(time) = attr_f64(e, "Value")?
                 {
                     locator.time = Some(time);
+                }
+                if let Some(sig) = self.remoteable_sig.as_mut()
+                    && let Some(time) = attr_f64(e, "Value")?
+                {
+                    sig.time = Some(time);
+                }
+            }
+            "Numerator" => {
+                if let Some(sig) = self.remoteable_sig.as_mut()
+                    && let Some(v) = attr_u64(e, "Value")?
+                    && (1..=99).contains(&v)
+                {
+                    sig.num = Some(v as u16);
+                }
+            }
+            "Denominator" => {
+                if let Some(sig) = self.remoteable_sig.as_mut()
+                    && let Some(v) = attr_u64(e, "Value")?
+                    && matches!(v, 1 | 2 | 4 | 8 | 16)
+                {
+                    sig.den = Some(v as u16);
                 }
             }
             "Name" => {
@@ -246,17 +333,65 @@ impl SetParser {
                 {
                     locator.name = Some(name);
                 }
+                let direct_scene_child = if is_empty {
+                    self.scene_depth == 1
+                } else {
+                    self.scene_depth == 2
+                };
+                if self.in_scenes
+                    && direct_scene_child
+                    && let Some(name) = attr_str(e, "Value")?
+                {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        self.scenes.push(trimmed.to_string());
+                    }
+                }
+                if let Some(fref) = self.file_ref.as_mut()
+                    && let Some(name) = attr_str(e, "Value")?
+                    && !name.trim().is_empty()
+                {
+                    fref.name = Some(name);
+                }
+            }
+            "RelativePath" => {
+                if let Some(fref) = self.file_ref.as_mut()
+                    && let Some(rel) = attr_str(e, "Value")?
+                    && !rel.trim().is_empty()
+                {
+                    fref.rel_path = Some(rel);
+                }
+            }
+            "RelativePathElement" => {
+                if let Some(fref) = self.file_ref.as_mut()
+                    && let Some(dir) = attr_str(e, "Dir")?
+                    && !dir.is_empty()
+                {
+                    fref.rel_dirs.push(dir);
+                }
+            }
+            "Path" => {
+                if let Some(fref) = self.file_ref.as_mut()
+                    && let Some(abs) = attr_str(e, "Value")?
+                    && !abs.trim().is_empty()
+                {
+                    fref.abs_path = Some(abs);
+                }
             }
             "Manual" => {
                 if self.in_master {
                     match self.field {
                         Some(MasterField::Tempo) => {
-                            if let Some(v) = attr_f64(e, "Value")? {
+                            if self.tempo_manual.is_none()
+                                && let Some(v) = attr_f64(e, "Value")?
+                            {
                                 self.tempo_manual = Some(v);
                             }
                         }
                         Some(MasterField::TimeSignature) => {
-                            if let Some(v) = attr_f64(e, "Value")? {
+                            if self.sig_manual.is_none()
+                                && let Some(v) = attr_f64(e, "Value")?
+                            {
                                 self.sig_manual = Some(v.round() as u64);
                             }
                         }
@@ -269,8 +404,12 @@ impl SetParser {
                     && let Some(id) = attr_u64(e, "Id")?
                 {
                     match self.field {
-                        Some(MasterField::Tempo) => self.tempo_target = Some(id),
-                        Some(MasterField::TimeSignature) => self.sig_target = Some(id),
+                        Some(MasterField::Tempo) => {
+                            self.tempo_target.get_or_insert(id);
+                        }
+                        Some(MasterField::TimeSignature) => {
+                            self.sig_target.get_or_insert(id);
+                        }
                         None => {}
                     }
                 }
@@ -295,6 +434,9 @@ impl SetParser {
     }
 
     fn on_close(&mut self, name: &str) {
+        if self.scene_depth > 0 {
+            self.scene_depth -= 1;
+        }
         match name {
             "Locators" => self.in_locators = self.in_locators.saturating_sub(1),
             "Locator" => {
@@ -309,17 +451,45 @@ impl SetParser {
                     }
                 }
             }
+            "Scenes" => {
+                self.in_scenes = false;
+                self.scene_depth = 0;
+            }
+            "SampleRef" => self.in_sample_ref = self.in_sample_ref.saturating_sub(1),
+            "FileRef" => {
+                if let Some(draft) = self.file_ref.take()
+                    && let Some(resolved) = resolve_audio_file(self.base_dir.as_deref(), &draft)
+                {
+                    let already = self.audio_files.iter().any(|existing| {
+                        existing
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&resolved.to_string_lossy())
+                    });
+                    if !already {
+                        self.audio_files.push(resolved);
+                    }
+                }
+            }
             "Tempo" if self.field == Some(MasterField::Tempo) => self.field = None,
             "TimeSignature" if self.field == Some(MasterField::TimeSignature) => self.field = None,
+            "RemoteableTimeSignature" => {
+                if let Some(sig) = self.remoteable_sig.take()
+                    && let (Some(num), Some(den)) = (sig.num, sig.den)
+                {
+                    let ppq = arrangement_time(sig.time.unwrap_or(0.0));
+                    self.remoteable_sigs.push(SigChange { ppq, num, den });
+                }
+            }
             "AutomationEnvelope" => {
                 if let Some(envelope) = self.envelope.take() {
                     self.envelopes.push(envelope);
                 }
             }
-            "MasterTrack" => {
+            "MasterTrack" | "MainTrack" => {
                 self.in_master = false;
                 self.field = None;
                 self.envelope = None;
+                self.remoteable_sig = None;
             }
             _ => {}
         }
@@ -383,16 +553,62 @@ impl SetParser {
         {
             time_signatures.push(SigChange { ppq: 0.0, num, den });
         }
+        if time_signatures.is_empty() && !self.remoteable_sigs.is_empty() {
+            time_signatures = self.remoteable_sigs;
+        }
         sort_and_dedupe(&mut time_signatures, |s| s.ppq);
 
         sort_and_dedupe(&mut self.locators, |l| l.start_ppq);
 
         Ok(AlsInfo {
+            creator: self.creator,
             locators: self.locators,
             time_signatures,
             tempo_points,
+            scenes: self.scenes,
+            audio_files: self.audio_files,
         })
     }
+}
+
+/// Resolve a `<SampleRef><FileRef>` to an existing playable `.mp3` / `.wav` file on disk.
+fn resolve_audio_file(base_dir: Option<&Path>, draft: &FileRefDraft) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(base) = base_dir {
+        if let Some(rel) = draft.rel_path.as_deref() {
+            let mut p = base.to_path_buf();
+            for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                p.push(seg);
+            }
+            candidates.push(p);
+        }
+        if !draft.rel_dirs.is_empty()
+            && let Some(name) = draft.name.as_deref()
+        {
+            let mut p = base.to_path_buf();
+            for dir in &draft.rel_dirs {
+                p.push(dir);
+            }
+            p.push(name);
+            candidates.push(p);
+        }
+    }
+    if let Some(abs) = draft.abs_path.as_deref() {
+        candidates.push(PathBuf::from(abs));
+    }
+    if let Some(base) = base_dir
+        && let Some(name) = draft.name.as_deref()
+    {
+        candidates.push(base.join("Samples").join("Imported").join(name));
+        candidates.push(base.join(name));
+    }
+    candidates.into_iter().find(|p| {
+        let playable = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("wav"));
+        playable && p.is_file()
+    })
 }
 
 /// Live's "before the arrangement" sentinel becomes beat 0; every real position passes through.

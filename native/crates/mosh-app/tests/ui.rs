@@ -1334,6 +1334,16 @@ fn screenshots() {
                     "Velvet Horizon (VIP)".to_string(),
                 ],
             };
+            harness.state.als_summary = Some(mosh_app::editor::ui::AlsSummary {
+                name: "Spring Tour 2026".to_string(),
+                path: "C:/Sets/Spring Tour 2026.als".to_string(),
+                creator: Some("Ableton Live 12.1".to_string()),
+                bpm: Some(128.0),
+                markers: 6,
+                sigs: 2,
+                scenes: vec!["Intro".to_string(), "Drop".to_string()],
+                audio_files: vec![std::path::PathBuf::from("C:/Sets/Samples/Tour Backing.wav")],
+            });
         }
         harness.state.recent = vec!["C:/shows/spring tour.ron".into(), "C:/shows/demo.ron".into()];
         let preview = synthetic_picture(96, 54, 0x5e_e6_c8_40_90_c0_11);

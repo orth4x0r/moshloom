@@ -300,6 +300,8 @@ pub enum Command {
     ImportAls {
         path: String,
     },
+    /// Rename (and add up to 16) Session grid scenes from an imported Ableton Live set.
+    SyncSceneNames(Vec<String>),
 
     /// Put a block on a lane. `len_ppq: None` is four bars. Blocks under it are trimmed, split or
     /// replaced, as in Live.
@@ -1119,11 +1121,41 @@ impl EditorModel {
                 let info = mosh_als::read_als(&path)
                     .map_err(|error| EditorError::Io(format!("{path}: {error}")))?;
                 let (markers, sigs) = (info.locators.len(), info.time_signatures.len());
+                let bpm_note = info
+                    .initial_bpm()
+                    .map(|b| format!("{b:.1} BPM, "))
+                    .unwrap_or_default();
+                let audio_note = if info.audio_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} audio clips", info.audio_files.len())
+                };
                 self.project.arrangement.songs = info.locators;
                 self.project.arrangement.sig_map = info.time_signatures;
                 self.message = Some(format!(
-                    "imported {markers} song markers and {sigs} time signatures from {path}"
+                    "imported {bpm_note}{markers} song markers and {sigs} time signatures{audio_note} from {path}"
                 ));
+                Ok(EditorOutcome::changed())
+            }
+            Command::SyncSceneNames(names) => {
+                let layers = self.project.session.layers.len().max(1);
+                let mut count = 0usize;
+                for (idx, raw) in names.into_iter().take(16).enumerate() {
+                    let clean = raw.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if idx < self.project.session.scenes.len() {
+                        self.project.session.scenes[idx].name = clean.to_string();
+                    } else {
+                        self.project.session.scenes.push(mosh_core::SceneRow {
+                            name: clean.to_string(),
+                            cells: vec![None; layers],
+                        });
+                    }
+                    count += 1;
+                }
+                self.message = Some(format!("synced {count} Session scene names from Live set"));
                 Ok(EditorOutcome::changed())
             }
 

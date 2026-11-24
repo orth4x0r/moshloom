@@ -113,8 +113,14 @@ pub enum UiAction {
     ToggleVirtualOut,
     /// Compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reloading.
     LoadCustomShader(PathBuf),
-    /// Open native Windows multi-select file dialog to pick `.mp3` / `.wav` songs.
+    /// Open native Windows multi-select file dialog to pick `.mp3`, `.wav`, or `.als` files.
     PickSongFiles,
+    /// Open native Windows file dialog to pick an Ableton Live Set (`.als`).
+    PickAlsFile,
+    /// Import an Ableton Live Set (`.als`) by path (updates markers, time sigs, and Live Set card).
+    ImportAlsFile(PathBuf),
+    /// Add/play a specific audio file path (e.g. an audio clip discovered inside an `.als` set).
+    EnqueueSongPath { path: PathBuf, play_now: bool },
     /// Toggle play / pause on the built-in song player.
     SongTogglePlay,
     /// Advance to the next song in the Up-Next queue (or restart current).
@@ -129,6 +135,19 @@ pub enum UiAction {
     SongClearQueue,
     /// Eject the current song and return audio input to Live / Loopback.
     SongEject,
+}
+
+/// Summary of the most recently imported Ableton Live Set (`.als`) shown in the Songs tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AlsSummary {
+    pub name: String,
+    pub path: String,
+    pub creator: Option<String>,
+    pub bpm: Option<f32>,
+    pub markers: usize,
+    pub sigs: usize,
+    pub scenes: Vec<String>,
+    pub audio_files: Vec<PathBuf>,
 }
 
 /// One detected OS display shown in the top bar's Output dropdown.
@@ -317,6 +336,8 @@ pub struct EditorUi {
     pub custom_shaders: Vec<String>,
     /// Live state of the built-in `.mp3` / `.wav` song player and Up-Next queue.
     pub song: crate::song::SongState,
+    /// Metadata and discovered audio clips from the most recently imported `.als` Live set.
+    pub als_summary: Option<AlsSummary>,
     /// The dice button's generator state.
     pub seed_state: u64,
 }
@@ -363,6 +384,7 @@ impl Default for EditorUi {
             hovered_file: None,
             custom_shaders: Vec::new(),
             song: crate::song::SongState::default(),
+            als_summary: None,
             seed_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -1077,9 +1099,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     } else if state.recording {
         "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
     } else if model.modified() {
-        "Edits land on next bar · + Song or drop .mp3/.wav · Drag Visuals/FX to grid · ? shortcuts"
+        "Edits land on next bar · +Song or drop .mp3/.wav/.als · Drag Visuals/FX to grid · ? shortcuts"
     } else {
-        "+ Song or drop .mp3/.wav for music · Click play triangle to launch · Drag panel edges · ? shortcuts"
+        "+Song or drop .mp3/.wav/.als · Click play triangle to launch · Drag panel edges · ? shortcuts"
     };
     let message = Rect::from_min_max(
         egui::pos2(left_edge + pad * 0.5, rect.top()),

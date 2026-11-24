@@ -423,6 +423,26 @@ fn import_als_adds_markers_and_sig_map() {
             .is_err()
     );
     assert_eq!(model.project().arrangement.songs.len(), 3);
+
+    // SyncSceneNames renames existing scenes, adds missing ones, and undoes cleanly.
+    model
+        .apply(Command::SyncSceneNames(vec![
+            "Opening".to_string(),
+            "Verse".to_string(),
+            "Drop".to_string(),
+        ]))
+        .expect("sync scenes");
+    let scene_names: Vec<&str> = model
+        .project()
+        .session
+        .scenes
+        .iter()
+        .take(3)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(scene_names, ["Opening", "Verse", "Drop"]);
+    model.apply(Command::Undo).expect("undo sync scenes");
+    assert_ne!(model.project().session.scenes[0].name, "Opening");
 }
 
 /// A project saves to RON and loads back identical, and a failed open keeps the open project.

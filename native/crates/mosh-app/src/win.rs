@@ -60,9 +60,33 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
-/// Open the native Windows file picker for `.mp3` and `.wav` audio tracks (multi-select enabled).
+/// Open the native Windows file picker for `.mp3`, `.wav`, or `.als` files (multi-select enabled).
 /// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
 pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
+    open_files_dialog(
+        "Songs & Live Sets (*.mp3;*.wav;*.als)\0*.mp3;*.wav;*.als\0Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0Ableton Live Sets (*.als)\0*.als\0All Files (*.*)\0*.*\0\0",
+        "Add Song(s) or Ableton Live Set (.als) — ilanaVisual\0",
+        true,
+    )
+}
+
+/// Open the native Windows file picker for a single Ableton Live Set (`.als`).
+/// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
+pub fn open_als_file_dialog() -> Option<std::path::PathBuf> {
+    open_files_dialog(
+        "Ableton Live Sets (*.als)\0*.als\0All Files (*.*)\0*.*\0\0",
+        "Import Ableton Live Set (.als) — ilanaVisual\0",
+        false,
+    )
+    .into_iter()
+    .next()
+}
+
+fn open_files_dialog(
+    filter_spec: &str,
+    dialog_title: &str,
+    multi_select: bool,
+) -> Vec<std::path::PathBuf> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -105,13 +129,13 @@ pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
-    let filter: Vec<u16> = OsStr::new("Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0All Files (*.*)\0*.*\0\0")
-        .encode_wide()
-        .collect();
-    let title: Vec<u16> = OsStr::new("Add Song(s) to ilanaVisual\0")
-        .encode_wide()
-        .collect();
+    let filter: Vec<u16> = OsStr::new(filter_spec).encode_wide().collect();
+    let title: Vec<u16> = OsStr::new(dialog_title).encode_wide().collect();
     let mut buf = vec![0u16; 32_768];
+    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if multi_select {
+        flags |= OFN_ALLOWMULTISELECT;
+    }
 
     let mut ofn = OpenFileNameW {
         struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -127,11 +151,7 @@ pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
         max_file_title: 0,
         initial_dir: std::ptr::null(),
         title: title.as_ptr(),
-        flags: OFN_EXPLORER
-            | OFN_ALLOWMULTISELECT
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_NOCHANGEDIR,
+        flags,
         file_offset: 0,
         file_extension: 0,
         def_ext: std::ptr::null(),

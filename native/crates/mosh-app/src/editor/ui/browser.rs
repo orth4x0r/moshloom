@@ -15,7 +15,7 @@ use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
 use mosh_core::EffectKind;
 
 use crate::core::SourceKind;
-use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
+use crate::editor::model::{ClipSource, Command, EditorModel, View, catalog, new_clip};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
 use crate::editor::ui::{BrowserTab, DragPayload, EditorUi, UiAction, thumb_params};
@@ -102,7 +102,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .show(ui, |ui| match state.browser_tab {
             BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, &matches, out),
             BrowserTab::Fx => draw_fx(ui, model, &matches, out),
-            BrowserTab::Songs => draw_songs(ui, state, model),
+            BrowserTab::Songs => draw_songs(ui, state, model, out),
             BrowserTab::Presets => draw_presets(ui, state, model, &matches, out),
             BrowserTab::Show => show_file(ui, state, model, out),
         });
@@ -318,8 +318,13 @@ fn format_mm_ss(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-/// Built-in `.mp3` / `.wav` Song Player & Up-Next Queue.
-fn draw_songs(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) {
+/// Built-in `.mp3` / `.wav` Song Player, Up-Next Queue, and Ableton Live Set (`.als`) importer.
+fn draw_songs(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
     let avail = ui.available_width();
     ui.add_space(2.0);
 
@@ -329,7 +334,7 @@ fn draw_songs(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) {
     let add_resp = add_resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(
-            "Pick one or more .mp3 / .wav files.\nFirst song plays immediately; extra songs join the Up-Next queue.",
+            "Pick one or more .mp3 / .wav songs (or an .als Live set).\nFirst song plays immediately; extra songs join the Up-Next queue.",
         );
     ui.painter().rect_filled(
         add_rect,
@@ -361,8 +366,42 @@ fn draw_songs(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) {
         state.actions.push(UiAction::PickSongFiles);
     }
 
+    // Secondary "+ Import Ableton Set (.als)" button.
     ui.add_space(2.0);
-    hint(ui, "or drag & drop .mp3 / .wav files anywhere");
+    let (als_rect, als_resp) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::click());
+    let als_resp = als_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(
+            "Import an Ableton Live 9–12 set (.als):\nimports song markers, time signatures, BPM, scene names, and referenced .wav/.mp3 clips.",
+        );
+    ui.painter().rect_filled(
+        als_rect,
+        theme::RADIUS,
+        if als_resp.hovered() {
+            theme::HOVER
+        } else {
+            theme::RAISED
+        },
+    );
+    ui.painter().rect_stroke(
+        als_rect,
+        theme::RADIUS,
+        egui::Stroke::new(1.0, theme::AMBER_DIM),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        als_rect.center(),
+        Align2::CENTER_CENTER,
+        "+ Import Ableton Set (.als)",
+        theme::small(),
+        theme::TEXT,
+    );
+    if als_resp.clicked() {
+        state.actions.push(UiAction::PickAlsFile);
+    }
+
+    ui.add_space(2.0);
+    hint(ui, "or drag & drop .mp3 / .wav / .als anywhere");
     ui.add_space(6.0);
 
     if state.song.loading {
@@ -660,6 +699,194 @@ fn draw_songs(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) {
         }
     }
 
+    // Imported Ableton Live Set (.als) summary & quick actions.
+    if let Some(als) = state.als_summary.clone() {
+        ui.add_space(8.0);
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 74.0), Sense::hover());
+        ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
+        ui.painter().rect_stroke(
+            card,
+            theme::RADIUS,
+            egui::Stroke::new(1.0, theme::AMBER_DIM),
+            StrokeKind::Inside,
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(card.min, Vec2::new(3.0, card.height())),
+            theme::RADIUS,
+            theme::AMBER,
+        );
+        let inner = card.shrink2(Vec2::new(9.0, 5.0));
+        ui.painter().text(
+            inner.min,
+            Align2::LEFT_TOP,
+            "ABLETON LIVE SET",
+            egui::FontId::proportional(9.0),
+            theme::AMBER,
+        );
+        if let Some(creator) = als.creator.as_deref() {
+            let short = creator
+                .strip_prefix("Ableton ")
+                .unwrap_or(creator)
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.painter().text(
+                Pos2::new(inner.right(), inner.top()),
+                Align2::RIGHT_TOP,
+                short,
+                egui::FontId::proportional(9.0),
+                theme::FAINT,
+            );
+        }
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(inner.left(), inner.top() + 13.0),
+                Pos2::new(inner.right(), inner.top() + 30.0),
+            ),
+            Align2::LEFT_CENTER,
+            &als.name,
+            theme::strong(),
+            theme::TEXT,
+        );
+        let bpm_str = als
+            .bpm
+            .map(|b| format!("{b:.1} BPM · "))
+            .unwrap_or_default();
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(inner.left(), inner.top() + 29.0),
+                Pos2::new(inner.right(), inner.top() + 43.0),
+            ),
+            Align2::LEFT_CENTER,
+            &format!("{bpm_str}{} markers · {} sigs", als.markers, als.sigs),
+            egui::FontId::proportional(10.0),
+            theme::DIM,
+        );
+
+        let btn_y = inner.bottom() - 19.0;
+        let scene_names: Vec<String> = if !als.scenes.is_empty() {
+            als.scenes.clone()
+        } else {
+            model
+                .project()
+                .arrangement
+                .songs
+                .iter()
+                .map(|m| m.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .collect()
+        };
+        let has_bpm = als.bpm.is_some();
+        let has_scenes = !scene_names.is_empty();
+        let count = 1 + usize::from(has_bpm) + usize::from(has_scenes);
+        let gap = 3.0;
+        let btn_w = (inner.width() - gap * (count as f32 - 1.0)) / count as f32;
+        let mut bx = inner.left();
+
+        let tl_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
+        if widgets::flat_button(ui, tl_rect, "als_timeline", "Timeline", false)
+            .on_hover_text("Switch to Arrangement view to see imported song markers & time signatures")
+            .clicked()
+        {
+            out.push(Command::SelectView(View::Arrangement));
+        }
+        bx += btn_w + gap;
+
+        if let Some(bpm) = als.bpm {
+            let bpm_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
+            if widgets::flat_button(ui, bpm_rect, "als_use_bpm", "Use BPM", false)
+                .on_hover_text(format!("Set tempo to {bpm:.1} BPM from this Live set"))
+                .clicked()
+            {
+                state.actions.push(UiAction::SetManualBpm(Some(bpm)));
+            }
+            bx += btn_w + gap;
+        }
+        if has_scenes {
+            let sc_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
+            if widgets::flat_button(ui, sc_rect, "als_sync_scenes", "Scenes", false)
+                .on_hover_text("Sync Live scene / marker names into Session grid rows")
+                .clicked()
+            {
+                out.push(Command::SyncSceneNames(scene_names));
+            }
+        }
+
+        if !als.audio_files.is_empty() {
+            ui.add_space(4.0);
+            let (ahdr, _) = ui.allocate_exact_size(Vec2::new(avail, 16.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(ahdr.left(), ahdr.center().y),
+                Align2::LEFT_CENTER,
+                format!("AUDIO IN SET ({})", als.audio_files.len()),
+                egui::FontId::proportional(9.0),
+                theme::DIM,
+            );
+            let qa_rect = Rect::from_min_size(
+                Pos2::new(ahdr.right() - 56.0, ahdr.top()),
+                Vec2::new(56.0, 16.0),
+            );
+            let qa_resp = ui
+                .interact(qa_rect, ui.scope_id().with("als_queue_all"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Add all discovered audio clips from this .als set to the Song Queue");
+            ui.painter().text(
+                qa_rect.center(),
+                Align2::CENTER_CENTER,
+                "Queue All",
+                egui::FontId::proportional(9.5),
+                if qa_resp.hovered() {
+                    theme::ACCENT
+                } else {
+                    theme::DIM
+                },
+            );
+            if qa_resp.clicked() {
+                for p in &als.audio_files {
+                    state.actions.push(UiAction::EnqueueSongPath {
+                        path: p.clone(),
+                        play_now: false,
+                    });
+                }
+            }
+
+            for (i, p) in als.audio_files.iter().enumerate() {
+                let title = crate::song::display_name(p);
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(avail, 22.0), Sense::click());
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Click to play/queue: {}", p.display()));
+                ui.painter().rect_filled(
+                    r,
+                    theme::RADIUS,
+                    if resp.hovered() {
+                        theme::HOVER
+                    } else {
+                        theme::SLOT
+                    },
+                );
+                clipped_text(
+                    ui.painter(),
+                    r.shrink2(Vec2::new(6.0, 0.0)),
+                    Align2::LEFT_CENTER,
+                    &format!("+  {title}"),
+                    theme::small(),
+                    theme::TEXT,
+                );
+                if resp.clicked() {
+                    state.actions.push(UiAction::EnqueueSongPath {
+                        path: p.clone(),
+                        play_now: i == 0 && state.song.current.is_none(),
+                    });
+                }
+            }
+        }
+    }
+
     // Audio Input Guide card.
     ui.add_space(10.0);
     let src = model.status().source.0;
@@ -947,20 +1174,34 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     }
 
     ui.add_space(theme::GAP * 2.0);
-    hint(ui, "song markers and time signatures from a Live set");
+    hint(ui, "Ableton Live set (.als) — Live 9–12");
     ui.add(
         egui::TextEdit::singleline(&mut state.als_path)
             .hint_text("path to a Live set (.als)")
             .desired_width(f32::INFINITY),
     );
     let als = state.als_path.trim().to_string();
-    if ui
-        .add_enabled(!als.is_empty(), egui::Button::new("Import markers"))
-        .on_hover_text("replaces the song markers and the signature map with the Live set's")
-        .clicked()
-    {
-        out.push(Command::ImportAls { path: als });
-    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::GAP;
+        if ui
+            .button("Browse .als…")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Pick an Ableton Live Set (.als) to import markers, time sigs, BPM & audio clips")
+            .clicked()
+        {
+            state.actions.push(UiAction::PickAlsFile);
+        }
+        if ui
+            .add_enabled(!als.is_empty(), egui::Button::new("Import"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Import song markers, time signatures, BPM & audio clips from this .als path")
+            .clicked()
+        {
+            state
+                .actions
+                .push(UiAction::ImportAlsFile(std::path::PathBuf::from(als)));
+        }
+    });
 
     ui.add_space(theme::GAP * 3.0);
     let drop_w = ui.available_width();

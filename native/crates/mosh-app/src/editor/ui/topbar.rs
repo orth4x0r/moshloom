@@ -245,7 +245,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(
-            "Add / queue .mp3 or .wav songs (multi-select).\nYou can also drag & drop .mp3 / .wav files anywhere.",
+            "Add / queue .mp3 / .wav songs or import an Ableton Live Set (.als).\nYou can also drag & drop .mp3 / .wav / .als files anywhere.",
         );
     let song_active = status.source.0 == SourceKind::Song;
     painter.rect_filled(

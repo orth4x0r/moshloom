@@ -57,7 +57,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::budget::{BudgetWatch, WARMUP_FRAMES};
 use crate::core::{AppCore, Lamps, Status, default_project, window_title};
 use crate::editor::model::Command as EditorCommand;
-use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
+use crate::editor::ui::{AlsSummary, BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
     Area, Chrome, LayerMix, MasterMix, MonitorInfo, MonitorSource, OutputMode, SavedLayout,
@@ -766,6 +766,8 @@ pub enum UserEvent {
     SongState(SongState),
     /// Files selected in the background Windows Open File dialog.
     PickedSongs(Vec<PathBuf>),
+    /// An Ableton Live Set (`.als`) selected in the background Open File dialog.
+    PickedAls(PathBuf),
 }
 
 struct RenderHandle {
@@ -1522,6 +1524,7 @@ struct Shell {
     chrome: Chrome,
     layouts: Vec<(String, SavedLayout)>,
     layout_dirty: bool,
+    startup_songs: Vec<PathBuf>,
     started: bool,
 }
 
@@ -1532,6 +1535,8 @@ impl Shell {
         note: Option<String>,
         proxy: EventLoopProxy<UserEvent>,
         fps: u32,
+        als_summary: Option<AlsSummary>,
+        startup_songs: Vec<PathBuf>,
     ) -> Shell {
         let mut editor_ui = EditorUi {
             recent: read_recent(),
@@ -1539,6 +1544,13 @@ impl Shell {
         };
         if let Some(path) = path.as_deref() {
             editor_ui.project_path = path.to_string();
+        }
+        if let Some(summary) = als_summary {
+            editor_ui.als_path = summary.path.clone();
+            editor_ui.als_summary = Some(summary);
+            editor_ui.browser_tab = BrowserTab::Songs;
+        } else if !startup_songs.is_empty() {
+            editor_ui.browser_tab = BrowserTab::Songs;
         }
         let mut model = EditorModel::new(project).with_path(path);
         if let Some(note) = note.as_deref() {
@@ -1566,6 +1578,7 @@ impl Shell {
             chrome: Chrome::estimate(1.0),
             layouts: read_layouts(),
             layout_dirty: false,
+            startup_songs,
             started: false,
         }
     }
@@ -1862,6 +1875,20 @@ impl Shell {
                                 let _ = proxy.send_event(UserEvent::PickedSongs(paths));
                             }
                         });
+                }
+                UiAction::PickAlsFile => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-als-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = crate::win::open_als_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedAls(path));
+                            }
+                        });
+                }
+                UiAction::ImportAlsFile(path) => self.import_als_path(path),
+                UiAction::EnqueueSongPath { path, play_now } => {
+                    self.send(Command::EnqueueSong { path, play_now });
                 }
                 UiAction::SongTogglePlay => self.send(Command::SongTogglePlay),
                 UiAction::SongNext => self.send(Command::SongNext),
@@ -2180,7 +2207,7 @@ impl Shell {
                 }]);
             }
             "als" => {
-                self.run_editor_commands(vec![EditorCommand::ImportAls { path: path_str }]);
+                self.import_als_path(path);
             }
             "ron" => {
                 self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
@@ -2189,6 +2216,28 @@ impl Shell {
                 self.model.note(format!(
                     "unsupported drop file type: .{ext} (use .mp3/.wav/.mp4/.mov/.wgsl/.als/.ron)"
                 ));
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn import_als_path(&mut self, path: PathBuf) {
+        let path_str = path.to_string_lossy().to_string();
+        self.editor_ui.als_path = path_str.clone();
+        match mosh_als::read_als(&path) {
+            Ok(info) => {
+                self.editor_ui.als_summary = Some(als_summary_from(&path, &info));
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                self.run_editor_commands(vec![EditorCommand::ImportAls { path: path_str }]);
+            }
+            Err(err) => {
+                self.model
+                    .note(format!("could not import {}: {err}", path.display()));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
@@ -2329,6 +2378,12 @@ impl ApplicationHandler<UserEvent> for Shell {
         // Resolume startup default: only open the control window; never auto-open a stage window.
         self.create_control_window(event_loop);
         self.start_render();
+        for song in std::mem::take(&mut self.startup_songs) {
+            self.send(Command::EnqueueSong {
+                path: song,
+                play_now: false,
+            });
+        }
         if let Some(editor) = self.editor.as_ref() {
             editor.bring_to_front();
         }
@@ -2527,14 +2582,25 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
                 }
                 for path in paths {
-                    self.send(Command::EnqueueSong {
-                        path,
-                        play_now: false,
-                    });
+                    let is_als = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("als"));
+                    if is_als {
+                        self.import_als_path(path);
+                    } else {
+                        self.send(Command::EnqueueSong {
+                            path,
+                            play_now: false,
+                        });
+                    }
                 }
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
+            }
+            UserEvent::PickedAls(path) => {
+                self.import_als_path(path);
             }
         }
     }
@@ -2568,28 +2634,82 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 }
 
-/// Run the app: the project from the first argument, or the default Autopilot show.
+fn als_summary_from(path: &Path, info: &mosh_als::AlsInfo) -> AlsSummary {
+    AlsSummary {
+        name: crate::song::display_name(path),
+        path: path.to_string_lossy().to_string(),
+        creator: info.creator.clone(),
+        bpm: info.initial_bpm(),
+        markers: info.locators.len(),
+        sigs: info.time_signatures.len(),
+        scenes: info.scenes.clone(),
+        audio_files: info.audio_files.clone(),
+    }
+}
+
+/// Run the app: the project (`.ron`), Live set (`.als`), or song (`.mp3`/`.wav`) from the first
+/// argument, or the default Autopilot show.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (path, fps) = parse_args(&args);
+    let mut als_summary = None;
+    let mut startup_songs = Vec::new();
     let (project, path, note) = match path {
         None => (default_project(), None, None),
-        Some(path) => match mosh_show::io::load(&path) {
-            Ok(project) => (project, Some(path), None),
-            Err(error) => (
-                default_project(),
-                None,
-                Some(format!(
-                    "project {path} could not be read ({error}); running the default show"
-                )),
-            ),
-        },
+        Some(path) => {
+            let p = PathBuf::from(&path);
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            match ext.as_str() {
+                "als" => {
+                    let mut project = default_project();
+                    match mosh_als::read_als(&p) {
+                        Ok(info) => {
+                            let summary = als_summary_from(&p, &info);
+                            let note = format!(
+                                "imported {} ({} markers, {} time sigs, {} audio clips)",
+                                summary.name,
+                                summary.markers,
+                                summary.sigs,
+                                summary.audio_files.len()
+                            );
+                            project.arrangement.songs = info.locators;
+                            project.arrangement.sig_map = info.time_signatures;
+                            als_summary = Some(summary);
+                            (project, None, Some(note))
+                        }
+                        Err(error) => (
+                            project,
+                            None,
+                            Some(format!("Live set {path} could not be imported ({error})")),
+                        ),
+                    }
+                }
+                "mp3" | "wav" => {
+                    startup_songs.push(p);
+                    (default_project(), None, None)
+                }
+                _ => match mosh_show::io::load(&path) {
+                    Ok(project) => (project, Some(path), None),
+                    Err(error) => (
+                        default_project(),
+                        None,
+                        Some(format!(
+                            "project {path} could not be read ({error}); running the default show"
+                        )),
+                    ),
+                },
+            }
+        }
     };
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut shell = Shell::new(project, path, note, proxy, fps);
+    let mut shell = Shell::new(project, path, note, proxy, fps, als_summary, startup_songs);
     event_loop.run_app(&mut shell)?;
     shell.shutdown();
     Ok(())

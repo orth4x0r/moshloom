@@ -339,3 +339,95 @@ fn missing_master_track_returns_error() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn reads_live_12_main_track_scenes_and_audio_files() {
+    let dir = std::env::temp_dir().join(format!("mosh-als-live12-{}", std::process::id()));
+    let samples = dir.join("Samples").join("Imported");
+    fs::create_dir_all(&samples).expect("create sample dir");
+    let wav_path = samples.join("Lead Track.wav");
+    fs::write(&wav_path, b"RIFF").expect("write dummy wav");
+
+    let live12 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Ableton MajorVersion="5" MinorVersion="12.0_12049" Creator="Ableton Live 12.1">
+  <LiveSet>
+    <Locators>
+      <Locators>
+        <Locator Id="0"><Time Value="0" /><Name Value="Opening" /></Locator>
+        <Locator Id="1"><Time Value="32" /><Name Value="Drop" /></Locator>
+      </Locators>
+    </Locators>
+    <Scenes>
+      <Scene Id="0"><Name Value="Intro" /></Scene>
+      <Scene Id="1"><Name Value="" /></Scene>
+      <Scene Id="2"><Name Value="Main Drop" /></Scene>
+    </Scenes>
+    <Tracks>
+      <AudioTrack Id="0">
+        <DeviceChain>
+          <MainSequencer>
+            <Sample>
+              <ArrangerAutomation>
+                <Events>
+                  <AudioClip Id="0">
+                    <SampleRef>
+                      <FileRef>
+                        <RelativePath Value="Samples/Imported/Lead Track.wav" />
+                        <Name Value="Lead Track.wav" />
+                      </FileRef>
+                    </SampleRef>
+                  </AudioClip>
+                </Events>
+              </ArrangerAutomation>
+            </Sample>
+          </MainSequencer>
+        </DeviceChain>
+      </AudioTrack>
+    </Tracks>
+    <MainTrack>
+      <DeviceChain>
+        <Mixer>
+          <Tempo>
+            <Manual Value="132.0" />
+            <AutomationTarget Id="10" />
+          </Tempo>
+          <TimeSignature>
+            <TimeSignatures>
+              <RemoteableTimeSignature Id="0">
+                <Numerator Value="4" />
+                <Denominator Value="4" />
+                <Time Value="0" />
+              </RemoteableTimeSignature>
+            </TimeSignatures>
+          </TimeSignature>
+        </Mixer>
+      </DeviceChain>
+    </MainTrack>
+  </LiveSet>
+</Ableton>
+"#;
+    let als_path = dir.join("Live12Set.als");
+    {
+        let file = File::create(&als_path).expect("create live12 als");
+        let mut gz = GzEncoder::new(file, Compression::fast());
+        gz.write_all(live12.as_bytes()).expect("gzip live12");
+        gz.finish().expect("finish gzip");
+    }
+
+    let info = read_als(&als_path).expect("read Live 12 set");
+    assert_eq!(info.creator.as_deref(), Some("Ableton Live 12.1"));
+    assert_eq!(info.initial_bpm(), Some(132.0));
+    assert_eq!(info.locators.len(), 2);
+    assert_eq!(info.scenes, vec!["Intro".to_string(), "Main Drop".to_string()]);
+    assert_eq!(
+        info.time_signatures,
+        vec![SigChange {
+            ppq: 0.0,
+            num: 4,
+            den: 4,
+        }]
+    );
+    assert_eq!(info.audio_files, vec![wav_path.clone()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
