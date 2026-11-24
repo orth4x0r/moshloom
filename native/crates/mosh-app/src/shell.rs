@@ -757,7 +757,7 @@ enum Command {
     /// There is no stage window: keep the show running offscreen.
     DetachSurface,
     SetMode(ShowMode),
-    /// An edited project from the control window: applied on the next bar line.
+    /// An edited project from the control window: hot-applied live in place without retriggering.
     SetProject(Project),
     /// A control event from the control window (a launch, a stop, a live parameter).
     Control(ControlEvent),
@@ -1026,8 +1026,34 @@ impl RenderThread {
                         scene.rebuild_slots(&layers);
                     }
                 }
+                // If a currently playing clip switched visualizers (e.g. tunnel -> loom), drop its
+                // carried mosh buffer so the new look appears immediately without smearing the old one.
+                if let Some(scene) = self.scene.as_mut()
+                    && let Some(visuals) = scene.visuals.as_mut()
+                {
+                    let old_clips = &self.core.show().project().clips;
+                    for (layer_idx, slot) in scene.slots.iter().enumerate() {
+                        let Some(clip_id) = slot.last_clip else { continue };
+                        let old_vis = old_clips
+                            .iter()
+                            .find(|c| c.id == clip_id)
+                            .map(|c| c.visualizer.as_str());
+                        let new_vis = project
+                            .clips
+                            .iter()
+                            .find(|c| c.id == clip_id)
+                            .map(|c| c.visualizer.as_str());
+                        if old_vis != new_vis {
+                            visuals.mosh.invalidate(layer_idx);
+                        }
+                    }
+                }
                 self.project_layers = project.session.layers.clone();
-                self.core.queue_project(project);
+                self.core.update_project(project);
+                if self.master.hold {
+                    self.hold_dirty = true;
+                    self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                }
             }
             Command::Control(event) => self.core.queue_control(event),
             Command::SetMasterMix(master) => {
@@ -1966,6 +1992,7 @@ impl Shell {
 
     fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) {
         let mut applied = false;
+        let mut live_events = Vec::new();
         for command in commands {
             let file = match &command {
                 EditorCommand::OpenProject { path } | EditorCommand::SaveProject { path } => {
@@ -1984,9 +2011,7 @@ impl Shell {
             if let Some(event) = outcome.launch {
                 self.send(Command::Control(event));
             }
-            for event in outcome.live {
-                self.send(Command::Control(event));
-            }
+            live_events.extend(outcome.live);
             if let Some(path) = file {
                 self.editor_ui.note_recent(&path);
                 self.editor_ui.project_path = path;
@@ -1994,7 +2019,13 @@ impl Shell {
             }
         }
         if let Some(project) = self.model.handoff() {
+            // `SetProject` updates the running show immediately in place, so sending redundant
+            // `SetParam` control overrides alongside it would freeze beat pulse and audio mod.
             self.send(Command::SetProject(project));
+        } else {
+            for event in live_events {
+                self.send(Command::Control(event));
+            }
         }
         if applied {
             self.update_title();

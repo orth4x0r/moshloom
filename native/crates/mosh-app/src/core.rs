@@ -1072,6 +1072,16 @@ impl AppCore {
         self.leds = Some(next);
     }
 
+    /// Apply an edited project to the running show immediately in place, without restarting the
+    /// show or retriggering currently playing clips.
+    ///
+    /// Clears any older bar-queued project so a stale edit cannot overwrite a newer live one.
+    pub fn update_project(&mut self, project: Project) {
+        self.pending_project = None;
+        self.controls.set_midi_learn(&project.midi_learn);
+        self.show.update_project(project);
+    }
+
     /// Give the show an edited project. It is swapped in on the next bar line, never mid-phrase.
     ///
     /// A newer project replaces one that has not been applied yet: only the last edit matters,
@@ -1091,18 +1101,7 @@ impl AppCore {
         self.queued.push(event);
     }
 
-    /// Swap in the queued project if this frame is a bar line.
-    ///
-    /// `mosh-show` owns `Show` and has no way to replace its project, so the show is rebuilt from
-    /// the edited one here. The clock, the analyzer, the render thread and the stage are
-    /// untouched, which is what "without restarting" means for a set. What a rebuild costs:
-    ///
-    /// * **Arrangement** mode re-reads the playhead on this same frame, so the right clip is
-    ///   drawn immediately.
-    /// * **Session** and **Autopilot** get their layers' clips back through ordinary launch
-    ///   events, so the project's own quantize applies to them too (on the bar line itself that
-    ///   is this frame).
-    /// * Procedural clips draw again from the default seed, and a transition in progress ends.
+    /// Swap in the queued project in place if this frame is a bar line.
     fn apply_pending_project(&mut self, f: &mosh_core::AnalysisFrame) {
         let can_swap =
             f.source == TransportSource::None || crossed_bar(self.last.as_ref(), f);
@@ -1112,13 +1111,7 @@ impl AppCore {
         let Some(project) = self.pending_project.take() else {
             return;
         };
-        let mode = self.show.mode();
-        let mut show = Show::new(project);
-        show.set_mode(mode);
-        if mode != ShowMode::Arrangement {
-            self.events.extend(restore_cells(&show, &self.playing));
-        }
-        self.show = show;
+        self.show.update_project(project);
     }
 
     /// A transport block moved the playhead: crossing into another song restarts the intensity
@@ -1284,23 +1277,6 @@ fn crossed_bar(prev: Option<&mosh_core::AnalysisFrame>, f: &mosh_core::AnalysisF
         return false;
     }
     f.events.contains(EventFlags::BAR) || f.bar_index != prev.bar_index || f.bar_phase < prev.bar_phase
-}
-
-/// Launch events that put the clips a layer was drawing back on the rebuilt show, in their own
-/// column of the session grid. A clip that the edit removed is simply not restored.
-fn restore_cells(show: &Show, playing: &[Option<ClipId>]) -> Vec<ControlEvent> {
-    let grid = &show.project().session;
-    let mut events = Vec::new();
-    for (layer, clip) in playing.iter().enumerate() {
-        let Some(id) = *clip else { continue };
-        let scene = grid.scenes.iter().enumerate().find_map(|(scene, row)| {
-            (row.cells.get(layer) == Some(&Some(id))).then_some(scene)
-        });
-        if let Some(scene) = scene {
-            events.push(ControlEvent::LaunchClip { layer, scene });
-        }
-    }
-    events
 }
 
 /// The project the app runs with when it is started without one: an empty show in Autopilot over

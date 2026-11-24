@@ -343,3 +343,59 @@ fn bias_picks_the_level_when_the_analysis_has_none() {
     let plan = show.update(&frame(4.0, 0, bar()), &[ControlEvent::IntensityBias(1.0)]);
     assert_eq!(plan.layers[0].params.p[0], 1.0, "a full bias did not reach level 4");
 }
+
+#[test]
+fn update_project_applies_clip_edits_live_without_retriggering() {
+    use mosh_core::{AudioModSource, BlendMode, EffectKind, EffectSlot, ParamMod};
+
+    let mut proj = project(
+        ShowMode::Session,
+        vec![clip(1), clip(2)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    );
+    let mut show = mosh_show::Show::new(proj.clone());
+
+    // Launch clip 1 on bar 0.
+    let plan = show.update(&frame(0.0, 2, bar()), &[ControlEvent::LaunchClip { layer: 0, scene: 0 }]);
+    assert_eq!(plan.layers[0].clip, Some(1));
+    assert_eq!(plan.layers[0].visualizer.as_deref(), Some("tunnel"));
+    assert_eq!(plan.layers[0].params.palette, 0);
+    assert!(plan.layers[0].effects.is_empty());
+
+    // Freeze p0 via a MIDI-style SetParam first to verify clip edits also clear stale manual_p.
+    let frozen = show.update(
+        &frame(0.5, 2, EventFlags::empty()),
+        &[ControlEvent::SetParam { layer: 0, index: 0, value: 0.11 }],
+    );
+    assert!((frozen.layers[0].params.p[0] - 0.11).abs() < 1e-6);
+
+    // Edit EVERY clip & layer property mid-bar, without launching/retriggering anything.
+    proj.clips[0].params.p[0] = 0.8;
+    proj.clips[0].params.palette = 5;
+    proj.clips[0].params.seed = 4242;
+    proj.clips[0].visualizer = "loom".into();
+    proj.clips[0].ranges[1][0] = ParamRange { lo: 0.25, hi: 0.75 }; // level 2: 0.25 + 0.5*0.8 = 0.65
+    proj.clips[0].param_mods[1] = ParamMod { source: AudioModSource::Low, amount: 0.4 };
+    proj.clips[0].effects.push(EffectSlot { kind: EffectKind::Mirror, amount: 0.7, param: 0.3 });
+    proj.session.layers[0].blend = BlendMode::Add;
+    proj.session.layers[0].opacity = 0.6;
+    show.update_project(proj);
+
+    // Next mid-bar frame: clip 1 is STILL playing (no retrigger, no cut), and ALL edits are live!
+    let mut mid = frame(1.0, 2, EventFlags::empty());
+    mid.bands[0] = 0.5;
+    let plan = show.update(&mid, &[]);
+    let layer = &plan.layers[0];
+    assert_eq!(layer.clip, Some(1));
+    assert_eq!(layer.visualizer.as_deref(), Some("loom"));
+    assert_eq!(layer.params.palette, 5);
+    assert_eq!(layer.params.seed, 4242);
+    assert_eq!(layer.seed, 4242);
+    assert!((layer.params.p[0] - 0.65).abs() < 1e-5, "p0 = {}", layer.params.p[0]);
+    // p1 base 0.5 + low(0.5) * 0.4 = 0.70 inside 0..1 range
+    assert!((layer.params.p[1] - 0.70).abs() < 1e-5, "p1 = {}", layer.params.p[1]);
+    assert_eq!(layer.effects.len(), 1);
+    assert_eq!(layer.effects[0].kind, EffectKind::Mirror);
+    assert_eq!(layer.blend, BlendMode::Add);
+    assert!((layer.opacity - 0.6).abs() < 1e-6);
+}

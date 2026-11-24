@@ -207,6 +207,117 @@ impl Show {
         &self.project
     }
 
+    /// Replace the project in place without restarting the show or retriggering playing clips.
+    ///
+    /// Currently playing layers keep their active clip, transition, follow timer, and arrangement
+    /// override, while any edit to a playing clip's parameters, ranges, pulse depth, audio
+    /// modulation, palette, seed, visualizer, effects, or layer blend/opacity takes effect on the
+    /// very next `update()` frame.
+    pub fn update_project(&mut self, mut project: Project) {
+        let new_layers = project.session.layers.len().max(project.arrangement.lanes.len());
+        let scene_count = project.session.scenes.len();
+        self.layers.resize_with(new_layers, LayerRt::default);
+        self.pending.retain(|p| match p.action {
+            Action::Cell { layer, scene } => layer < new_layers && scene < scene_count,
+            Action::Scene(scene) => scene < scene_count,
+            Action::Stop(layer) => layer < new_layers,
+        });
+
+        for (layer_idx, state) in self.layers.iter_mut().enumerate() {
+            // If the layer's authored opacity changed in the project (slider edit / undo / redo),
+            // clear any stale live override so the updated project opacity takes effect at once.
+            let old_opacity = self.project.session.layers.get(layer_idx).map(|l| l.opacity);
+            let new_opacity = project.session.layers.get(layer_idx).map(|l| l.opacity);
+            if old_opacity != new_opacity {
+                state.opacity = None;
+            }
+
+            if let Some(id) = state.clip {
+                let old_clip = self.project.clips.iter().find(|c| c.id == id);
+                let new_clip = project.clips.iter().find(|c| c.id == id);
+                match new_clip {
+                    None => {
+                        state.clip = None;
+                        state.scene = None;
+                        state.base = [0.0; 8];
+                        state.seed = 0;
+                        state.transition = None;
+                        state.transition_beats = 0.0;
+                        state.bars_playing = 0;
+                        state.manual_p = [None; 8];
+                    }
+                    Some(nc) => {
+                        if nc.follow != FollowAction::RandomProcedural {
+                            state.base = authored_positions(nc);
+                            state.seed = nc.params.seed;
+                        } else if let Some(oc) = old_clip {
+                            for i in 0..8 {
+                                if (nc.params.p[i] - oc.params.p[i]).abs() > 1e-6 {
+                                    state.base[i] = nc.params.p[i].clamp(0.0, 1.0);
+                                }
+                            }
+                            if nc.params.seed != oc.params.seed {
+                                state.seed = nc.params.seed;
+                            }
+                        } else {
+                            state.base = authored_positions(nc);
+                            state.seed = nc.params.seed;
+                        }
+
+                        // Drop manual parameter freezes on any slot whose authored value, range,
+                        // pulse depth, or audio modulation was edited, while keeping untouched
+                        // MIDI-CC overrides intact.
+                        match old_clip {
+                            Some(oc) => {
+                                let pulse_changed = nc.pulse_depth != oc.pulse_depth;
+                                for i in 0..8 {
+                                    let p_changed = (nc.params.p[i] - oc.params.p[i]).abs() > 1e-6;
+                                    let range_changed =
+                                        (0..4).any(|lvl| nc.ranges[lvl][i] != oc.ranges[lvl][i]);
+                                    let mod_changed = nc.param_mods[i] != oc.param_mods[i];
+                                    if p_changed || range_changed || mod_changed || pulse_changed {
+                                        state.manual_p[i] = None;
+                                    }
+                                }
+                            }
+                            None => {
+                                state.manual_p = [None; 8];
+                            }
+                        }
+
+                        // Keep the layer's scene pointer aligned if rows were moved or removed.
+                        if let Some(sc) = state.scene
+                            && session::cell(&project.session, layer_idx, sc) != Some(id)
+                        {
+                            state.scene = (0..scene_count)
+                                .find(|&s| session::cell(&project.session, layer_idx, s) == Some(id));
+                        }
+                    }
+                }
+            }
+
+            if let Some(tr) = state.transition
+                && tr
+                    .from
+                    .is_some_and(|from_id| !project.clips.iter().any(|c| c.id == from_id))
+            {
+                state.transition = None;
+                state.transition_beats = 0.0;
+            }
+        }
+
+        if self.scene.is_some_and(|s| s >= scene_count) {
+            self.scene = None;
+        }
+        let max_songs = project.arrangement.songs.len().max(scene_count);
+        if self.song.is_some_and(|s| s >= max_songs) {
+            self.song = None;
+        }
+
+        project.mode = self.mode;
+        self.project = project;
+    }
+
     /// The song the show is in: the arrangement marker under the playhead in Arrangement mode,
     /// or the song last selected with `SelectSong`.
     pub fn song(&self) -> Option<usize> {

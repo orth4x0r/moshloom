@@ -648,3 +648,76 @@ fn preview_launch_reaches_the_show() {
         Err(EditorError::BadCell { layer: 4, scene: 0 })
     );
 }
+
+/// Live clip adjustments (params, palette, seed, effects, visualizer, ranges) take effect on the
+/// very next frame without waiting for a bar line or retriggering the clip, even mid-bar or paused.
+#[test]
+fn live_clip_adjustments_update_immediately_without_retriggering() {
+    let source = Script::with_block(transport_block(0.0));
+    let handle = source.clone();
+    let mut core = AppCore::new(
+        clip_project(),
+        InputMux::new(Some(Box::new(source)), None),
+        Controls::new(Vec::new()),
+    );
+    let start = Instant::now();
+
+    // Launch clip 7 on bar 0 so it is actively playing.
+    core.queue_control(mosh_core::ControlEvent::LaunchClip { layer: 0, scene: 0 });
+    let first = core.step(start);
+    assert_eq!(first.plan.layers[0].clip, Some(7));
+    assert_eq!(first.plan.layers[0].visualizer.as_deref(), Some("tunnel"));
+    assert_eq!(first.plan.layers[0].params.palette, 0);
+    assert!(first.plan.layers[0].effects.is_empty());
+
+    // Edit clip 7 mid-bar (ppq 1.0 — NOT a bar line) and apply live via `update_project`.
+    let mut model = EditorModel::new(core.show().project().clone());
+    model
+        .apply(Command::SetClipParam {
+            clip: 7,
+            index: 0,
+            value: 0.85,
+        })
+        .expect("param");
+    model
+        .apply(Command::SetPalette {
+            clip: 7,
+            palette: 4,
+        })
+        .expect("palette");
+    model
+        .apply(Command::SetSeed {
+            clip: 7,
+            seed: 999,
+        })
+        .expect("seed");
+    model
+        .apply(Command::AddEffect {
+            clip: 7,
+            kind: EffectKind::Fold,
+        })
+        .expect("add effect");
+    model
+        .apply(Command::SetVisualizer {
+            clip: 7,
+            visualizer: "loom".to_string(),
+        })
+        .expect("visualizer");
+    core.update_project(model.handoff().expect("edited project"));
+
+    // Step mid-bar WITHOUT retriggering: clip 7 stays playing and every edit is visible now.
+    handle.set_block(transport_block(1.0));
+    let next = core.step(start + Duration::from_millis(16));
+    let layer = &next.plan.layers[0];
+    assert_eq!(layer.clip, Some(7), "clip must stay playing without retriggering");
+    assert_eq!(layer.visualizer.as_deref(), Some("loom"));
+    assert_eq!(layer.params.palette, 4);
+    assert_eq!(layer.params.seed, 999);
+    assert_eq!(layer.effects.len(), 1);
+    assert_eq!(layer.effects[0].kind, EffectKind::Fold);
+    assert!(
+        layer.params.p[0] >= 0.85 - 1e-5,
+        "p0 should reflect edited value (plus any beat pulse): {}",
+        layer.params.p[0]
+    );
+}
