@@ -55,6 +55,7 @@ pub enum BrowserTab {
     #[default]
     Visuals,
     Fx,
+    Songs,
     Presets,
     Show,
 }
@@ -112,6 +113,22 @@ pub enum UiAction {
     ToggleVirtualOut,
     /// Compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reloading.
     LoadCustomShader(PathBuf),
+    /// Open native Windows multi-select file dialog to pick `.mp3` / `.wav` songs.
+    PickSongFiles,
+    /// Toggle play / pause on the built-in song player.
+    SongTogglePlay,
+    /// Advance to the next song in the Up-Next queue (or restart current).
+    SongNext,
+    /// Seek the currently playing song to `seconds`.
+    SongSeek(f64),
+    /// Immediately play queued song at index `usize`.
+    SongPlayQueued(usize),
+    /// Remove queued song at index `usize` from the Up-Next queue.
+    SongRemoveQueued(usize),
+    /// Clear all songs from the Up-Next queue.
+    SongClearQueue,
+    /// Eject the current song and return audio input to Live / Loopback.
+    SongEject,
 }
 
 /// One detected OS display shown in the top bar's Output dropdown.
@@ -298,6 +315,8 @@ pub struct EditorUi {
     pub hovered_file: Option<String>,
     /// Registered custom `.wgsl` shader names (without the `custom:` prefix).
     pub custom_shaders: Vec<String>,
+    /// Live state of the built-in `.mp3` / `.wav` song player and Up-Next queue.
+    pub song: crate::song::SongState,
     /// The dice button's generator state.
     pub seed_state: u64,
 }
@@ -343,6 +362,7 @@ impl Default for EditorUi {
             virtual_out: false,
             hovered_file: None,
             custom_shaders: Vec::new(),
+            song: crate::song::SongState::default(),
             seed_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
@@ -795,7 +815,7 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     painter.text(
         egui::pos2(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "Supports .mp4 / .mov (HAP) video · .wgsl custom shaders (hot-reload) · .als Live sets · .ron shows",
+        "Supports .mp3 / .wav songs · .mp4 / .mov video · .wgsl shaders · .als Live sets · .ron shows",
         theme::small(),
         theme::DIM,
     );
@@ -982,10 +1002,10 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             &labels,
             kinds.iter().position(|kind| *kind == quantize),
             &[
-                "launch at once",
-                "launch on the next beat",
-                "launch on the next bar",
-                "launch on the next phrase (4 bars)",
+                "Launch clips immediately (no queue wait)",
+                "Queue clip launches until the next beat (instant if no beat grid)",
+                "Queue clip launches until the next bar (instant if no beat grid)",
+                "Queue clip launches until the next 4-bar phrase (instant if no beat grid)",
             ],
         ) {
             out.push(Command::SetQuantize(kinds[index]));
@@ -1057,9 +1077,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     } else if state.recording {
         "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
     } else if model.modified() {
-        "Edits land on next bar · Drag Visuals/FX to grid · Drop .mp4/.wgsl anywhere · ? shortcuts"
+        "Edits land on next bar · + Song or drop .mp3/.wav · Drag Visuals/FX to grid · ? shortcuts"
     } else {
-        "Click play triangle to launch · Drag panel edges to resize · Drop .mp4/.wgsl · ? shortcuts"
+        "+ Song or drop .mp3/.wav for music · Click play triangle to launch · Drag panel edges · ? shortcuts"
     };
     let message = Rect::from_min_max(
         egui::pos2(left_edge + pad * 0.5, rect.top()),

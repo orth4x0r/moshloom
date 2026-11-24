@@ -50,6 +50,8 @@ pub const PLUGIN_REOPEN_AFTER: Duration = Duration::from_secs(30);
 /// Which input the app is analysing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SourceKind {
+    /// Built-in Song Player (`.mp3` / `.wav` file playing directly inside ilanaVisual).
+    Song,
     /// The tap plugin's shared memory, with Ableton's transport.
     Plugin,
     /// WASAPI loopback of the render endpoint, with no transport.
@@ -62,6 +64,7 @@ pub enum SourceKind {
 impl SourceKind {
     pub fn label(self) -> &'static str {
         match self {
+            SourceKind::Song => "song",
             SourceKind::Plugin => "plugin",
             SourceKind::Loopback => "loopback",
             SourceKind::Silent => "silent",
@@ -257,10 +260,12 @@ impl ControlSource for ApcInput {
     }
 }
 
-/// The audio inputs, with the loopback fallback policy.
+/// The audio inputs, with the built-in song player and loopback fallback policy.
 pub struct InputMux {
+    song: Option<Box<dyn AudioSource>>,
     plugin: Option<Box<dyn AudioSource>>,
     loopback: Option<Box<dyn AudioSource>>,
+    song_scratch: Vec<AudioBlock>,
     plugin_scratch: Vec<AudioBlock>,
     loopback_scratch: Vec<AudioBlock>,
     active: SourceKind,
@@ -278,8 +283,10 @@ impl InputMux {
     /// A mux over sources the caller owns (tests, and the shell's explicit fallbacks).
     pub fn new(plugin: Option<Box<dyn AudioSource>>, loopback: Option<Box<dyn AudioSource>>) -> Self {
         InputMux {
+            song: None,
             plugin,
             loopback,
+            song_scratch: Vec::new(),
             plugin_scratch: Vec::new(),
             loopback_scratch: Vec::new(),
             active: SourceKind::Silent,
@@ -291,6 +298,11 @@ impl InputMux {
             fallbacks: 0,
             switches: 0,
         }
+    }
+
+    /// Attach the built-in song player's audio source (takes priority while a song is loaded).
+    pub fn set_song(&mut self, song: Box<dyn AudioSource>) {
+        self.song = Some(song);
     }
 
     /// The app's mux: attaches to the plugin when it can and opens loopback capture when the
@@ -360,6 +372,19 @@ impl InputMux {
 
     /// Poll every source and append the blocks of the active one to `out`.
     pub fn poll(&mut self, now: Instant, out: &mut Vec<AudioBlock>) -> SourceKind {
+        // When the built-in Song Player has an active loaded song, it takes priority cleanly.
+        if let Some(song) = self.song.as_mut() {
+            self.song_scratch.clear();
+            if song.poll(&mut self.song_scratch) {
+                if self.active != SourceKind::Song {
+                    self.switches += 1;
+                    self.active = SourceKind::Song;
+                }
+                out.append(&mut self.song_scratch);
+                return SourceKind::Song;
+            }
+        }
+
         if self.plugin.is_none() && self.auto_open && retry_due(&mut self.plugin_retry_at, now) {
             self.plugin = PluginInput::open().map(|input| Box::new(input) as Box<dyn AudioSource>);
         }
@@ -411,6 +436,7 @@ impl InputMux {
         }
 
         match kind {
+            SourceKind::Song => out.append(&mut self.song_scratch),
             SourceKind::Plugin => out.append(&mut self.plugin_scratch),
             SourceKind::Loopback => {
                 // The plugin's stale blocks are not audio that is still playing.
@@ -855,6 +881,17 @@ impl AppCore {
         self.midi_learn_arm = target;
     }
 
+    /// Attach the built-in song player's audio source to `InputMux`.
+    pub fn set_song_source(&mut self, song: Box<dyn AudioSource>) {
+        self.inputs.set_song(song);
+    }
+
+    /// Reset intensity history when advancing to a new song in the built-in Song Player.
+    pub fn trigger_song_start(&mut self) {
+        self.analyzer.song_start();
+        self.song_starts += 1;
+    }
+
     /// Sync learned MIDI bindings from the editor's project immediately.
     pub fn set_midi_learn(&mut self, bindings: &[MidiBinding]) {
         self.controls.set_midi_learn(bindings);
@@ -1067,7 +1104,9 @@ impl AppCore {
     ///   is this frame).
     /// * Procedural clips draw again from the default seed, and a transition in progress ends.
     fn apply_pending_project(&mut self, f: &mosh_core::AnalysisFrame) {
-        if self.pending_project.is_none() || !crossed_bar(self.last.as_ref(), f) {
+        let can_swap =
+            f.source == TransportSource::None || crossed_bar(self.last.as_ref(), f);
+        if self.pending_project.is_none() || !can_swap {
             return;
         }
         let Some(project) = self.pending_project.take() else {

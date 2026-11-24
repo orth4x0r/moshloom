@@ -229,9 +229,55 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         out.push(Command::SetMode(modes[index]));
     }
 
-    // Source: is Live connected.
-    let area = group(&mut x, plan.source(), "SOURCE");
+    // Source: built-in Song player, Ableton Live Tap, System Loopback, or Silent.
+    let area = group(&mut x, plan.source(), if plan.compact { "SRC" } else { "SOURCE" });
+    // Compact "+ Song" button tucked beside the SOURCE caption (0 px impact on TopBarPlan).
+    let song_btn_w = if plan.compact { 34.0 } else { 38.0 };
+    let song_btn_rect = Rect::from_min_size(
+        Pos2::new(area.right() - song_btn_w, top - 2.0),
+        Vec2::new(song_btn_w, 14.0),
+    );
+    let song_btn_resp = ui
+        .interact(
+            song_btn_rect,
+            ui.scope_id().with("top_add_song"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(
+            "Add / queue .mp3 or .wav songs (multi-select).\nYou can also drag & drop .mp3 / .wav files anywhere.",
+        );
+    let song_active = status.source.0 == SourceKind::Song;
+    painter.rect_filled(
+        song_btn_rect,
+        3.0,
+        if song_active {
+            theme::ACCENT_DIM
+        } else if song_btn_resp.hovered() {
+            theme::ACCENT
+        } else {
+            theme::RAISED
+        },
+    );
+    painter.text(
+        song_btn_rect.center(),
+        Align2::CENTER_CENTER,
+        if plan.compact { "+Sng" } else { "+Song" },
+        egui::FontId::proportional(8.5),
+        if song_btn_resp.hovered() && !song_active {
+            theme::ON_ACCENT
+        } else if song_active {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        },
+    );
+    if song_btn_resp.clicked() {
+        state.actions.push(UiAction::PickSongFiles);
+    }
+
     let (dot, label) = match status.source.0 {
+        SourceKind::Song => (theme::ACCENT, "Song"),
         SourceKind::Plugin => (theme::ACCENT, "Live"),
         SourceKind::Loopback => (theme::WARN, if plan.compact { "loop" } else { "loopback" }),
         SourceKind::Silent => (theme::FAINT, "silent"),
@@ -244,14 +290,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         theme::strong(),
         theme::TEXT,
     );
-    ui.interact(area, ui.scope_id().with("source"), egui::Sense::hover())
+    let source_resp = ui
+        .interact(area, ui.scope_id().with("source"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(match status.source.0 {
-            SourceKind::Plugin => "the ilanaVisual Tap plugin on Live's master: audio and transport",
-            SourceKind::Loopback => {
-                "no plugin: listening to the sound card, tempo and bars are estimated"
+            SourceKind::Song => {
+                "Built-in Song player: playing audio to speakers & driving visuals in sync.\nClick to open the Songs & Queue tab."
             }
-            SourceKind::Silent => "no audio at all: the show keeps drawing",
+            SourceKind::Plugin => {
+                "Ableton Live Tap plugin on master: audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
+            }
+            SourceKind::Loopback => {
+                "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+Song' / drop an .mp3 or .wav file."
+            }
+            SourceKind::Silent => {
+                "No audio detected yet.\nClick '+Song' or drop an .mp3/.wav file, or play music on your PC."
+            }
         });
+    if source_resp.clicked() {
+        state.browser_tab = crate::editor::ui::BrowserTab::Songs;
+        if !model.panels().browser {
+            out.push(Command::SetBrowser(true));
+        }
+    }
 
     let area = group(&mut x, TEMPO, if status.manual_bpm { "MAN" } else { "BPM" });
     // Compact TAP button tucked beside the BPM caption so it adds 0 px to the top bar plan.
@@ -352,10 +413,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     if plan.song > 0.0 {
         let area = group(&mut x, plan.song, "SONG");
-        let name = status
-            .song
-            .and_then(|song| project.arrangement.songs.get(usize::from(song)))
-            .map(|song| song.name.as_str());
+        let name = state.song.current.as_deref().or_else(|| {
+            status
+                .song
+                .and_then(|song| project.arrangement.songs.get(usize::from(song)))
+                .map(|song| song.name.as_str())
+        });
         clipped_text(
             &painter,
             area,

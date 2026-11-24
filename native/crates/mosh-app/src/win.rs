@@ -60,6 +60,115 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
+/// Open the native Windows file picker for `.mp3` and `.wav` audio tracks (multi-select enabled).
+/// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
+pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        hwnd_owner: isize,
+        hinstance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: usize,
+        template_name: *const u16,
+        pv_reserved: *mut std::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let filter: Vec<u16> = OsStr::new("Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0All Files (*.*)\0*.*\0\0")
+        .encode_wide()
+        .collect();
+    let title: Vec<u16> = OsStr::new("Add Song(s) to ilanaVisual\0")
+        .encode_wide()
+        .collect();
+    let mut buf = vec![0u16; 32_768];
+
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        hinstance: 0,
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: buf.as_mut_ptr(),
+        max_file: buf.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: OFN_EXPLORER
+            | OFN_ALLOWMULTISELECT
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR,
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: 0,
+        template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    // Parse double-NUL terminated list: either [full_path, ""] (single) or [dir, f1, f2, ""] (multi).
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..].iter().position(|&c| c == 0).unwrap_or(0) + start;
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|name| dir.join(name)).collect()
+        }
+    }
+}
+
 /// A monitor's work area (the desktop without the taskbar) as `(x, y, width, height)` relative
 /// to the monitor's own top-left corner, or `None` when the system will not say.
 ///

@@ -14,10 +14,11 @@
 use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
 use mosh_core::EffectKind;
 
+use crate::core::SourceKind;
 use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
-use crate::editor::ui::{BrowserTab, DragPayload, EditorUi, thumb_params};
+use crate::editor::ui::{BrowserTab, DragPayload, EditorUi, UiAction, thumb_params};
 
 pub const WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
@@ -41,6 +42,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let tabs = [
         BrowserTab::Visuals,
         BrowserTab::Fx,
+        BrowserTab::Songs,
         BrowserTab::Presets,
         BrowserTab::Show,
     ];
@@ -50,11 +52,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         ui,
         tab_rect,
         "browser_tabs",
-        &["Visuals", "FX", "Presets", "Show"],
+        &["Visual", "FX", "Songs", "Preset", "Show"],
         tabs.iter().position(|t| *t == state.browser_tab),
         &[
             "Visualizers and shader packs (drag to slot or lane)",
-            "Post-processing FX devices (click to add to selected clip)",
+            "Post-processing FX devices (click to add or drag to slot)",
+            "Built-in .mp3 / .wav Song Player & Up-Next Queue",
             "Saved clip look presets",
             "Project file, recent shows, and Ableton Live (.als) import",
         ],
@@ -62,12 +65,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.browser_tab = tabs[index];
     }
 
-    if state.browser_tab != BrowserTab::Show {
+    if !matches!(state.browser_tab, BrowserTab::Songs | BrowserTab::Show) {
         let hint_text = match state.browser_tab {
             BrowserTab::Visuals => "filter visualizers & packs",
             BrowserTab::Fx => "filter FX devices",
             BrowserTab::Presets => "filter presets",
-            BrowserTab::Show => "",
+            BrowserTab::Songs | BrowserTab::Show => "",
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -99,6 +102,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .show(ui, |ui| match state.browser_tab {
             BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, &matches, out),
             BrowserTab::Fx => draw_fx(ui, model, &matches, out),
+            BrowserTab::Songs => draw_songs(ui, state, model),
             BrowserTab::Presets => draw_presets(ui, state, model, &matches, out),
             BrowserTab::Show => show_file(ui, state, model, out),
         });
@@ -306,6 +310,405 @@ fn draw_fx(
                 }),
             }
         }
+    }
+}
+
+fn format_mm_ss(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Built-in `.mp3` / `.wav` Song Player & Up-Next Queue.
+fn draw_songs(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) {
+    let avail = ui.available_width();
+    ui.add_space(2.0);
+
+    // Primary "+ Add Song (.mp3 / .wav)" button.
+    let (add_rect, add_resp) =
+        ui.allocate_exact_size(Vec2::new(avail, 28.0), Sense::click());
+    let add_resp = add_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(
+            "Pick one or more .mp3 / .wav files.\nFirst song plays immediately; extra songs join the Up-Next queue.",
+        );
+    ui.painter().rect_filled(
+        add_rect,
+        theme::RADIUS,
+        if add_resp.hovered() {
+            theme::ACCENT
+        } else {
+            theme::ACCENT_DIM
+        },
+    );
+    ui.painter().rect_stroke(
+        add_rect,
+        theme::RADIUS,
+        egui::Stroke::new(1.0, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        add_rect.center(),
+        Align2::CENTER_CENTER,
+        "+ Add Song (.mp3 / .wav)",
+        theme::strong(),
+        if add_resp.hovered() {
+            theme::ON_ACCENT
+        } else {
+            theme::TEXT
+        },
+    );
+    if add_resp.clicked() {
+        state.actions.push(UiAction::PickSongFiles);
+    }
+
+    ui.add_space(2.0);
+    hint(ui, "or drag & drop .mp3 / .wav files anywhere");
+    ui.add_space(6.0);
+
+    if state.song.loading {
+        let (load_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 22.0), Sense::hover());
+        ui.painter()
+            .rect_filled(load_rect, theme::RADIUS, theme::AMBER_DIM);
+        ui.painter().text(
+            load_rect.center(),
+            Align2::CENTER_CENTER,
+            "Decoding audio file…",
+            theme::small(),
+            theme::AMBER,
+        );
+        ui.add_space(4.0);
+    }
+
+    // Now Playing card.
+    if let Some(title) = state.song.current.clone() {
+        let playing = state.song.playing;
+        let dur = state.song.duration_s.max(0.0);
+        let pos = state.song.position_s.clamp(0.0, dur.max(0.001));
+        let frac = if dur > 0.01 {
+            (pos / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 92.0), Sense::hover());
+        ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
+        ui.painter().rect_stroke(
+            card,
+            theme::RADIUS,
+            egui::Stroke::new(1.0, if playing { theme::ACCENT } else { theme::AMBER }),
+            StrokeKind::Inside,
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(card.min, Vec2::new(3.0, card.height())),
+            theme::RADIUS,
+            if playing { theme::ACCENT } else { theme::AMBER },
+        );
+
+        let inner = card.shrink2(Vec2::new(9.0, 6.0));
+        ui.painter().text(
+            Pos2::new(inner.left(), inner.top()),
+            Align2::LEFT_TOP,
+            if playing { "NOW PLAYING" } else { "PAUSED" },
+            egui::FontId::proportional(9.0),
+            if playing { theme::ACCENT } else { theme::AMBER },
+        );
+
+        // Eject button top-right.
+        let eject_rect = Rect::from_min_size(
+            Pos2::new(inner.right() - 40.0, inner.top() - 2.0),
+            Vec2::new(40.0, 15.0),
+        );
+        let eject_resp = ui
+            .interact(eject_rect, ui.scope_id().with("song_eject"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Eject song and return audio input to Live / System Loopback");
+        ui.painter().rect_filled(
+            eject_rect,
+            3.0,
+            if eject_resp.hovered() {
+                theme::DANGER
+            } else {
+                theme::SLOT
+            },
+        );
+        ui.painter().text(
+            eject_rect.center(),
+            Align2::CENTER_CENTER,
+            "Eject",
+            egui::FontId::proportional(9.0),
+            if eject_resp.hovered() {
+                theme::ON_ACCENT
+            } else {
+                theme::DIM
+            },
+        );
+        if eject_resp.clicked() {
+            state.actions.push(UiAction::SongEject);
+        }
+
+        // Track title.
+        let title_rect = Rect::from_min_max(
+            Pos2::new(inner.left(), inner.top() + 15.0),
+            Pos2::new(inner.right(), inner.top() + 33.0),
+        );
+        clipped_text(
+            ui.painter(),
+            title_rect,
+            Align2::LEFT_CENTER,
+            &title,
+            theme::strong(),
+            theme::TEXT,
+        );
+
+        // Interactive scrub bar.
+        let scrub_hit = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.top() + 34.0),
+            Vec2::new(inner.width(), 14.0),
+        );
+        let scrub_resp = ui
+            .interact(
+                scrub_hit,
+                ui.scope_id().with("song_scrub"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Click or drag to seek");
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(scrub_hit.left(), scrub_hit.center().y - 2.5),
+            Vec2::new(scrub_hit.width(), 5.0),
+        );
+        ui.painter().rect_filled(bar_rect, 2.5, theme::SLOT);
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 5.0)),
+            2.5,
+            if playing { theme::ACCENT } else { theme::AMBER },
+        );
+        if (scrub_resp.clicked() || scrub_resp.dragged())
+            && dur > 0.01
+            && let Some(ptr) = scrub_resp.interact_pointer_pos()
+        {
+            let target = ((ptr.x - bar_rect.left()) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
+            state.actions.push(UiAction::SongSeek(f64::from(target) * dur));
+        }
+
+        // Time readout & transport controls.
+        let time_y = inner.top() + 50.0;
+        ui.painter().text(
+            Pos2::new(inner.left(), time_y),
+            Align2::LEFT_TOP,
+            format_mm_ss(pos),
+            egui::FontId::proportional(9.5),
+            theme::DIM,
+        );
+        ui.painter().text(
+            Pos2::new(inner.right(), time_y),
+            Align2::RIGHT_TOP,
+            format_mm_ss(dur),
+            egui::FontId::proportional(9.5),
+            theme::FAINT,
+        );
+
+        let btn_y = inner.bottom() - 20.0;
+        let play_w = (inner.width() - 4.0) * 0.56;
+        let next_w = (inner.width() - 4.0) - play_w;
+        let play_rect = Rect::from_min_size(Pos2::new(inner.left(), btn_y), Vec2::new(play_w, 20.0));
+        let next_rect = Rect::from_min_size(
+            Pos2::new(play_rect.right() + 4.0, btn_y),
+            Vec2::new(next_w, 20.0),
+        );
+        if widgets::flat_button(
+            ui,
+            play_rect,
+            "song_play_pause",
+            if playing { "Pause" } else { "Play" },
+            playing,
+        )
+        .on_hover_text("Play or pause current song")
+        .clicked()
+        {
+            state.actions.push(UiAction::SongTogglePlay);
+        }
+        let next_label = if state.song.queue.is_empty() {
+            "Restart"
+        } else {
+            "Next >>"
+        };
+        if widgets::flat_button(ui, next_rect, "song_next", next_label, false)
+            .on_hover_text(if state.song.queue.is_empty() {
+                "Restart current song from 0:00"
+            } else {
+                "Skip to the next song in the Up-Next queue"
+            })
+            .clicked()
+        {
+            state.actions.push(UiAction::SongNext);
+        }
+    } else {
+        let (empty_card, _) = ui.allocate_exact_size(Vec2::new(avail, 48.0), Sense::hover());
+        ui.painter().rect_filled(empty_card, theme::RADIUS, theme::SLOT);
+        ui.painter()
+            .rect_stroke(empty_card, theme::RADIUS, theme::line(), StrokeKind::Inside);
+        ui.painter().text(
+            Pos2::new(empty_card.center().x, empty_card.top() + 16.0),
+            Align2::CENTER_CENTER,
+            "No song loaded",
+            theme::body(),
+            theme::DIM,
+        );
+        ui.painter().text(
+            Pos2::new(empty_card.center().x, empty_card.top() + 33.0),
+            Align2::CENTER_CENTER,
+            "Click '+ Add Song' or drop .mp3/.wav",
+            egui::FontId::proportional(10.0),
+            theme::FAINT,
+        );
+    }
+
+    // Up-Next Queue list.
+    ui.add_space(8.0);
+    let q_len = state.song.queue.len();
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 18.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(hdr_rect.left(), hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("UP NEXT QUEUE ({q_len})"),
+        egui::FontId::proportional(9.5),
+        theme::DIM,
+    );
+    if q_len > 0 {
+        let clr_rect = Rect::from_min_size(
+            Pos2::new(hdr_rect.right() - 36.0, hdr_rect.top() + 1.0),
+            Vec2::new(36.0, 16.0),
+        );
+        let clr_resp = ui
+            .interact(clr_rect, ui.scope_id().with("song_clear_q"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Clear all queued songs");
+        ui.painter().text(
+            clr_rect.center(),
+            Align2::CENTER_CENTER,
+            "Clear",
+            egui::FontId::proportional(9.5),
+            if clr_resp.hovered() {
+                theme::DANGER
+            } else {
+                theme::FAINT
+            },
+        );
+        if clr_resp.clicked() {
+            state.actions.push(UiAction::SongClearQueue);
+        }
+    }
+
+    if q_len == 0 {
+        hint(
+            ui,
+            "Queue is empty. Add more .mp3/.wav files while a song is playing to line them up.",
+        );
+    } else {
+        let queue_snapshot = state.song.queue.clone();
+        for (idx, name) in queue_snapshot.iter().enumerate() {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+            let rm_rect = Rect::from_min_size(
+                Pos2::new(r.right() - 20.0, r.top() + 2.0),
+                Vec2::new(18.0, 20.0),
+            );
+            let play_rect = Rect::from_min_max(r.min, Pos2::new(rm_rect.left() - 2.0, r.bottom()));
+            let play_resp = ui
+                .interact(play_rect, ui.scope_id().with(("song_q_play", idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to play this song right now");
+            let rm_resp = ui
+                .interact(rm_rect, ui.scope_id().with(("song_q_rm", idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Remove from Up-Next queue");
+
+            ui.painter().rect_filled(
+                r,
+                theme::RADIUS,
+                if play_resp.hovered() {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                },
+            );
+            clipped_text(
+                ui.painter(),
+                play_rect.shrink2(Vec2::new(6.0, 0.0)),
+                Align2::LEFT_CENTER,
+                &format!("{}.  {}", idx + 1, name),
+                theme::body(),
+                theme::TEXT,
+            );
+            ui.painter().text(
+                rm_rect.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                theme::strong(),
+                if rm_resp.hovered() {
+                    theme::DANGER
+                } else {
+                    theme::FAINT
+                },
+            );
+            if play_resp.clicked() {
+                state.actions.push(UiAction::SongPlayQueued(idx));
+            }
+            if rm_resp.clicked() {
+                state.actions.push(UiAction::SongRemoveQueued(idx));
+            }
+        }
+    }
+
+    // Audio Input Guide card.
+    ui.add_space(10.0);
+    let src = model.status().source.0;
+    let (src_dot, src_name) = match src {
+        SourceKind::Song => (theme::ACCENT, "Active: Built-in Song Player"),
+        SourceKind::Plugin => (theme::ACCENT, "Active: Ableton Live Tap"),
+        SourceKind::Loopback => (theme::WARN, "Active: Windows System Audio"),
+        SourceKind::Silent => (theme::FAINT, "Active: Silent (no audio yet)"),
+    };
+    let (guide_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 76.0), Sense::hover());
+    ui.painter()
+        .rect_filled(guide_rect, theme::RADIUS, theme::SLOT);
+    ui.painter()
+        .rect_stroke(guide_rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
+    ui.painter().circle_filled(
+        Pos2::new(guide_rect.left() + 10.0, guide_rect.top() + 13.0),
+        3.5,
+        src_dot,
+    );
+    clipped_text(
+        ui.painter(),
+        Rect::from_min_max(
+            Pos2::new(guide_rect.left() + 18.0, guide_rect.top() + 5.0),
+            Pos2::new(guide_rect.right() - 6.0, guide_rect.top() + 21.0),
+        ),
+        Align2::LEFT_CENTER,
+        src_name,
+        theme::small(),
+        theme::TEXT,
+    );
+    for (i, line) in [
+        "1. Song: + Add Song or drop .mp3/.wav",
+        "2. PC Audio: Spotify/YouTube auto-sync",
+        "3. Live: add ilanaVisual Tap on Master",
+    ]
+    .iter()
+    .enumerate()
+    {
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(guide_rect.left() + 8.0, guide_rect.top() + 24.0 + i as f32 * 15.0),
+                Pos2::new(guide_rect.right() - 6.0, guide_rect.top() + 39.0 + i as f32 * 15.0),
+            ),
+            Align2::LEFT_CENTER,
+            line,
+            egui::FontId::proportional(10.0),
+            theme::FAINT,
+        );
     }
 }
 
@@ -575,7 +978,7 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     ui.painter().text(
         Pos2::new(drop_rect.center().x, drop_rect.top() + 31.0),
         Align2::CENTER_CENTER,
-        ".mp4 / .mov · .wgsl · .als · .ron",
+        ".mp3 / .wav · .mp4 / .mov · .wgsl · .als",
         egui::FontId::proportional(10.0),
         theme::FAINT,
     );

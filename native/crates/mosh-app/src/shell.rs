@@ -57,7 +57,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::budget::{BudgetWatch, WARMUP_FRAMES};
 use crate::core::{AppCore, Lamps, Status, default_project, window_title};
 use crate::editor::model::Command as EditorCommand;
-use crate::editor::ui::{StageDisplay, StageInfo, UiAction};
+use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
     Area, Chrome, LayerMix, MasterMix, MonitorInfo, MonitorSource, OutputMode, SavedLayout,
@@ -69,6 +69,7 @@ use crate::preview::{
     has_thumbnail, preview_size, thumb_frame,
 };
 use crate::shaders_watch::ShaderWatcher;
+use crate::song::{SongDeck, SongState};
 use crate::virtual_out::{SHM_NAME, VirtualOutput};
 use crate::win::WindowHandle;
 
@@ -704,6 +705,22 @@ enum Command {
     ToggleVirtualOut,
     /// Load, compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reload.
     LoadCustomShader(PathBuf),
+    /// Add an `.mp3` / `.wav` song to the built-in player (plays now if idle, else joins Up Next).
+    EnqueueSong { path: PathBuf, play_now: bool },
+    /// Play / pause the built-in song player.
+    SongTogglePlay,
+    /// Skip to next queued song (or restart current).
+    SongNext,
+    /// Seek current song to `seconds`.
+    SongSeek(f64),
+    /// Immediately play queued song at index `usize`.
+    SongPlayQueued(usize),
+    /// Remove queued song at index `usize`.
+    SongRemoveQueued(usize),
+    /// Clear the Up-Next song queue.
+    SongClearQueue,
+    /// Eject current song and return audio input to Live / System Loopback.
+    SongEject,
     /// Send preview frames of the stage, or stop sending them.
     SetPreview(bool),
     /// Draw one clip thumbnail.
@@ -719,6 +736,8 @@ pub enum UserEvent {
     SurfaceLost,
     /// A line for the terminal (a recovered error, a missing device).
     Note(String),
+    /// A user-visible status bar notification (e.g. song loaded / queued).
+    StatusNote(String),
     /// One frame of the stage preview.
     Preview(Picture),
     /// A clip thumbnail, or `None` when that look has no picture.
@@ -743,6 +762,10 @@ pub enum UserEvent {
         ok: bool,
         message: String,
     },
+    /// Live state of the built-in `.mp3` / `.wav` song player and Up-Next queue.
+    SongState(SongState),
+    /// Files selected in the background Windows Open File dialog.
+    PickedSongs(Vec<PathBuf>),
 }
 
 struct RenderHandle {
@@ -781,6 +804,10 @@ struct RenderThread {
     preview_send_clock: PreviewClock,
     /// Hot-reloading watcher for custom `.wgsl` files.
     shader_watcher: ShaderWatcher,
+    /// Built-in `.mp3` / `.wav` song player & Up-Next queue.
+    song_deck: SongDeck,
+    last_song_changes: u64,
+    last_sent_song: SongState,
     /// Active H.264 `.mp4` recorder, if recording.
     recorder: Option<VideoRecorder>,
     /// Active Windows shared-memory virtual output, if enabled.
@@ -806,8 +833,11 @@ impl RenderThread {
         fps: u32,
     ) -> RenderThread {
         let project_layers = project.session.layers.clone();
+        let song_deck = SongDeck::new();
+        let mut core = AppCore::open(project);
+        core.set_song_source(Box::new(song_deck.audio_source()));
         RenderThread {
-            core: AppCore::open(project),
+            core,
             project_layers,
             scene: None,
             videos: VideoBank::default(),
@@ -829,6 +859,9 @@ impl RenderThread {
             preview_clock: PreviewClock::new(PREVIEW_FPS),
             preview_send_clock: PreviewClock::new(PREVIEW_FPS),
             shader_watcher: ShaderWatcher::new(),
+            song_deck,
+            last_song_changes: 0,
+            last_sent_song: SongState::default(),
             recorder: None,
             virtual_out: None,
             thumb_queue: ThumbQueue::new(),
@@ -939,6 +972,45 @@ impl RenderThread {
             Command::ToggleRecording => self.toggle_recording(),
             Command::ToggleVirtualOut => self.toggle_virtual_out(),
             Command::LoadCustomShader(path) => self.load_custom_shader(&path),
+            Command::EnqueueSong { path, play_now } => {
+                let msg = self.song_deck.enqueue(path, play_now);
+                self.status_note(msg);
+                self.send_song_state(true);
+            }
+            Command::SongTogglePlay => {
+                self.song_deck.toggle_play();
+                self.send_song_state(true);
+            }
+            Command::SongNext => {
+                if let Some(msg) = self.song_deck.next_song() {
+                    self.status_note(msg);
+                }
+                self.send_song_state(true);
+            }
+            Command::SongSeek(seconds) => {
+                self.song_deck.seek_s(seconds);
+                self.send_song_state(true);
+            }
+            Command::SongPlayQueued(index) => {
+                if let Some(msg) = self.song_deck.play_queued(index) {
+                    self.status_note(msg);
+                }
+                self.send_song_state(true);
+            }
+            Command::SongRemoveQueued(index) => {
+                self.song_deck.remove_queued(index);
+                self.send_song_state(true);
+            }
+            Command::SongClearQueue => {
+                self.song_deck.clear_queue();
+                self.status_note("cleared Up-Next song queue".to_string());
+                self.send_song_state(true);
+            }
+            Command::SongEject => {
+                self.song_deck.eject();
+                self.status_note("song ejected — listening to Live / System Loopback".to_string());
+                self.send_song_state(true);
+            }
             Command::SetPreview(on) => self.preview_on = on,
             Command::Thumb(request) => {
                 if !has_thumbnail(&request.visualizer) {
@@ -962,6 +1034,15 @@ impl RenderThread {
             }
         }
         let frame_start = Instant::now();
+        for msg in self.song_deck.poll() {
+            self.status_note(msg);
+        }
+        let song_changes = self.song_deck.song_changes();
+        if song_changes != self.last_song_changes {
+            self.last_song_changes = song_changes;
+            self.core.trigger_song_start();
+            self.send_song_state(true);
+        }
         let frame = self.core.step(frame_start);
         self.lamps.note(frame.analysis.events, frame_start);
 
@@ -1154,7 +1235,27 @@ impl RenderThread {
             if self.recorder.is_some() || self.virtual_out.is_some() {
                 self.send_stream_state();
             }
+            self.send_song_state(false);
         }
+    }
+
+    fn send_song_state(&mut self, force: bool) {
+        let next = self.song_deck.state();
+        let changed = force
+            || next.current != self.last_sent_song.current
+            || next.playing != self.last_sent_song.playing
+            || next.loading != self.last_sent_song.loading
+            || next.queue != self.last_sent_song.queue
+            || (next.playing && (next.position_s - self.last_sent_song.position_s).abs() >= 0.25);
+        if changed {
+            self.last_sent_song = next.clone();
+            let _ = self.proxy.send_event(UserEvent::SongState(next));
+        }
+    }
+
+    fn status_note(&self, text: String) {
+        self.note(text.clone());
+        let _ = self.proxy.send_event(UserEvent::StatusNote(text));
     }
 
     fn send_stream_state(&self) {
@@ -1267,6 +1368,7 @@ impl RenderThread {
     }
 
     fn finish_outputs(&mut self) {
+        self.song_deck.eject();
         if let Some(rec) = self.recorder.take() {
             let _ = rec.finish();
         }
@@ -1750,6 +1852,24 @@ impl Shell {
                 UiAction::ToggleRecording => self.send(Command::ToggleRecording),
                 UiAction::ToggleVirtualOut => self.send(Command::ToggleVirtualOut),
                 UiAction::LoadCustomShader(path) => self.send(Command::LoadCustomShader(path)),
+                UiAction::PickSongFiles => {
+                    let proxy = self.proxy.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mosh-song-picker".into())
+                        .spawn(move || {
+                            let paths = crate::win::open_audio_files_dialog();
+                            if !paths.is_empty() {
+                                let _ = proxy.send_event(UserEvent::PickedSongs(paths));
+                            }
+                        });
+                }
+                UiAction::SongTogglePlay => self.send(Command::SongTogglePlay),
+                UiAction::SongNext => self.send(Command::SongNext),
+                UiAction::SongSeek(s) => self.send(Command::SongSeek(s)),
+                UiAction::SongPlayQueued(i) => self.send(Command::SongPlayQueued(i)),
+                UiAction::SongRemoveQueued(i) => self.send(Command::SongRemoveQueued(i)),
+                UiAction::SongClearQueue => self.send(Command::SongClearQueue),
+                UiAction::SongEject => self.send(Command::SongEject),
             }
         }
         // Detect panel resize drags independently for each visible panel so sizes persist even
@@ -2021,6 +2141,19 @@ impl Shell {
             .to_string();
         let path_str = path.to_string_lossy().to_string();
         match ext.as_str() {
+            "mp3" | "wav" => {
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                self.send(Command::EnqueueSong {
+                    path,
+                    play_now: false,
+                });
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
             "mp4" | "mov" | "mkv" | "avi" | "webm" => {
                 self.run_editor_commands(vec![EditorCommand::ImportMedia {
                     visualizer: "overlay".to_string(),
@@ -2053,8 +2186,9 @@ impl Shell {
                 self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
             }
             _ => {
-                self.model
-                    .note(format!("unsupported drop file type: .{ext} (use .mp4/.mov/.wgsl/.als/.ron)"));
+                self.model.note(format!(
+                    "unsupported drop file type: .{ext} (use .mp3/.wav/.mp4/.mov/.wgsl/.als/.ron)"
+                ));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
@@ -2331,6 +2465,12 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Note(text) => self.log(text),
+            UserEvent::StatusNote(text) => {
+                self.model.note(text);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
             UserEvent::MidiLearned(binding) => {
                 self.editor_ui.midi_armed = None;
                 self.run_editor_commands(vec![EditorCommand::SetMidiBinding(binding)]);
@@ -2370,6 +2510,27 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.model.note(message);
                 if ok && !name.is_empty() && !self.editor_ui.custom_shaders.contains(&name) {
                     self.editor_ui.custom_shaders.push(name);
+                }
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::SongState(next) => {
+                self.editor_ui.song = next;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.request_paint(Instant::now());
+                }
+            }
+            UserEvent::PickedSongs(paths) => {
+                self.editor_ui.browser_tab = BrowserTab::Songs;
+                if !self.model.panels().browser {
+                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+                }
+                for path in paths {
+                    self.send(Command::EnqueueSong {
+                        path,
+                        play_now: false,
+                    });
                 }
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());

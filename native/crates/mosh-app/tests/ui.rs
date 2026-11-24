@@ -1079,6 +1079,7 @@ fn tabbed_browser_fx_and_context_inspector_tabs() {
     for browser_tab in [
         BrowserTab::Visuals,
         BrowserTab::Fx,
+        BrowserTab::Songs,
         BrowserTab::Presets,
         BrowserTab::Show,
     ] {
@@ -1285,11 +1286,12 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 11] = [
+    let shots: [Shot; 12] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-songs", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-big-preview", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280", (1280.0, 800.0), View::Arrangement, true, true, false),
@@ -1304,7 +1306,11 @@ fn screenshots() {
         model.apply(Command::SetBrowser(browser)).expect("browser");
         model.apply(Command::SetDetail(detail)).expect("detail");
         model.apply(Command::SetHelp(help)).expect("help");
-        model.set_status(busy_status(&model, 37.5));
+        let mut status = busy_status(&model, 37.5);
+        if name.ends_with("-songs") {
+            status.source = SourceName(SourceKind::Song);
+        }
+        model.set_status(status);
         let mut harness = Harness::new(size);
         if name.ends_with("-effects") {
             harness.state.detail_page = mosh_app::editor::ui::DetailPage::Effects;
@@ -1314,6 +1320,20 @@ fn screenshots() {
         }
         if name.ends_with("-big-preview") {
             harness.state.preview_expanded = true;
+        }
+        if name.ends_with("-songs") {
+            harness.state.browser_tab = mosh_app::editor::ui::BrowserTab::Songs;
+            harness.state.song = mosh_app::song::SongState {
+                current: Some("Midnight Drive (Club Mix)".to_string()),
+                playing: true,
+                loading: false,
+                position_s: 92.0,
+                duration_s: 238.0,
+                queue: vec![
+                    "Solar Pulse".to_string(),
+                    "Velvet Horizon (VIP)".to_string(),
+                ],
+            };
         }
         harness.state.recent = vec!["C:/shows/spring tour.ron".into(), "C:/shows/demo.ron".into()];
         let preview = synthetic_picture(96, 54, 0x5e_e6_c8_40_90_c0_11);

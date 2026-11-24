@@ -208,6 +208,33 @@ fn switches_to_loopback_and_back() {
     assert_eq!(out[0].sample_rate, 48_000);
 }
 
+#[test]
+fn song_source_takes_priority_and_falls_back_on_eject() {
+    let plugin = Script::with_block(zero_block(48_000, Some(Transport::default())));
+    let song = Script::with_block(zero_block(44_100, None));
+    let song_handle = song.clone();
+    let mut mux = InputMux::new(Some(Box::new(plugin)), None);
+    mux.set_song(Box::new(song));
+
+    let mut out = Vec::new();
+    let start = Instant::now();
+
+    // While a song is loaded, SourceKind::Song takes priority over Plugin/Loopback.
+    assert_eq!(mux.poll(start, &mut out), SourceKind::Song);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].sample_rate, 44_100);
+    out.clear();
+
+    // When the song is ejected (returns alive=false), InputMux immediately falls back to Plugin.
+    song_handle.set_alive(false);
+    assert_eq!(
+        mux.poll(start + Duration::from_millis(50), &mut out),
+        SourceKind::Plugin
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].sample_rate, 48_000);
+}
+
 // Review Focus item 4: history restarts at song markers.
 #[test]
 fn song_marker_resets_intensity() {

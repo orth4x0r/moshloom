@@ -74,6 +74,12 @@ pub fn first_scene_with_content(grid: &SessionGrid) -> Option<usize> {
 /// A frame that sits exactly on a boundary gets that boundary, so a launch on the bar line
 /// happens now rather than a bar later.
 pub fn next_boundary(quantize: LaunchQuantize, f: &AnalysisFrame, bar_len: f64) -> f64 {
+    // When no beat grid is running (no Live transport, no tempo lock, no manual clock),
+    // launch immediately instead of leaving the clip stuck on "queued" waiting for a bar line
+    // that will never arrive.
+    if f.source == mosh_core::TransportSource::None {
+        return f.ppq;
+    }
     let bar_len = if bar_len > 0.0 { bar_len } else { 4.0 };
     let offset = match quantize {
         LaunchQuantize::None => 0.0,

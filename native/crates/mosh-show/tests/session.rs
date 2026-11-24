@@ -39,6 +39,26 @@ fn launch_waits_for_next_bar() {
 }
 
 #[test]
+fn launch_fires_immediately_when_no_transport_is_running() {
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![clip(1), clip(2)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+
+    // When TransportSource::None (e.g. silent / no Ableton / no tempo lock yet), a mid-bar click
+    // must fire right away rather than getting stuck on "queued" forever.
+    let mut f = frame(5.5, 2, EventFlags::empty());
+    f.source = mosh_core::TransportSource::None;
+    let plan = show.update(&f, &[ControlEvent::LaunchClip { layer: 0, scene: 1 }]);
+    assert_eq!(
+        ids(&plan),
+        vec![Some(2)],
+        "clip launch must not stall on queued when no beat transport is active"
+    );
+}
+
+#[test]
 fn launch_on_the_bar_line_applies_immediately() {
     let mut show = mosh_show::Show::new(project(
         ShowMode::Session,

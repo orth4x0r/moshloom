@@ -15,9 +15,9 @@
 //! red. The same states light the APC mini's pads (`crate::leds`).
 
 use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
-use mosh_core::{BlendMode, ControlEvent, Layer, LayerKind};
+use mosh_core::{BlendMode, ControlEvent, LaunchQuantize, Layer, LayerKind};
 
-use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
+use crate::editor::model::{Command, EditorModel, MAX_LAYERS, bar_len_at};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
 use crate::editor::ui::{
@@ -196,6 +196,29 @@ fn opacity_bar(ui: &mut egui::Ui, rect: Rect, layer: usize, opacity: f32) -> Opt
     }
     let delta = response.drag_delta().x;
     (response.dragged() && delta != 0.0).then(|| (opacity + delta / 100.0).clamp(0.0, 1.0))
+}
+
+/// Remaining beats and progress (0..1) until the next quantized launch boundary.
+fn queue_countdown(model: &EditorModel) -> Option<(f32, f32)> {
+    let status = model.status();
+    let beats_per_bar =
+        bar_len_at(&model.project().arrangement.sig_map, status.ppq).max(1.0) as f32;
+    let bar_phase = status.bar_phase.clamp(0.0, 0.999_9);
+    let beat_in_bar = bar_phase * beats_per_bar;
+    match model.project().session.quantize {
+        LaunchQuantize::None => None,
+        LaunchQuantize::Beat => {
+            let phase = beat_in_bar.fract();
+            Some(((1.0 - phase).max(0.0), phase))
+        }
+        LaunchQuantize::Bar => Some(((beats_per_bar - beat_in_bar).max(0.0), bar_phase)),
+        LaunchQuantize::Phrase => {
+            let bar_in_phrase = status.bar.rem_euclid(4) as f32;
+            let total = beats_per_bar * 4.0;
+            let elapsed = bar_in_phrase * beats_per_bar + beat_in_bar;
+            Some(((total - elapsed).max(0.0), (elapsed / total).clamp(0.0, 1.0)))
+        }
+    }
 }
 
 /// Blink phase for queued slots: on for half of every 0.4 s, and ask for the next frame.
@@ -952,12 +975,21 @@ fn slot(
         theme::body(),
         theme::TEXT,
     );
+    let countdown = if queued { queue_countdown(model) } else { None };
+    let queued_label: String;
     let state_line = if stopping {
         "stopping"
     } else if playing {
         "playing"
     } else if queued {
-        "queued"
+        queued_label = match (model.project().session.quantize, countdown) {
+            (LaunchQuantize::Beat, Some(_)) => "queued · 1b".to_string(),
+            (_, Some((rem_beats, _))) => {
+                format!("queued · {}b", rem_beats.ceil().max(1.0) as u32)
+            }
+            _ => "queued".to_string(),
+        };
+        queued_label.as_str()
     } else {
         crate::editor::model::catalog_entry(&clip.visualizer)
             .map_or(clip.visualizer.as_str(), |entry| entry.name)
@@ -1003,9 +1035,13 @@ fn slot(
         );
     }
 
-    if playing {
+    if playing || queued {
         let bar_w = (rect.width() - LAUNCH - 2.0).max(0.0);
-        let phase = status.bar_phase.clamp(0.0, 1.0);
+        let phase = if playing {
+            status.bar_phase.clamp(0.0, 1.0)
+        } else {
+            countdown.map_or(0.5, |(_, p)| p.clamp(0.0, 1.0))
+        };
         let prog_bg = Rect::from_min_size(
             Pos2::new(launch.right() + 1.0, rect.bottom() - 3.0),
             Vec2::new(bar_w, 2.0),
@@ -1014,7 +1050,7 @@ fn slot(
         painter.rect_filled(
             Rect::from_min_size(prog_bg.min, Vec2::new(bar_w * phase, 2.0)),
             0.0,
-            if state.layer_mix.is_active(column) {
+            if playing && state.layer_mix.is_active(column) {
                 theme::ACCENT
             } else {
                 theme::AMBER
