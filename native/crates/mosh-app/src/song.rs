@@ -37,6 +37,10 @@ pub struct SongState {
     pub position_s: f64,
     /// Total duration of the current song in seconds.
     pub duration_s: f64,
+    /// BPM locked from a sibling Ableton `.asd` warp analysis file, if present.
+    pub asd_bpm: Option<f32>,
+    /// Number of Ableton `.asd` warp markers active for the current track.
+    pub asd_markers: usize,
     /// Display names of upcoming songs in the Up-Next queue.
     pub queue: Vec<String>,
 }
@@ -48,6 +52,8 @@ pub struct DecodedTrack {
     pub path: PathBuf,
     pub sample_rate: u32,
     pub frames: Arc<Vec<[f32; 2]>>,
+    /// Optional Ableton `.asd` warp grid found beside this audio file.
+    pub asd: Option<mosh_als::AsdInfo>,
 }
 
 impl DecodedTrack {
@@ -59,7 +65,8 @@ impl DecodedTrack {
         }
     }
 
-    /// Decode an `.mp3` or `.wav` file into interleaved stereo `f32` frames.
+    /// Decode an `.mp3` or `.wav` file into interleaved stereo `f32` frames, automatically
+    /// loading a sibling Ableton `.asd` warp-analysis sidecar if one exists beside the file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let name = display_name(&path);
@@ -74,11 +81,15 @@ impl DecodedTrack {
             let r = if ch >= 2 { samples[base + 1] } else { l };
             frames.push([l, r]);
         }
+        let asd = mosh_als::find_companion_asd(&path)
+            .and_then(|p| mosh_als::read_asd(&p).ok())
+            .filter(|info| info.bpm.is_some() || !info.warp_markers.is_empty());
         Ok(DecodedTrack {
             name,
             path,
             sample_rate: sample_rate.max(8_000),
             frames: Arc::new(frames),
+            asd,
         })
     }
 }
@@ -128,9 +139,10 @@ impl ActivePlayback {
         let t_ctl = Arc::clone(&ctl);
         let t_frames = Arc::clone(&track.frames);
         let sample_rate = track.sample_rate;
+        let t_asd = track.asd.clone();
         let thread = std::thread::Builder::new()
             .name("mosh-song-audio".into())
-            .spawn(move || playback_loop(t_frames, sample_rate, t_ctl, tx))
+            .spawn(move || playback_loop(t_frames, sample_rate, t_asd, t_ctl, tx))
             .ok();
         ActivePlayback {
             track,
@@ -306,8 +318,14 @@ impl SongDeck {
             match res {
                 LoadResult::Ready { track, play_now } => {
                     if play_now || self.active.is_none() {
+                        let asd_note = track
+                            .asd
+                            .as_ref()
+                            .and_then(|a| a.bpm)
+                            .map(|b| format!(", ASD {b:.1} BPM"))
+                            .unwrap_or_default();
                         let msg = format!(
-                            "playing song: {} ({:.0}s, {} Hz)",
+                            "playing song: {} ({:.0}s, {} Hz{asd_note})",
                             track.name,
                             track.duration_s(),
                             track.sample_rate
@@ -356,6 +374,8 @@ impl SongDeck {
                 loading: self.loading > 0,
                 position_s: active.position_s(),
                 duration_s: active.track.duration_s(),
+                asd_bpm: active.track.asd.as_ref().and_then(|a| a.bpm),
+                asd_markers: active.track.asd.as_ref().map_or(0, |a| a.warp_markers.len()),
                 queue,
             },
             None => SongState {
@@ -364,6 +384,8 @@ impl SongDeck {
                 loading: self.loading > 0,
                 position_s: 0.0,
                 duration_s: 0.0,
+                asd_bpm: None,
+                asd_markers: 0,
                 queue,
             },
         }
@@ -424,6 +446,7 @@ impl AudioSource for SongAudioSource {
 fn playback_loop(
     frames: Arc<Vec<[f32; 2]>>,
     sample_rate: u32,
+    asd: Option<mosh_als::AsdInfo>,
     ctl: Arc<PlaybackControl>,
     tx: SyncSender<AudioBlock>,
 ) {
@@ -474,19 +497,27 @@ fn playback_loop(
             w.write_f32_stereo(slice);
         }
 
-        // 2. Push matching 256-frame interleaved stereo AudioBlocks into the analyzer.
+        // 2. Push matching 256-frame interleaved stereo AudioBlocks into the analyzer,
+        // attaching exact Ableton `.asd` warp-grid transport when available.
+        let mut block_offset = 0usize;
         for block_slice in slice.chunks(ANALYSIS_BLOCK) {
             let mut samples = Vec::with_capacity(block_slice.len() * 2);
             for &[l, r] in block_slice {
                 samples.push(l);
                 samples.push(r);
             }
+            let frame_idx = cursor + block_offset;
+            let time_s = frame_idx as f64 / f64::from(sample_rate);
+            let transport = asd
+                .as_ref()
+                .and_then(|info| info.transport_at(time_s, frame_idx as u64, true));
             let block = AudioBlock {
                 sample_rate,
                 channels: 2,
                 samples,
-                transport: None,
+                transport,
             };
+            block_offset += block_slice.len();
             if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(block) {
                 break;
             }

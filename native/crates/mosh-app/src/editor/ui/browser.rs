@@ -366,13 +366,13 @@ fn draw_songs(
         state.actions.push(UiAction::PickSongFiles);
     }
 
-    // Secondary "+ Import Ableton Set (.als)" button.
+    // Secondary "+ Import Ableton (.als / .asd)" button.
     ui.add_space(2.0);
     let (als_rect, als_resp) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::click());
     let als_resp = als_resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(
-            "Import an Ableton Live 9–12 set (.als):\nimports song markers, time signatures, BPM, scene names, and referenced .wav/.mp3 clips.",
+            "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n• .als imports song markers, time signatures, BPM, scenes & audio clips\n• .asd loads companion audio & locks exact Ableton warp-marker beat grid",
         );
     ui.painter().rect_filled(
         als_rect,
@@ -392,7 +392,7 @@ fn draw_songs(
     ui.painter().text(
         als_rect.center(),
         Align2::CENTER_CENTER,
-        "+ Import Ableton Set (.als)",
+        "+ Import Ableton (.als / .asd)",
         theme::small(),
         theme::TEXT,
     );
@@ -401,7 +401,7 @@ fn draw_songs(
     }
 
     ui.add_space(2.0);
-    hint(ui, "or drag & drop .mp3 / .wav / .als anywhere");
+    hint(ui, "or drag & drop .mp3 / .wav / .als / .asd");
     ui.add_space(6.0);
 
     if state.song.loading {
@@ -451,6 +451,30 @@ fn draw_songs(
             egui::FontId::proportional(9.0),
             if playing { theme::ACCENT } else { theme::AMBER },
         );
+        if let Some(asd_bpm) = state.song.asd_bpm {
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(inner.right() - 96.0, inner.top() - 2.0),
+                Vec2::new(52.0, 15.0),
+            );
+            ui.painter()
+                .rect_filled(badge_rect, 3.0, theme::ACCENT_DIM);
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("ASD {asd_bpm:.0}"),
+                egui::FontId::proportional(8.5),
+                theme::ACCENT,
+            );
+            ui.interact(
+                badge_rect,
+                ui.scope_id().with("song_asd_badge"),
+                Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "Ableton .asd warp grid active: {asd_bpm:.1} BPM ({} warp markers)",
+                state.song.asd_markers
+            ));
+        }
 
         // Eject button top-right.
         let eject_rect = Rect::from_min_size(
@@ -1219,7 +1243,7 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     ui.painter().text(
         Pos2::new(drop_rect.center().x, drop_rect.top() + 31.0),
         Align2::CENTER_CENTER,
-        ".mp3 / .wav · .mp4 / .mov · .wgsl · .als",
+        ".mp3/.wav · .als/.asd · .mp4 · .wgsl",
         egui::FontId::proportional(10.0),
         theme::FAINT,
     );

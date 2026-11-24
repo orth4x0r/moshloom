@@ -837,7 +837,7 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     painter.text(
         egui::pos2(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "Supports .mp3 / .wav songs · .mp4 / .mov video · .wgsl shaders · .als Live sets · .ron shows",
+        "Supports .mp3 / .wav · .als / .asd Ableton · .mp4 / .mov video · .wgsl shaders · .ron",
         theme::small(),
         theme::DIM,
     );
@@ -1099,9 +1099,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     } else if state.recording {
         "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
     } else if model.modified() {
-        "Edits land on next bar · +Song or drop .mp3/.wav/.als · Drag Visuals/FX to grid · ? shortcuts"
+        "Edits land on next bar · +Song or drop .mp3/.wav/.als/.asd · Drag Visuals/FX · ? shortcuts"
     } else {
-        "+Song or drop .mp3/.wav/.als · Click play triangle to launch · Drag panel edges · ? shortcuts"
+        "+Song or drop .mp3/.wav/.als/.asd · Click play triangle to launch · Drag panel edges · ? shortcuts"
     };
     let message = Rect::from_min_max(
         egui::pos2(left_edge + pad * 0.5, rect.top()),

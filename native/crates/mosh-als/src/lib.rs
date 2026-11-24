@@ -37,6 +37,9 @@
 //! * **Junk.** Points with a non-finite value are dropped, as are time-signature enum values that
 //!   [`decode_time_signature`] does not know: a guessed meter is worse than a missing one.
 
+pub mod asd;
+pub use asd::{AsdError, AsdInfo, WarpMarker, find_companion_asd, find_companion_audio, read_asd};
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs::File;

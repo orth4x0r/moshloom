@@ -1329,6 +1329,8 @@ fn screenshots() {
                 loading: false,
                 position_s: 92.0,
                 duration_s: 238.0,
+                asd_bpm: Some(128.0),
+                asd_markers: 4,
                 queue: vec![
                     "Solar Pulse".to_string(),
                     "Velvet Horizon (VIP)".to_string(),

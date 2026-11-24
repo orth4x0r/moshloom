@@ -2209,12 +2209,15 @@ impl Shell {
             "als" => {
                 self.import_als_path(path);
             }
+            "asd" => {
+                self.import_asd_path(path);
+            }
             "ron" => {
                 self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
             }
             _ => {
                 self.model.note(format!(
-                    "unsupported drop file type: .{ext} (use .mp3/.wav/.mp4/.mov/.wgsl/.als/.ron)"
+                    "unsupported drop file type: .{ext} (use .mp3/.wav/.als/.asd/.mp4/.mov/.wgsl/.ron)"
                 ));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
@@ -2242,6 +2245,50 @@ impl Shell {
                     editor.request_paint(Instant::now());
                 }
             }
+        }
+    }
+
+    fn import_asd_path(&mut self, path: PathBuf) {
+        self.editor_ui.browser_tab = BrowserTab::Songs;
+        if !self.model.panels().browser {
+            self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
+        }
+        match mosh_als::read_asd(&path) {
+            Ok(info) => {
+                if let Some(audio) = info.companion_audio {
+                    let title = crate::song::display_name(&audio);
+                    let detail = match info.bpm {
+                        Some(bpm) => format!(
+                            "loading {title} with Ableton .asd warp grid ({bpm:.1} BPM, {} markers)",
+                            info.warp_markers.len()
+                        ),
+                        None => format!("loading {title} via Ableton .asd companion audio"),
+                    };
+                    self.model.note(detail);
+                    self.send(Command::EnqueueSong {
+                        path: audio,
+                        play_now: false,
+                    });
+                } else if let Some(bpm) = info.bpm {
+                    self.send(Command::SetManualBpm(Some(bpm)));
+                    self.model.note(format!(
+                        "applied .asd tempo: {bpm:.1} BPM ({} warp markers) — place matching .wav/.mp3 beside it to play audio",
+                        info.warp_markers.len()
+                    ));
+                } else {
+                    self.model.note(format!(
+                        "no companion .wav/.mp3 or warp tempo found for {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                self.model
+                    .note(format!("could not read {}: {err}", path.display()));
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
         }
     }
 
@@ -2582,17 +2629,18 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
                 }
                 for path in paths {
-                    let is_als = path
+                    let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("als"));
-                    if is_als {
-                        self.import_als_path(path);
-                    } else {
-                        self.send(Command::EnqueueSong {
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    match ext.as_str() {
+                        "als" => self.import_als_path(path),
+                        "asd" => self.import_asd_path(path),
+                        _ => self.send(Command::EnqueueSong {
                             path,
                             play_now: false,
-                        });
+                        }),
                     }
                 }
                 if let Some(editor) = self.editor.as_mut() {
@@ -2600,7 +2648,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::PickedAls(path) => {
-                self.import_als_path(path);
+                if mosh_als::asd::is_asd_path(&path) {
+                    self.import_asd_path(path);
+                } else {
+                    self.import_als_path(path);
+                }
             }
         }
     }
@@ -2688,6 +2740,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     }
                 }
+                "asd" => match mosh_als::read_asd(&p) {
+                    Ok(info) => {
+                        if let Some(audio) = info.companion_audio {
+                            let title = crate::song::display_name(&audio);
+                            startup_songs.push(audio);
+                            let note = info
+                                .bpm
+                                .map(|b| format!("loaded {title} with .asd warp grid ({b:.1} BPM)"))
+                                .unwrap_or_else(|| format!("loaded {title} via .asd companion audio"));
+                            (default_project(), None, Some(note))
+                        } else {
+                            let note = info
+                                .bpm
+                                .map(|b| format!("read .asd tempo {b:.1} BPM (no companion .wav/.mp3 found)"))
+                                .unwrap_or_else(|| format!("no companion .wav/.mp3 found for {path}"));
+                            (default_project(), None, Some(note))
+                        }
+                    }
+                    Err(error) => (
+                        default_project(),
+                        None,
+                        Some(format!("Ableton .asd {path} could not be read ({error})")),
+                    ),
+                },
                 "mp3" | "wav" => {
                     startup_songs.push(p);
                     (default_project(), None, None)

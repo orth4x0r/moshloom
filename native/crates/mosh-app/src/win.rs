@@ -60,22 +60,22 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
-/// Open the native Windows file picker for `.mp3`, `.wav`, or `.als` files (multi-select enabled).
+/// Open the native Windows file picker for `.mp3`, `.wav`, `.als`, or `.asd` files (multi-select).
 /// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
 pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
     open_files_dialog(
-        "Songs & Live Sets (*.mp3;*.wav;*.als)\0*.mp3;*.wav;*.als\0Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0Ableton Live Sets (*.als)\0*.als\0All Files (*.*)\0*.*\0\0",
-        "Add Song(s) or Ableton Live Set (.als) — ilanaVisual\0",
+        "Songs & Ableton (*.mp3;*.wav;*.als;*.asd)\0*.mp3;*.wav;*.als;*.asd\0Audio Songs (*.mp3;*.wav)\0*.mp3;*.wav\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0",
+        "Add Song(s) or Ableton Live (.als / .asd) — ilanaVisual\0",
         true,
     )
 }
 
-/// Open the native Windows file picker for a single Ableton Live Set (`.als`).
+/// Open the native Windows file picker for an Ableton Live Set (`.als`) or Analysis file (`.asd`).
 /// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
 pub fn open_als_file_dialog() -> Option<std::path::PathBuf> {
     open_files_dialog(
-        "Ableton Live Sets (*.als)\0*.als\0All Files (*.*)\0*.*\0\0",
-        "Import Ableton Live Set (.als) — ilanaVisual\0",
+        "Ableton Live Files (*.als;*.asd)\0*.als;*.asd\0Ableton Live Sets (*.als)\0*.als\0Ableton Analysis (*.asd)\0*.asd\0All Files (*.*)\0*.*\0\0",
+        "Import Ableton Live (.als / .asd) — ilanaVisual\0",
         false,
     )
     .into_iter()
