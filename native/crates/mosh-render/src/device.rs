@@ -238,6 +238,9 @@ pub struct Gpu {
     /// to support linear filtering, so a pipeline that samples HAP blocks picks between the two
     /// by asking [`Gpu::supports_linear_filter`].
     pub(crate) nearest_sampler: vk::Sampler,
+    /// Shared pipeline cache so building / rebuilding the ~45 scene & FX pipelines reuses compiled
+    /// driver state instead of compiling from scratch each time.
+    pub(crate) pipeline_cache: vk::PipelineCache,
     /// `textureCompressionBC` was available and enabled: HAP textures can be created.
     texture_compression_bc: bool,
     pub(crate) uniform_ring: MappedBuffer,
@@ -551,6 +554,8 @@ impl Gpu {
         let one_shot_cmd = unsafe { device.allocate_command_buffers(&allocate_info) }?[0];
         let fence_info = vk::FenceCreateInfo::default();
         let one_shot_fence = unsafe { device.create_fence(&fence_info, None) }?;
+        let pipeline_cache =
+            unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }?;
 
         Ok(Gpu {
             dev: device,
@@ -565,6 +570,7 @@ impl Gpu {
             timestamp_valid_bits,
             sampler,
             nearest_sampler,
+            pipeline_cache,
             texture_compression_bc,
             uniform_ring: MappedBuffer {
                 buffer: uniform_buffer,
@@ -822,6 +828,7 @@ impl Drop for Gpu {
             self.allocations.release(self.uniform_ring.memory);
             self.dev.destroy_sampler(self.sampler, None);
             self.dev.destroy_sampler(self.nearest_sampler, None);
+            self.dev.destroy_pipeline_cache(self.pipeline_cache, None);
         }
         if let Some(reporter) = self.debug.take() {
             unsafe {

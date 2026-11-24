@@ -39,6 +39,11 @@ const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const TWO_STEP_FROM: u32 = 3;
 /// The intermediate image is this many times the picture, per axis.
 const MID_SCALE: u32 = 4;
+/// Only pre-allocate the 4x intermediate image for small readbacks (thumbnails & small previews);
+/// larger targets (e.g. 640x360 preview or 1280x720 export) never downscale >3x and would
+/// otherwise burn 15–59 MB of dead VRAM.
+const MAX_MID_BASE_W: u32 = 480;
+const MAX_MID_BASE_H: u32 = 270;
 
 /// One finished picture: tightly packed RGBA8, top row first, sRGB-encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +92,7 @@ pub struct AsyncReadback {
     device: ash::Device,
     allocations: Allocations,
     small: Image,
-    mid: Image,
+    mid: Option<Image>,
     slots: [Slot; SLOTS],
     cursor: usize,
     frame: u64,
@@ -109,10 +114,14 @@ impl AsyncReadback {
             })
         };
         let small = make(vk::Extent2D { width, height })?;
-        let mid = make(vk::Extent2D {
-            width: width * MID_SCALE,
-            height: height * MID_SCALE,
-        })?;
+        let mid = if width <= MAX_MID_BASE_W && height <= MAX_MID_BASE_H {
+            Some(make(vk::Extent2D {
+                width: width * MID_SCALE,
+                height: height * MID_SCALE,
+            })?)
+        } else {
+            None
+        };
 
         let bytes = u64::from(width) * u64::from(height) * 4;
         let allocations = gpu.allocations();
@@ -222,25 +231,26 @@ impl AsyncReadback {
         let device = &self.device;
 
         cmd_barrier(device, cmd, source.image, source.before);
-        let two_step = source.extent.width > self.small.extent.width * TWO_STEP_FROM
-            || source.extent.height > self.small.extent.height * TWO_STEP_FROM;
-        let from = if two_step {
+        let two_step = self.mid.is_some()
+            && (source.extent.width > self.small.extent.width * TWO_STEP_FROM
+                || source.extent.height > self.small.extent.height * TWO_STEP_FROM);
+        let from = if two_step
+            && let Some(mid) = self.mid.as_ref()
+        {
             blit(
                 device,
                 cmd,
                 source.image,
                 source.extent,
-                self.mid.image,
-                self.mid.extent,
+                mid.image,
+                mid.extent,
                 false,
             );
-            (self.mid.image, self.mid.extent)
+            cmd_barrier(device, cmd, mid.image, written_to_source());
+            (mid.image, mid.extent)
         } else {
             (source.image, source.extent)
         };
-        if two_step {
-            cmd_barrier(device, cmd, self.mid.image, written_to_source());
-        }
         blit(
             device,
             cmd,
@@ -307,10 +317,13 @@ impl Drop for AsyncReadback {
                 self.device.free_memory(slot.memory, None);
                 self.allocations.release(slot.memory);
             }
-            for image in [&self.small, &self.mid] {
-                self.device.destroy_image(image.image, None);
-                self.device.free_memory(image.memory, None);
-                self.allocations.release(image.memory);
+            self.device.destroy_image(self.small.image, None);
+            self.device.free_memory(self.small.memory, None);
+            self.allocations.release(self.small.memory);
+            if let Some(mid) = self.mid.as_ref() {
+                self.device.destroy_image(mid.image, None);
+                self.device.free_memory(mid.memory, None);
+                self.allocations.release(mid.memory);
             }
         }
     }

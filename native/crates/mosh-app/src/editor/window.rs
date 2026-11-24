@@ -84,11 +84,12 @@ impl EditorWindow {
         let (window, gl_config) = DisplayBuilder::new()
             .with_window_attributes(Some(attributes))
             .build(event_loop, template, |configs| {
-                // Any config the driver offers will do; take the one with the most samples so a
-                // rounded egui shape does not crawl, which the platform chooses for us.
+                // egui anti-aliases its own geometry with feathered triangles; prefer 0x MSAA
+                // (fewest samples) so the control window never wastes 8x-16x MSAA fill-rate and
+                // VRAM on every UI repaint.
                 configs
                     .reduce(|best, config| {
-                        if config.num_samples() > best.num_samples() {
+                        if config.num_samples() < best.num_samples() {
                             config
                         } else {
                             best

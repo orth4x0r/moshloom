@@ -254,3 +254,21 @@ fn a_picture_costs_a_memcpy_not_a_wait() {
     let messages = gpu.validation_messages();
     assert!(messages.is_empty(), "validation: {messages:?}");
 }
+
+#[test]
+fn large_readback_skips_dead_4x_mid_texture() {
+    let gpu = gpu();
+    let before = gpu.allocated_bytes();
+    let readback = AsyncReadback::new(&gpu, 1280, 720).expect("720p readback");
+    let used = gpu.allocated_bytes().saturating_sub(before);
+    // 1280x720 small image (~3.7 MB) + 3 staging slots (~11 MB) ~= 15 MB.
+    // Previously it also allocated a 5120x2880 mid image (+59 MB = ~74 MB).
+    assert!(
+        used < 24 * 1024 * 1024,
+        "720p AsyncReadback used {:.1} MB VRAM (expected < 24 MB without dead 5K mid image)",
+        used as f64 / (1024.0 * 1024.0)
+    );
+    drop(readback);
+    let messages = gpu.validation_messages();
+    assert!(messages.is_empty(), "validation: {messages:?}");
+}

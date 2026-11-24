@@ -28,9 +28,12 @@ use std::time::{Duration, Instant};
 
 use mosh_core::{AnalysisFrame, ClipParams};
 
-/// The preview's width in pixels; its height follows the stage's aspect. 640x360 stays sharp
-/// even when the performer expands the Output Monitor dock wide for big live monitoring.
+/// The preview's width in pixels when expanded; its height follows the stage's aspect. 640x360
+/// stays sharp even when the performer expands the Output Monitor dock wide for big live monitoring.
 pub const PREVIEW_WIDTH: u32 = 640;
+/// Compact preview width used when the Output Monitor dock is narrow (<= 400 px): 384x216 stays
+/// sharp on high-DPI displays while cutting readback & OpenGL upload bandwidth by ~2.8x.
+pub const PREVIEW_WIDTH_COMPACT: u32 = 384;
 /// The preview's refresh rate: matches the control window's 30 fps ceiling.
 pub const PREVIEW_FPS: u32 = 30;
 /// A thumbnail's size: 16:9, as large as the detail panel draws it on a high-DPI display.
@@ -258,6 +261,11 @@ impl ThumbQueue {
 
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty()
+    }
+
+    /// True while any thumbnail is queued or in-flight waiting for readback.
+    pub fn has_work(&self) -> bool {
+        !self.waiting.is_empty() || !self.in_flight.is_empty()
     }
 
     /// Thumbnails handed to a frame so far.

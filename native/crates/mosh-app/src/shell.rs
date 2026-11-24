@@ -65,8 +65,8 @@ use crate::monitor::{
     remember, setup_key, stage_window_for_mode, usable,
 };
 use crate::preview::{
-    PREVIEW_FPS, PREVIEW_WIDTH, Picture, PreviewClock, THUMB_SIZE, ThumbQueue, ThumbRequest,
-    has_thumbnail, preview_size, thumb_frame,
+    PREVIEW_FPS, PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT, Picture, PreviewClock, THUMB_SIZE,
+    ThumbQueue, ThumbRequest, has_thumbnail, preview_size, thumb_frame,
 };
 use crate::shaders_watch::ShaderWatcher;
 use crate::song::{SongDeck, SongState};
@@ -331,12 +331,14 @@ struct Pictures {
     preview: bool,
     /// Full-resolution 720p readback active for MP4 recording and/or shared-memory virtual output.
     export: bool,
+    /// Target width for the live UI preview (`PREVIEW_WIDTH_COMPACT` or `PREVIEW_WIDTH`).
+    preview_width: u32,
     /// Draw this clip thumbnail at the end of the frame.
     thumb: Option<ThumbRequest>,
 }
 
-/// Draw every layer of `plan` and present the result (either to the attached stage swapchain or
-/// to the offscreen composite image when `OutputMode::Off`). `frame_start` is when the frame's
+/// Draw every visible layer of `plan` and present the result (either to the attached stage swapchain
+/// or to the offscreen composite image when `OutputMode::Off`). `frame_start` is when the frame's
 /// CPU work began, so `cpu_ms` covers analysis, the show and the recording but not the vsync wait.
 #[allow(clippy::too_many_arguments)]
 fn render_frame(
@@ -351,17 +353,111 @@ fn render_frame(
     master: MasterMix,
     layer_mix: LayerMix,
     selected_clip: Option<ClipId>,
+    hold_refresh: bool,
 ) -> Result<Outcome, RenderError> {
     let Some(gpu) = scene.gpu.as_ref() else {
         return Err(RenderError::Stage("no device".into()));
     };
 
-    // Media goes into a layer before the layer is drawn: a video clip's frame, the camera a
-    // camera clip names, a text clip's words. Frozen while Master HOLD is active.
+    // One slot per layer, with at least as many as the plan draws.
+    while scene.slots.len() < plan.layers.len() {
+        let index = scene.slots.len();
+        let (w, h) = internal_size(scene.out, 0.5);
+        scene.slots.push(LayerSlot::new(gpu, index, w, h));
+    }
+
+    // What each layer is: an Adjustment or a Mask changes how the stack is composited.
+    let kinds: Vec<LayerKind> = plan
+        .layers
+        .iter()
+        .map(|state| {
+            project
+                .session
+                .layers
+                .get(state.layer)
+                .map_or(LayerKind::Visualizer, |layer| layer.kind)
+        })
+        .collect();
+
+    let master_alpha = if master.blackout {
+        0.0
+    } else {
+        master.opacity.clamp(0.0, 1.0)
+    };
+
+    // Selected-clip monitor tap: if the monitor is in SelectedClip mode and the selected clip is
+    // live on a visual layer, tap that layer's target directly instead of the final Program mix
+    // (unless MP4 recording or Virtual Output is active, which always captures clean Program output).
+    let preview_source_idx: Option<usize> =
+        if !pictures.export && master.monitor_source == MonitorSource::SelectedClip {
+            selected_clip.and_then(|clip_id| {
+                plan.layers
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, state)| {
+                        state.clip == Some(clip_id) && kinds[*idx] != LayerKind::Adjustment
+                    })
+                    .map(|(idx, _)| idx)
+            })
+        } else {
+            None
+        };
+
+    // Visibility culling: skip scene shaders, fluid, mosh, FX, and media uploads for any layer
+    // whose effective opacity is 0 (Master Blackout, Bypass, Solo-muted, Crossfader-faded, or
+    // 0% opacity), unless it is tapped as the SelectedClip monitor or masks a visible layer above.
+    let layer_count = plan.layers.len();
+    let eff_opacities: Vec<f32> = plan
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(index, state)| {
+            let gain = layer_mix.effective_gain(index, master.crossfader);
+            (state.opacity * gain).clamp(0.0, 1.0)
+        })
+        .collect();
+    let mut visible = vec![false; layer_count];
+    for index in 0..layer_count {
+        if Some(index) == preview_source_idx {
+            visible[index] = true;
+            continue;
+        }
+        if master_alpha <= 0.0 {
+            continue;
+        }
+        if matches!(kinds[index], LayerKind::Visualizer | LayerKind::Overlay)
+            && eff_opacities[index] > 0.0
+            && plan.layers[index].visualizer.is_some()
+        {
+            visible[index] = true;
+        }
+    }
+    // A Mask layer only needs to draw if the picture layer directly above it is visible.
+    for index in 0..layer_count {
+        if kinds[index] == LayerKind::Mask
+            && index + 1 < layer_count
+            && visible[index + 1]
+            && matches!(kinds[index + 1], LayerKind::Visualizer | LayerKind::Overlay)
+        {
+            visible[index] = true;
+        }
+    }
+
+    let stacked = master_alpha > 0.0
+        && kinds.iter().enumerate().any(|(i, kind)| match kind {
+            LayerKind::Adjustment => eff_opacities[i] > 0.0,
+            LayerKind::Mask => visible[i],
+            _ => false,
+        });
+
+    // Media goes into a visible layer before it is drawn. Frozen while Master HOLD is active.
     if !master.hold
         && let Some(visuals) = scene.visuals.as_mut()
     {
         for (index, state) in plan.layers.iter().enumerate() {
+            if !visible[index] {
+                continue;
+            }
             let Some(clip_id) = state.clip else { continue };
             let Some(clip) = project.clips.iter().find(|clip| clip.id == clip_id) else {
                 continue;
@@ -407,54 +503,28 @@ fn render_frame(
         }
     }
 
-    // One slot per layer, with at least as many as the plan draws.
-    while scene.slots.len() < plan.layers.len() {
-        let index = scene.slots.len();
-        let (w, h) = internal_size(scene.out, 0.5);
-        scene.slots.push(LayerSlot::new(gpu, index, w, h));
-    }
-
-    // What each layer is: an Adjustment or a Mask changes how the stack is composited.
-    let kinds: Vec<LayerKind> = plan
-        .layers
-        .iter()
-        .map(|state| {
-            project
-                .session
-                .layers
-                .get(state.layer)
-                .map_or(LayerKind::Visualizer, |layer| layer.kind)
-        })
-        .collect();
-    let stacked = kinds
-        .iter()
-        .any(|kind| matches!(kind, LayerKind::Adjustment | LayerKind::Mask));
-
-    let master_alpha = if master.blackout {
-        0.0
-    } else {
-        master.opacity.clamp(0.0, 1.0)
-    };
-
     let mut recorder = FrameRecorder::new(gpu);
+    let mut recorded_draws = false;
     {
         let Some(visuals) = scene.visuals.as_mut() else {
             return Err(RenderError::Stage("no visuals".into()));
         };
         if !master.hold {
             for (index, state) in plan.layers.iter().enumerate() {
-                // An Adjustment layer draws nothing of its own: the stack applies its clip's effects
-                // to the layers below it.
-                if kinds[index] == LayerKind::Adjustment {
+                if !visible[index] || kinds[index] == LayerKind::Adjustment {
                     continue;
                 }
                 visuals.draw_layer(&mut recorder, &mut scene.slots[index], state, analysis, t)?;
+                recorded_draws = true;
             }
         }
-        if !stacked {
+        if !stacked && master_alpha > 0.0 {
             for (index, state) in plan.layers.iter().enumerate() {
-                let gain = layer_mix.effective_gain(index, master.crossfader);
-                let opacity = (state.opacity * gain * master_alpha).clamp(0.0, 1.0);
+                let opacity = (eff_opacities[index] * master_alpha).clamp(0.0, 1.0);
+                if opacity <= 0.0 || !matches!(kinds[index], LayerKind::Visualizer | LayerKind::Overlay)
+                {
+                    continue;
+                }
                 recorder.layer(scene.slots[index].output(), state.blend, opacity);
             }
         }
@@ -464,7 +534,7 @@ fn render_frame(
     let mut stack_ms = 0.0f32;
     if stacked {
         let out = scene.out;
-        let frozen = master.hold && scene.stacked.is_some();
+        let frozen = master.hold && !hold_refresh && scene.stacked.is_some();
         let target = scene
             .stacked
             .get_or_insert_with(|| LayerTarget::new(gpu, out.0, out.1));
@@ -478,13 +548,11 @@ fn render_frame(
                 .iter()
                 .enumerate()
                 .map(|(index, state)| {
-                    let gain = layer_mix.effective_gain(index, master.crossfader);
-                    let opacity = (state.opacity * gain).clamp(0.0, 1.0);
                     StackLayer::new(
                         &scene.slots[index],
                         kinds[index],
                         state.blend,
-                        opacity,
+                        eff_opacities[index],
                         state,
                     )
                 })
@@ -500,27 +568,13 @@ fn render_frame(
             )?;
             stack_ms = composed.elapsed().as_secs_f32() * 1_000.0;
             recorder = FrameRecorder::new(gpu);
+            recorded_draws = false;
         }
         recorder.layer(target, BlendMode::Normal, master_alpha);
     }
 
-    // Selected-clip monitor tap: if the monitor is in SelectedClip mode and the selected clip is
-    // live on a visual layer, tap that layer's target directly instead of the final Program mix
-    // (unless MP4 recording or Virtual Output is active, which always captures clean Program output).
     let preview_source: Option<&LayerTarget> =
-        if !pictures.export && master.monitor_source == MonitorSource::SelectedClip {
-            selected_clip.and_then(|clip_id| {
-                plan.layers
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, state)| {
-                        state.clip == Some(clip_id) && kinds[*idx] != LayerKind::Adjustment
-                    })
-                    .map(|(idx, _)| scene.slots[idx].output())
-            })
-        } else {
-            None
-        };
+        preview_source_idx.map(|idx| scene.slots[idx].output());
 
     // A clip thumbnail, when this frame carries one: works both with a stage and offscreen.
     let mut capture = None;
@@ -541,18 +595,22 @@ fn render_frame(
             None => Err(RenderError::Stage("no visuals".into())),
         };
         match drawn {
-            Ok(()) => capture = Some((&*target, request.key)),
+            Ok(()) => {
+                capture = Some((&*target, request.key));
+                recorded_draws = true;
+            }
             Err(_) => thumb_failed = Some(request.key),
         }
     }
 
     let cpu_ms = (frame_start.elapsed().as_secs_f32() * 1_000.0 - stack_ms).max(0.0);
+    let preview_w = pictures.preview_width.max(16);
     if let Some(stage) = scene.stage.as_mut() {
         let extent = stage.extent();
         let target_preview_size = if pictures.export {
             EXPORT_SIZE
         } else {
-            preview_size((extent[0], extent[1]), PREVIEW_WIDTH)
+            preview_size((extent[0], extent[1]), preview_w)
         };
         let preview_ready = stage
             .set_preview_size(gpu, Some(target_preview_size))
@@ -579,11 +637,18 @@ fn render_frame(
         });
     }
 
-    // Offscreen path (`OutputMode::Off`): submit layers, harvest ready readbacks, composite into
-    // `offscreen_out`, and record any due preview/thumbnail readback inside the same submission.
+    // Offscreen path (`OutputMode::Off`): skip submitting an empty layer command buffer when
+    // nothing was drawn (e.g. Master Blackout or HOLD), then composite straight into an
+    // appropriately sized offscreen image (preview-sized when not exporting -> up to 11x fewer
+    // compositor fragments than 1280x720!).
     let layers: Vec<(&LayerTarget, BlendMode, f32)> = recorder.layers().to_vec();
-    let ticket = recorder.submit();
-    let layer_timings = gpu.wait_frame(ticket);
+    let layer_ms = if recorded_draws {
+        let ticket = recorder.submit();
+        gpu.wait_frame(ticket).frame_ms
+    } else {
+        drop(recorder);
+        0.0
+    };
 
     let preview = scene
         .offscreen_preview
@@ -604,16 +669,25 @@ fn render_frame(
     if scene.offscreen_compositor.is_none() {
         scene.offscreen_compositor = Some(Compositor::new(gpu)?);
     }
-    let out_size = (scene.out.0.max(1), scene.out.1.max(1));
-    let out_image = scene
-        .offscreen_out
-        .get_or_insert_with(|| OutputImage::new(gpu, out_size.0, out_size.1));
-
     let want_preview = if pictures.export {
         EXPORT_SIZE
     } else {
-        preview_size(out_size, PREVIEW_WIDTH)
+        preview_size((scene.out.0.max(1), scene.out.1.max(1)), preview_w)
     };
+    let out_size = if pictures.export {
+        EXPORT_SIZE
+    } else {
+        want_preview
+    };
+    let rebuild_out = scene
+        .offscreen_out
+        .as_ref()
+        .is_none_or(|img| (img.width(), img.height()) != out_size);
+    if rebuild_out {
+        scene.offscreen_out = Some(OutputImage::new(gpu, out_size.0, out_size.1));
+    }
+    let out_image = scene.offscreen_out.as_ref().expect("offscreen_out");
+
     let preview_arg = if pictures.preview || pictures.export {
         let rebuild = scene
             .offscreen_preview
@@ -663,7 +737,7 @@ fn render_frame(
 
     Ok(Outcome {
         cpu_ms,
-        gpu_ms: layer_timings.frame_ms + composite_ms + stack_ms,
+        gpu_ms: layer_ms + composite_ms + stack_ms,
         surface_lost: false,
         preview,
         thumbs,
@@ -723,6 +797,8 @@ enum Command {
     SongEject,
     /// Send preview frames of the stage, or stop sending them.
     SetPreview(bool),
+    /// Adjust live preview readback width (`PREVIEW_WIDTH_COMPACT` vs `PREVIEW_WIDTH`).
+    SetPreviewWidth(u32),
     /// Draw one clip thumbnail.
     Thumb(ThumbRequest),
     Quit,
@@ -801,6 +877,12 @@ struct RenderThread {
     paced_frames: u64,
     /// The control window is showing the output monitor / preview.
     preview_on: bool,
+    /// Target UI preview width (`PREVIEW_WIDTH_COMPACT` when narrow, `PREVIEW_WIDTH` when expanded).
+    preview_width: u32,
+    /// Re-composite stacked target once without reallocating VRAM when mix changes under HOLD.
+    hold_dirty: bool,
+    /// Remaining frames to flush updated preview through AsyncReadback while HOLD is active.
+    hold_flush_frames: u8,
     preview_clock: PreviewClock,
     /// Rate limiter for forwarding frames to the control window when full-rate export is running.
     preview_send_clock: PreviewClock,
@@ -858,6 +940,9 @@ impl RenderThread {
             timer: WaitTimer::new(),
             paced_frames: 0,
             preview_on: false,
+            preview_width: PREVIEW_WIDTH_COMPACT,
+            hold_dirty: false,
+            hold_flush_frames: 0,
             preview_clock: PreviewClock::new(PREVIEW_FPS),
             preview_send_clock: PreviewClock::new(PREVIEW_FPS),
             shader_watcher: ShaderWatcher::new(),
@@ -946,22 +1031,31 @@ impl RenderThread {
             }
             Command::Control(event) => self.core.queue_control(event),
             Command::SetMasterMix(master) => {
-                if (self.master.crossfader - master.crossfader).abs() > 1e-4
-                    && let Some(scene) = self.scene.as_mut()
-                {
-                    scene.stacked = None;
+                if self.master != master {
+                    self.master = master;
+                    self.hold_dirty = true;
+                    if master.hold {
+                        self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                    }
                 }
-                self.master = master;
             }
             Command::SetLayerMix(layer_mix) => {
                 if self.layer_mix != layer_mix {
                     self.layer_mix = layer_mix;
-                    if let Some(scene) = self.scene.as_mut() {
-                        scene.stacked = None;
+                    self.hold_dirty = true;
+                    if self.master.hold {
+                        self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                     }
                 }
             }
-            Command::SetSelectedClip(selected) => self.selected_clip = selected,
+            Command::SetSelectedClip(selected) => {
+                if self.selected_clip != selected {
+                    self.selected_clip = selected;
+                    if self.master.hold {
+                        self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                    }
+                }
+            }
             Command::TapTempo => {
                 self.core.tap_tempo(Instant::now());
             }
@@ -1013,7 +1107,21 @@ impl RenderThread {
                 self.status_note("song ejected — listening to Live / System Loopback".to_string());
                 self.send_song_state(true);
             }
-            Command::SetPreview(on) => self.preview_on = on,
+            Command::SetPreview(on) => {
+                self.preview_on = on;
+                if on && self.master.hold {
+                    self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                }
+            }
+            Command::SetPreviewWidth(w) => {
+                let clamped = w.clamp(128, PREVIEW_WIDTH);
+                if self.preview_width != clamped {
+                    self.preview_width = clamped;
+                    if self.master.hold {
+                        self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                    }
+                }
+            }
             Command::Thumb(request) => {
                 if !has_thumbnail(&request.visualizer) {
                     self.send_thumb(request.key, None);
@@ -1057,34 +1165,49 @@ impl RenderThread {
                 match *ev {
                     ControlEvent::SetCrossfader(x) => {
                         self.master.crossfader = x.clamp(0.0, 1.0);
-                        if let Some(scene) = self.scene.as_mut() {
-                            scene.stacked = None;
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                         }
                         mix_dirty = true;
                     }
                     ControlEvent::SetMasterOpacity(op) => {
                         self.master.opacity = op.clamp(0.0, 1.0);
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                        }
                         mix_dirty = true;
                     }
                     ControlEvent::ToggleBlackout => {
                         self.master.blackout = !self.master.blackout;
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                        }
                         mix_dirty = true;
                     }
                     ControlEvent::ToggleHold => {
                         self.master.hold = !self.master.hold;
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                        }
                         mix_dirty = true;
                     }
                     ControlEvent::ToggleBypass(layer) => {
                         self.layer_mix.toggle_bypass(layer);
-                        if let Some(scene) = self.scene.as_mut() {
-                            scene.stacked = None;
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                         }
                         mix_dirty = true;
                     }
                     ControlEvent::ToggleSolo(layer) => {
                         self.layer_mix.toggle_solo(layer);
-                        if let Some(scene) = self.scene.as_mut() {
-                            scene.stacked = None;
+                        self.hold_dirty = true;
+                        if self.master.hold {
+                            self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                         }
                         mix_dirty = true;
                     }
@@ -1143,12 +1266,41 @@ impl RenderThread {
         let mut gpu_ms = 0.0;
         let has_stage = self.scene.as_ref().is_some_and(|scene| scene.stage.is_some());
         let export_active = self.recorder.is_some() || self.virtual_out.is_some();
-        if self.scene.is_some() {
+        let thumb_work = self.thumb_queue.has_work();
+        // In offscreen mode (`OutputMode::Off`, no export):
+        // - If nobody is watching (minimized / preview off & no thumbs), skip GPU rendering (0%).
+        // - If Master HOLD has finished flushing its frozen frame (& no thumbs), skip GPU rendering (0%).
+        // - Otherwise pace rendering to `preview_clock` (30 FPS) so zero rendered frames are discarded.
+        let offscreen_idle = !has_stage && !export_active && !self.preview_on && !thumb_work;
+        let offscreen_held = !has_stage
+            && !export_active
+            && self.master.hold
+            && self.hold_flush_frames == 0
+            && !thumb_work;
+        let offscreen_due = if !has_stage && !export_active {
+            !offscreen_idle
+                && !offscreen_held
+                && (self.preview_clock.due(frame_start) || thumb_work)
+        } else {
+            true
+        };
+
+        if self.scene.is_some() && offscreen_due {
+            let preview_req = if !has_stage && !export_active {
+                self.preview_on
+            } else {
+                self.preview_on && self.preview_clock.due(frame_start)
+            };
             let pictures = Pictures {
-                preview: self.preview_on && self.preview_clock.due(frame_start),
+                preview: preview_req,
                 export: export_active,
+                preview_width: self.preview_width,
                 thumb: self.thumb_queue.next_frame(),
             };
+            let hold_refresh = std::mem::take(&mut self.hold_dirty);
+            if self.master.hold && self.hold_flush_frames > 0 {
+                self.hold_flush_frames -= 1;
+            }
             let asked = pictures.thumb.as_ref().map(|request| request.visualizer.clone());
             if let Some(scene) = self.scene.as_mut() {
                 let t = self.started.elapsed().as_secs_f32();
@@ -1164,6 +1316,7 @@ impl RenderThread {
                     self.master,
                     self.layer_mix,
                     self.selected_clip,
+                    hold_refresh,
                 ) {
                     Ok(outcome) => {
                         cpu_ms = outcome.cpu_ms;
@@ -1208,8 +1361,12 @@ impl RenderThread {
                 std::thread::sleep(IDLE_TICK);
             }
         } else {
-            // No GPU device yet: keep the clock running without spinning.
-            std::thread::sleep(IDLE_TICK);
+            // No GPU device yet, or offscreen frame skipped (idle / HOLD / pacing): yield cleanly.
+            std::thread::sleep(if offscreen_idle || offscreen_held {
+                IDLE_TICK
+            } else {
+                Duration::from_millis(8)
+            });
         }
 
         for line in self.budget.sample(cpu_ms, gpu_ms, Instant::now()) {
@@ -1521,6 +1678,8 @@ struct Shell {
     next_monitor_check: Option<Instant>,
     /// Whether the render thread was last told to send preview frames.
     preview_sent: bool,
+    /// Last preview readback width sent to the render thread.
+    preview_width_sent: u32,
     chrome: Chrome,
     layouts: Vec<(String, SavedLayout)>,
     layout_dirty: bool,
@@ -1575,6 +1734,7 @@ impl Shell {
             last_status_paint: None,
             next_monitor_check: None,
             preview_sent: false,
+            preview_width_sent: PREVIEW_WIDTH_COMPACT,
             chrome: Chrome::estimate(1.0),
             layouts: read_layouts(),
             layout_dirty: false,
@@ -1969,6 +2129,17 @@ impl Shell {
         if wanted != self.preview_sent {
             self.preview_sent = wanted;
             self.send(Command::SetPreview(wanted));
+        }
+        let target_w = if self.editor_ui.preview_expanded
+            || self.editor_ui.panel_rects[2].is_some_and(|r| r.width() > 400.0)
+        {
+            PREVIEW_WIDTH
+        } else {
+            PREVIEW_WIDTH_COMPACT
+        };
+        if target_w != self.preview_width_sent {
+            self.preview_width_sent = target_w;
+            self.send(Command::SetPreviewWidth(target_w));
         }
     }
 

@@ -309,7 +309,7 @@ impl Pipeline {
 
         let created = unsafe {
             gpu.dev
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
         };
         unsafe {
             gpu.dev.destroy_shader_module(vertex, None);
