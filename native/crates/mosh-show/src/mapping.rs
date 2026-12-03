@@ -136,6 +136,7 @@ mod tests {
             follow_after_bars: 1,
             react_to_events: false,
             video: None,
+            transform: mosh_core::ClipTransform::default(),
         };
         let base = [0.5f32; 8];
         let flat = resolve_params(&clip, 4, 0.0, &base);

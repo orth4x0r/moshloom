@@ -20,7 +20,7 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::core::{default_project, window_title};
-use crate::editor::model::{Command as EditorCommand, EditorError, EditorOutcome};
+use crate::editor::model::{ClipSource, Command as EditorCommand, EditorError, EditorOutcome};
 use crate::editor::ui::{AlsSummary, BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
@@ -394,8 +394,10 @@ impl Shell {
         let mut all_ok = true;
         let mut live_events = Vec::new();
         let mut mix_shifted = false;
+        let mut pick_media_clip = None;
         let auto_path = crate::settings::autosave_path();
         for command in commands {
+            let prompt_check = media_prompt_check(&command);
             let is_save = matches!(
                 command,
                 EditorCommand::Save | EditorCommand::SaveProject { .. }
@@ -421,6 +423,11 @@ impl Shell {
                 all_ok = false;
                 continue;
             };
+            if let Some(check) = prompt_check
+                && let Some(clip_id) = resolve_media_picker_target(check, &self.model)
+            {
+                pick_media_clip = Some(clip_id);
+            }
             if outcome_res.mix_shifted {
                 mix_shifted = true;
             }
@@ -463,6 +470,9 @@ impl Shell {
         }
         if mix_shifted {
             self.send(Command::SetLayerMix(self.editor_ui.layer_mix));
+        }
+        if let Some(clip_id) = pick_media_clip {
+            self.editor_ui.actions.push(UiAction::PickVideoFile(clip_id));
         }
         if let Some(project) = self.model.handoff() {
             // `SetProject` updates the running show immediately in place, so sending redundant
@@ -685,24 +695,13 @@ impl Shell {
         // Detect panel resize drags independently for each visible panel so sizes persist even
         // when one panel (such as the Monitor dock on narrow displays) is hidden. Never overwrite
         // the normal monitor width while the temporary `Big` expanded preview toggle is active.
-        if !reset_panels && self.editor_ui.panel_rects.iter().any(Option::is_some) {
-            let mut next = self.editor_ui.saved_panels.unwrap_or([212, 268, 280]);
-            if let Some(b) = self.editor_ui.panel_rects[0] {
-                next[0] = b.width().round().max(160.0) as u32;
-            }
-            if let Some(d) = self.editor_ui.panel_rects[1] {
-                next[1] = d.height().round().max(160.0) as u32;
-            }
-            if !self.editor_ui.preview_expanded
-                && let Some(m) = self.editor_ui.panel_rects[2]
-            {
-                next[2] = m.width().round().max(220.0) as u32;
-            }
-            if self.editor_ui.saved_panels != Some(next) {
-                self.editor_ui.saved_panels = Some(next);
+        if !reset_panels {
+            let next = crate::editor::ui::panels_to_remember(&self.editor_ui);
+            if self.editor_ui.saved_panels != next {
+                self.editor_ui.saved_panels = next;
                 self.layout_dirty = true;
             }
-        } else if reset_panels {
+        } else {
             self.save_layout();
         }
         let selected = self.model.selected();
@@ -983,7 +982,8 @@ impl Shell {
                     editor.request_paint(Instant::now());
                 }
             }
-            "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "png" | "jpg" | "jpeg" | "webp" | "bmp"
+            | "gif" | "tif" | "tiff" | "ico" => {
                 self.run_editor_commands(vec![EditorCommand::ImportMedia {
                     visualizer: "overlay".to_string(),
                     name: stem,
@@ -1026,7 +1026,7 @@ impl Shell {
             }
             _ => {
                 self.model.note(format!(
-                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · als/asd · mp4/mov · wgsl · ron)"
+                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · als/asd · mp4/mov/png/jpg/webp · wgsl · ron)"
                 ));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
@@ -1259,6 +1259,42 @@ fn should_remove_autosave(saved_path: Option<&Path>, autosave: &Path) -> bool {
     saved_path.is_some_and(|saved| !paths_match(saved, autosave))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaPickerTarget {
+    Selected,
+    Clip(ClipId),
+}
+
+fn media_prompt_check(command: &EditorCommand) -> Option<MediaPickerTarget> {
+    match command {
+        EditorCommand::SetCell {
+            source: ClipSource::Visualizer(visualizer),
+            ..
+        }
+        | EditorCommand::AddSpan {
+            source: ClipSource::Visualizer(visualizer),
+            ..
+        } if visualizer == "overlay" => Some(MediaPickerTarget::Selected),
+        EditorCommand::SetVisualizer { clip, visualizer } if visualizer == "overlay" => {
+            Some(MediaPickerTarget::Clip(*clip))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_media_picker_target(target: MediaPickerTarget, model: &EditorModel) -> Option<ClipId> {
+    let clip_id = match target {
+        MediaPickerTarget::Selected => model.selected()?,
+        MediaPickerTarget::Clip(id) => id,
+    };
+    let clip = model.clip(clip_id)?;
+    let empty_media = clip
+        .video
+        .as_deref()
+        .is_none_or(|path| path.trim().is_empty());
+    (clip.visualizer == "overlay" && empty_media).then_some(clip_id)
+}
+
 /// Where the stage is, for the log.
 fn stage_label(stage: StageWindow, monitors: &[MonitorInfo]) -> String {
     let name_of = |index: u32| {
@@ -1309,7 +1345,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
         self.refresh_monitors(event_loop);
         if let Some(panels) = self.saved_layout().and_then(|l| l.panels) {
-            self.editor_ui.saved_panels = Some(panels);
+            self.editor_ui.saved_panels = Some(crate::editor::ui::restored_panels(panels));
         }
         self.chrome = Chrome::estimate(self.control_scale());
         // Resolume startup default: only open the control window; never auto-open a stage window.
@@ -1614,11 +1650,25 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.pending_quit_after_save = false;
             }
             UserEvent::PickedVideoFile(clip, path) => {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let s = path.to_string_lossy().to_string();
-                self.run_editor_commands(vec![EditorCommand::SetVideo {
+                let mut cmds = vec![EditorCommand::SetVideo {
                     clip,
                     path: Some(s),
-                }]);
+                }];
+                if !stem.is_empty()
+                    && self.model.clip(clip).is_some_and(|c| {
+                        matches!(c.name.as_str(), "Video" | "Video / Image" | "overlay")
+                    })
+                {
+                    cmds.push(EditorCommand::RenameClip { clip, name: stem });
+                }
+                self.run_editor_commands(cmds);
             }
         }
     }
@@ -2077,5 +2127,50 @@ mod tests {
         .expect("new project");
         assert_eq!(mix, super::LayerMix::default());
         assert!(shaders.is_empty());
+    }
+
+    #[test]
+    fn adding_overlay_clip_prompts_file_picker_only_when_empty() {
+        let mut model = super::EditorModel::new(crate::core::default_project());
+        let cmd_overlay = super::EditorCommand::SetCell {
+            layer: 0,
+            scene: 0,
+            source: super::ClipSource::Visualizer("overlay".to_string()),
+        };
+        let check = super::media_prompt_check(&cmd_overlay).expect("overlay prompts");
+        model.apply(cmd_overlay).expect("set overlay cell");
+        let clip_id = model.selected().expect("selected clip");
+        assert_eq!(
+            super::resolve_media_picker_target(check, &model),
+            Some(clip_id),
+            "fresh empty overlay clip must auto-open file browser"
+        );
+
+        // Once a file path is set, changing again / re-checking no longer prompts.
+        model
+            .apply(super::EditorCommand::SetVideo {
+                clip: clip_id,
+                path: Some("C:/media/logo.png".to_string()),
+            })
+            .expect("set video path");
+        assert_eq!(super::resolve_media_picker_target(check, &model), None);
+
+        // Non-overlay visualizers and ImportMedia never open the browser.
+        assert_eq!(
+            super::media_prompt_check(&super::EditorCommand::SetCell {
+                layer: 0,
+                scene: 1,
+                source: super::ClipSource::Visualizer("tunnel".to_string()),
+            }),
+            None
+        );
+        assert_eq!(
+            super::media_prompt_check(&super::EditorCommand::ImportMedia {
+                visualizer: "overlay".to_string(),
+                name: "pic".to_string(),
+                video: Some("C:/media/pic.png".to_string()),
+            }),
+            None
+        );
     }
 }

@@ -351,7 +351,7 @@ fn draw_fx(
         hint(ui, "Drag any FX card onto a Session slot, or select a clip first.");
         ui.add_space(4.0);
     } else {
-        hint(ui, "Click to toggle on selected clip · Drag onto any Session slot:");
+        hint(ui, "Click to switch on the selected clip, or drag onto any slot.");
         ui.add_space(4.0);
     }
     let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(filter);
@@ -374,50 +374,42 @@ fn draw_fx(
             response.dnd_set_drag_payload(DragPayload::Effect(kind));
         }
         let painter = ui.painter();
-        let fill = if active {
-            theme::PURPLE_DIM
-        } else if response.hovered() {
-            theme::HOVER
-        } else {
-            theme::RAISED
-        };
-        painter.rect_filled(rect, theme::RADIUS, fill);
-        let accent = if kind == EffectKind::Mosh {
-            theme::AMBER
-        } else {
-            theme::PURPLE
-        };
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
-            theme::RADIUS,
-            if active { accent } else { theme::alpha(accent, 0.45) },
+        if active || response.hovered() {
+            let fill = if response.hovered() { theme::HOVER } else { theme::RAISED };
+            painter.rect_filled(rect, theme::RADIUS, fill);
+        }
+        let accent = if kind == EffectKind::Mosh { theme::AMBER } else { theme::PURPLE };
+        painter.circle_filled(
+            Pos2::new(rect.left() + 9.0, rect.top() + 11.0),
+            3.0,
+            if active { accent } else { theme::SELECTED },
         );
         let text_area = Rect::from_min_max(
-            Pos2::new(rect.left() + 10.0, rect.top() + 3.0),
-            Pos2::new(rect.right() - 26.0, rect.bottom() - 3.0),
+            Pos2::new(rect.left() + 19.0, rect.top() + 3.0),
+            Pos2::new(rect.right() - 24.0, rect.bottom() - 3.0),
         );
         clipped_text(
             painter,
             text_area,
             Align2::LEFT_TOP,
             name,
-            theme::strong(),
-            theme::TEXT,
+            theme::body(),
+            if active { theme::TEXT } else { theme::DIM },
         );
         clipped_text(
             painter,
             text_area,
             Align2::LEFT_BOTTOM,
             desc,
-            theme::small(),
-            theme::DIM,
+            theme::tiny(),
+            theme::FAINT,
         );
         painter.text(
             Pos2::new(rect.right() - 12.0, rect.center().y),
             Align2::CENTER_CENTER,
-            if active { "ON" } else { "+" },
-            theme::small(),
-            if active { theme::ACCENT } else { theme::FAINT },
+            if active { "×" } else { "+" },
+            theme::strong(),
+            theme::FAINT,
         );
         if response
             .on_hover_text(if active {
@@ -460,80 +452,37 @@ fn draw_songs(
     let avail = ui.available_width();
     ui.add_space(2.0);
 
-    // Primary "+ Add Song (.mp3 / .wav)" button.
-    let (add_rect, add_resp) =
-        ui.allocate_exact_size(Vec2::new(avail, 28.0), Sense::click());
-    let add_resp = add_resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(
-            "Pick one or more .mp3 / .wav songs (or an .als Live set).\nFirst song plays immediately; extra songs join the Up-Next queue.",
-        );
-    ui.painter().rect_filled(
-        add_rect,
-        theme::RADIUS,
-        if add_resp.hovered() {
-            theme::ACCENT
-        } else {
-            theme::ACCENT_DIM
-        },
-    );
-    ui.painter().rect_stroke(
-        add_rect,
-        theme::RADIUS,
-        egui::Stroke::new(1.0, theme::ACCENT),
-        StrokeKind::Inside,
-    );
-    ui.painter().text(
-        add_rect.center(),
-        Align2::CENTER_CENTER,
-        "+ Add Song (.mp3 / .wav…)",
-        theme::small(),
-        if add_resp.hovered() {
-            theme::ON_ACCENT
-        } else {
-            theme::TEXT
-        },
-    );
-    if add_resp.clicked() {
+    // Where songs come from: two equal, quiet buttons.
+    let (row, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+    let half = (avail - 4.0) * 0.5;
+    if widgets::flat_button(
+        ui,
+        Rect::from_min_size(row.min, Vec2::new(half, 24.0)),
+        "song_add",
+        "+ Add songs",
+        false,
+    )
+    .on_hover_text(
+        "Pick one or more songs (mp3, wav, flac, ogg, m4a), or drop them on the window.\nThe first plays at once; the rest join the queue.",
+    )
+    .clicked()
+    {
         state.actions.push(UiAction::PickSongFiles);
     }
-
-    // Secondary "+ Import Ableton (.als / .asd)" button.
-    ui.add_space(2.0);
-    let (als_rect, als_resp) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::click());
-    let als_resp = als_resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(
-            "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n- .als imports song markers, time signatures, BPM, scenes & audio clips\n- .asd loads companion audio & locks exact Ableton warp-marker beat grid",
-        );
-    ui.painter().rect_filled(
-        als_rect,
-        theme::RADIUS,
-        if als_resp.hovered() {
-            theme::HOVER
-        } else {
-            theme::RAISED
-        },
-    );
-    ui.painter().rect_stroke(
-        als_rect,
-        theme::RADIUS,
-        egui::Stroke::new(1.0, theme::AMBER_DIM),
-        StrokeKind::Inside,
-    );
-    ui.painter().text(
-        als_rect.center(),
-        Align2::CENTER_CENTER,
-        "+ Import Ableton (.als / .asd)",
-        theme::small(),
-        theme::TEXT,
-    );
-    if als_resp.clicked() {
+    if widgets::flat_button(
+        ui,
+        Rect::from_min_size(Pos2::new(row.right() - half, row.top()), Vec2::new(half, 24.0)),
+        "song_import_als",
+        "+ Ableton set",
+        false,
+    )
+    .on_hover_text(
+        "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n- .als imports song markers, time signatures, BPM, scenes & audio clips\n- .asd loads companion audio & locks exact Ableton warp-marker beat grid",
+    )
+    .clicked()
+    {
         state.actions.push(UiAction::PickAlsFile);
     }
-
-    ui.add_space(2.0);
-    hint(ui, "or drag & drop mp3/wav/flac/ogg/m4a · als/asd");
     ui.add_space(6.0);
 
     if state.song.loading {
@@ -561,21 +510,9 @@ fn draw_songs(
             0.0
         };
 
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 144.0), Sense::hover());
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 150.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
-        ui.painter().rect_stroke(
-            card,
-            theme::RADIUS,
-            egui::Stroke::new(1.0, if playing { theme::ACCENT } else { theme::AMBER }),
-            StrokeKind::Inside,
-        );
-        ui.painter().rect_filled(
-            Rect::from_min_size(card.min, Vec2::new(3.0, card.height())),
-            theme::RADIUS,
-            if playing { theme::ACCENT } else { theme::AMBER },
-        );
-
-        let inner = card.shrink2(Vec2::new(9.0, 6.0));
+        let inner = card.shrink2(Vec2::new(10.0, 8.0));
         // Eject button top-right.
         let eject_w = 42.0;
         let eject_rect = Rect::from_min_size(
@@ -589,7 +526,7 @@ fn draw_songs(
         } else {
             eject_rect.left() - 4.0
         };
-        let status_lbl = if playing { "PLAYING" } else { "PAUSED" };
+        let status_lbl = if playing { "Playing" } else { "Paused" };
         clipped_text(
             ui.painter(),
             Rect::from_min_max(
@@ -602,15 +539,13 @@ fn draw_songs(
             if playing { theme::ACCENT } else { theme::AMBER },
         );
         let draw_warp = |ui: &mut egui::Ui, badge_rect: Rect, asd_bpm: f32| {
-            ui.painter()
-                .rect_filled(badge_rect, 3.0, theme::ACCENT_DIM);
             clipped_text(
                 ui.painter(),
                 badge_rect,
                 Align2::CENTER_CENTER,
                 &format!("Warp {asd_bpm:.0}"),
-                theme::small(),
-                theme::ACCENT,
+                theme::tiny(),
+                theme::DIM,
             );
             ui.interact(
                 badge_rect,
@@ -632,30 +567,8 @@ fn draw_songs(
             draw_warp(ui, badge_rect, asd_bpm);
         }
 
-        let eject_resp = ui
-            .interact(eject_rect, ui.scope_id().with("song_eject"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
+        let eject_resp = widgets::ghost_button(ui, eject_rect, "song_eject", "Eject", theme::FAINT, true)
             .on_hover_text("Eject song and return audio input to Live / System Loopback");
-        ui.painter().rect_filled(
-            eject_rect,
-            3.0,
-            if eject_resp.hovered() {
-                theme::DANGER
-            } else {
-                theme::SLOT
-            },
-        );
-        ui.painter().text(
-            eject_rect.center(),
-            Align2::CENTER_CENTER,
-            "Eject",
-            theme::small(),
-            if eject_resp.hovered() {
-                theme::ON_ACCENT
-            } else {
-                theme::DIM
-            },
-        );
         if eject_resp.clicked() {
             state.actions.push(UiAction::SongEject);
         }
@@ -775,25 +688,18 @@ fn draw_songs(
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
             .on_hover_text("Speaker output volume (drag; double-click for 100%). Visual analysis stays full-scale.");
         let vol = state.song.volume.clamp(0.0, 1.0);
-        ui.painter().rect_filled(vol_rect, 3.0, theme::SLOT);
-        ui.painter().rect_filled(
-            Rect::from_min_size(vol_rect.min, Vec2::new(vol_rect.width() * vol, vol_rect.height())),
-            3.0,
-            theme::ACCENT_DIM,
-        );
-        ui.painter().text(
-            Pos2::new(vol_rect.left() + 6.0, vol_rect.center().y),
-            Align2::LEFT_CENTER,
-            "Volume",
-            theme::small(),
+        widgets::fader_body(
+            ui.painter(),
+            vol_rect,
+            vol,
+            vol_resp.hovered() || vol_resp.dragged(),
             theme::DIM,
         );
-        ui.painter().text(
-            Pos2::new(vol_rect.right() - 6.0, vol_rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{}%", (vol * 100.0).round() as u32),
-            theme::small(),
-            theme::TEXT,
+        widgets::fader_text(
+            ui.painter(),
+            vol_rect,
+            "Volume",
+            &format!("{}%", (vol * 100.0).round() as u32),
         );
         if vol_resp.double_clicked() {
             state.song.volume = 1.0;
@@ -821,19 +727,20 @@ fn draw_songs(
             play_rect,
             "song_play_pause",
             if playing { "Pause" } else { "Play" },
-            playing,
+            true,
         )
         .on_hover_text("Play or pause current song")
         .clicked()
         {
             state.actions.push(UiAction::SongTogglePlay);
         }
+        ui.painter().rect_filled(next_rect, theme::RADIUS, theme::SLOT);
         let next_label = if state.song.queue.is_empty() {
             "Restart"
         } else {
-            "Next >>"
+            "Next"
         };
-        if widgets::flat_button(ui, next_rect, "song_next", next_label, false)
+        if widgets::ghost_button(ui, next_rect, "song_next", next_label, theme::DIM, false)
             .on_hover_text(if state.song.queue.is_empty() {
                 "Restart current song from 0:00"
             } else {
@@ -846,8 +753,6 @@ fn draw_songs(
     } else {
         let (empty_card, _) = ui.allocate_exact_size(Vec2::new(avail, 48.0), Sense::hover());
         ui.painter().rect_filled(empty_card, theme::RADIUS, theme::SLOT);
-        ui.painter()
-            .rect_stroke(empty_card, theme::RADIUS, theme::line(), StrokeKind::Inside);
         ui.painter().text(
             Pos2::new(empty_card.center().x, empty_card.top() + 16.0),
             Align2::CENTER_CENTER,
@@ -858,7 +763,7 @@ fn draw_songs(
         ui.painter().text(
             Pos2::new(empty_card.center().x, empty_card.top() + 34.0),
             Align2::CENTER_CENTER,
-            "Click '+ Add Song' or drop audio files",
+            "Drop audio files anywhere",
             theme::small(),
             theme::FAINT,
         );
@@ -871,9 +776,9 @@ fn draw_songs(
     ui.painter().text(
         Pos2::new(hdr_rect.left(), hdr_rect.center().y),
         Align2::LEFT_CENTER,
-        format!("UP NEXT QUEUE ({q_len})"),
-        theme::small(),
-        theme::DIM,
+        if q_len == 0 { "UP NEXT".to_string() } else { format!("UP NEXT · {q_len}") },
+        theme::tiny(),
+        theme::FAINT,
     );
     if q_len > 0 {
         let clr_rect = Rect::from_min_size(
@@ -903,7 +808,7 @@ fn draw_songs(
     if q_len == 0 {
         hint(
             ui,
-            "Queue is empty. Add more .mp3/.wav files while a song is playing to line them up.",
+            "Songs added while one is playing line up here.",
         );
     } else {
         let queue_snapshot = state.song.queue.clone();
@@ -965,24 +870,13 @@ fn draw_songs(
         ui.add_space(8.0);
         let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 86.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
-        ui.painter().rect_stroke(
-            card,
-            theme::RADIUS,
-            egui::Stroke::new(1.0, theme::AMBER_DIM),
-            StrokeKind::Inside,
-        );
-        ui.painter().rect_filled(
-            Rect::from_min_size(card.min, Vec2::new(3.0, card.height())),
-            theme::RADIUS,
-            theme::AMBER,
-        );
         let inner = card.shrink2(Vec2::new(9.0, 5.0));
         ui.painter().text(
             inner.min,
             Align2::LEFT_TOP,
             "ABLETON LIVE SET",
-            theme::small(),
-            theme::AMBER,
+            theme::tiny(),
+            theme::FAINT,
         );
         if let Some(creator) = als.creator.as_deref() {
             let short = creator
@@ -1048,7 +942,7 @@ fn draw_songs(
         let mut bx = inner.left();
 
         let tl_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-        if widgets::flat_button(ui, tl_rect, "als_timeline", "Timeline", false)
+        if widgets::flat_button(ui, tl_rect, "als_timeline", "Timeline", true)
             .on_hover_text("Switch to Arrangement view to see imported song markers & time signatures")
             .clicked()
         {
@@ -1058,7 +952,7 @@ fn draw_songs(
 
         if let Some(bpm) = als.bpm {
             let bpm_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-            if widgets::flat_button(ui, bpm_rect, "als_use_bpm", "Use BPM", false)
+            if widgets::flat_button(ui, bpm_rect, "als_use_bpm", "Use BPM", true)
                 .on_hover_text(format!("Set tempo to {bpm:.1} BPM from this Live set"))
                 .clicked()
             {
@@ -1068,7 +962,7 @@ fn draw_songs(
         }
         if has_scenes {
             let sc_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-            if widgets::flat_button(ui, sc_rect, "als_sync_scenes", "Scenes", false)
+            if widgets::flat_button(ui, sc_rect, "als_sync_scenes", "Scenes", true)
                 .on_hover_text("Sync Live scene / marker names into Session grid rows")
                 .clicked()
             {
@@ -1082,9 +976,9 @@ fn draw_songs(
             ui.painter().text(
                 Pos2::new(ahdr.left(), ahdr.center().y),
                 Align2::LEFT_CENTER,
-                format!("AUDIO IN SET ({})", als.audio_files.len()),
-                theme::small(),
-                theme::DIM,
+                format!("AUDIO IN SET · {}", als.audio_files.len()),
+                theme::tiny(),
+                theme::FAINT,
             );
             let qa_rect = Rect::from_min_size(
                 Pos2::new(ahdr.right() - 68.0, ahdr.top()),
@@ -1153,47 +1047,27 @@ fn draw_songs(
     let src = model.status().source.0;
     let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
     let (src_dot, src_name) = match src {
-        SourceKind::Song => (theme::ACCENT, "Active: Built-in Song Player"),
-        SourceKind::Plugin => (theme::ACCENT, "Active: Ableton Live Tap"),
-        SourceKind::Loopback if is_line_in => (theme::ACCENT, "Active: Line-In / Microphone"),
-        SourceKind::Loopback => (theme::WARN, "Active: Windows System Audio"),
-        SourceKind::Silent => (theme::FAINT, "Active: Silent (no audio yet)"),
+        SourceKind::Song => (theme::ACCENT, "Listening to: this player"),
+        SourceKind::Plugin => (theme::ACCENT, "Listening to: Ableton Live"),
+        SourceKind::Loopback if is_line_in => (theme::ACCENT, "Listening to: line-in / mic"),
+        SourceKind::Loopback => (theme::WARN, "Listening to: PC audio"),
+        SourceKind::Silent => (theme::FAINT, "No audio yet"),
     };
-    egui::Frame::new()
-        .fill(theme::SLOT)
-        .stroke(theme::line())
-        .corner_radius(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width((avail - 16.0).max(80.0));
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, src_dot);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(src_name)
-                            .font(theme::small())
-                            .color(theme::TEXT),
-                    )
-                    .wrap(),
-                );
-            });
-            for line in [
-                "1. Song: + Add Song or drop audio",
-                "2. PC Audio: Spotify/YouTube auto-sync",
-                "3. Live: drop ilanaVisual Tap on Master",
-            ] {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(line)
-                            .font(theme::small())
-                            .color(theme::DIM),
-                    )
-                    .wrap(),
-                );
-            }
-        });
+    let (source, _) = ui.allocate_exact_size(Vec2::new(avail, 18.0), Sense::hover());
+    ui.painter()
+        .circle_filled(Pos2::new(source.left() + 4.0, source.center().y), 3.0, src_dot);
+    clipped_text(
+        ui.painter(),
+        Rect::from_min_max(Pos2::new(source.left() + 14.0, source.top()), source.max),
+        Align2::LEFT_CENTER,
+        src_name,
+        theme::small(),
+        theme::DIM,
+    );
+    hint(
+        ui,
+        "The visuals follow a song played here, whatever the PC is playing, or Ableton Live with ilanaVisual Tap on the master.",
+    );
 }
 
 fn draw_presets(
@@ -1356,6 +1230,8 @@ fn row_with_add(
     let painter = ui.painter();
     if response.hovered() || response.dragged() || add_resp.hovered() {
         painter.rect_filled(rect, theme::RADIUS, theme::HOVER);
+    } else if marked {
+        painter.rect_filled(rect, theme::RADIUS, theme::RAISED);
     }
     let swatch = Rect::from_min_size(
         Pos2::new(rect.left() + 2.0, rect.top() + 3.0),
@@ -1380,7 +1256,7 @@ fn row_with_add(
         Align2::LEFT_CENTER,
         name,
         theme::body(),
-        if marked { theme::ACCENT } else { theme::TEXT },
+        if marked { theme::TEXT } else { theme::DIM },
     );
     if let Some(detail) = detail {
         clipped_text(
@@ -1392,25 +1268,15 @@ fn row_with_add(
             theme::FAINT,
         );
     }
-    painter.rect_filled(
-        add_rect,
-        3.0,
-        if add_resp.hovered() {
-            theme::ACCENT
-        } else {
-            theme::RAISED
-        },
-    );
+    if add_resp.hovered() {
+        painter.rect_filled(add_rect, theme::RADIUS, theme::SELECTED);
+    }
     painter.text(
         add_rect.center(),
         Align2::CENTER_CENTER,
         "+",
         theme::strong(),
-        if add_resp.hovered() {
-            theme::ON_ACCENT
-        } else {
-            theme::DIM
-        },
+        if add_resp.hovered() || response.hovered() { theme::TEXT } else { theme::FAINT },
     );
     (response, add_resp.clicked())
 }
@@ -1454,7 +1320,7 @@ fn row(
         Align2::LEFT_CENTER,
         name,
         theme::body(),
-        if marked { theme::ACCENT } else { theme::TEXT },
+        if marked { theme::TEXT } else { theme::DIM },
     );
     if let Some(detail) = detail {
         clipped_text(
@@ -1635,8 +1501,6 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     let drop_w = ui.available_width();
     let (drop_rect, _) = ui.allocate_exact_size(Vec2::new(drop_w, 50.0), Sense::hover());
     ui.painter().rect_filled(drop_rect, theme::RADIUS, theme::SLOT);
-    ui.painter()
-        .rect_stroke(drop_rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
     clipped_text(
         ui.painter(),
         Rect::from_min_max(

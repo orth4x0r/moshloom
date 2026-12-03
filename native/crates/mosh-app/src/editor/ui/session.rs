@@ -29,6 +29,13 @@ const CELL: f32 = 46.0;
 const MIXER_H: f32 = 30.0;
 const ADD: f32 = 30.0;
 const LAUNCH: f32 = 30.0;
+/// A launch button is the left end of its card: rounded there, square where the card goes on.
+const LAUNCH_CORNERS: egui::CornerRadius = egui::CornerRadius {
+    nw: theme::RADIUS as u8,
+    sw: theme::RADIUS as u8,
+    ne: 0,
+    se: 0,
+};
 /// A column is never narrower than this: below it a clip's name is a few letters and the
 /// header's pickers cannot say what they are. Only with more layers than fit at this width do
 /// the layer columns scroll sideways.
@@ -183,23 +190,8 @@ fn opacity_bar(ui: &mut egui::Ui, rect: Rect, layer: usize, opacity: f32) -> Opt
             opacity * 100.0
         ));
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        theme::RADIUS,
-        if response.hovered() || response.dragged() {
-            theme::HOVER
-        } else {
-            theme::RAISED
-        },
-    );
-    let fill = Rect::from_min_max(
-        rect.min,
-        Pos2::new(
-            rect.left() + rect.width() * opacity.clamp(0.0, 1.0),
-            rect.bottom(),
-        ),
-    );
-    painter.rect_filled(fill, theme::RADIUS, theme::ACCENT_DIM);
+    let hot = response.hovered() || response.dragged();
+    widgets::fader_body(painter, rect, opacity, hot, theme::DIM);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -275,7 +267,7 @@ pub(super) fn layer_header(
     ui.painter().rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
         0.0,
-        theme::kind_color(layer.kind),
+        theme::alpha(theme::kind_color(layer.kind), if playing { 1.0 } else { 0.4 }),
     );
     let rects = header_layout(rect);
 
@@ -295,23 +287,17 @@ pub(super) fn layer_header(
             theme::ACCENT
         } else if badge_resp.hovered() {
             theme::HOVER
+        } else if selected_layer {
+            theme::SELECTED
         } else {
             theme::RAISED
         },
     );
-    if selected_layer && !playing {
-        ui.painter().rect_stroke(
-            rects.badge,
-            theme::RADIUS,
-            Stroke::new(1.0, theme::ACCENT),
-            StrokeKind::Inside,
-        );
-    }
     ui.painter().text(
         rects.badge.center(),
         Align2::CENTER_CENTER,
         index + 1,
-        theme::strong(),
+        theme::small(),
         if playing { theme::ON_ACCENT } else { theme::TEXT },
     );
 
@@ -326,7 +312,8 @@ pub(super) fn layer_header(
         ui.scope_builder(
             UiBuilder::new().max_rect(area).id_salt((salt, index)),
             |ui| {
-                ui.spacing_mut().button_padding.x = 5.0;
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+                ui.spacing_mut().interact_size.y = area.height();
                 egui::ComboBox::from_id_salt(salt)
                     .width(area.width())
                     .truncate()
@@ -428,7 +415,7 @@ pub(super) fn layer_header(
         ui,
         rects.stop,
         ("layer_stop", index),
-        theme::RAISED,
+        theme::PANEL,
         ink,
         widgets::stop_icon,
     )
@@ -439,7 +426,7 @@ pub(super) fn layer_header(
         out.push(Command::StopLayer(index));
     }
 
-    // Visible Delete Layer (`×`) button right next to Stop: soft red tint, asks for confirmation.
+    // Delete, right next to Stop: quiet until the pointer is on it, and it asks first.
     let del_resp = ui
         .interact(
             rects.remove,
@@ -456,28 +443,21 @@ pub(super) fn layer_header(
         } else {
             "Cannot delete the last remaining layer".to_string()
         });
-    let (del_fill, del_ink) = if !can_delete {
-        (theme::SLOT, theme::LINE)
-    } else if del_resp.hovered() {
-        (theme::DANGER, theme::ON_ACCENT)
-    } else {
-        (theme::DANGER_DIM, theme::DANGER)
-    };
-    ui.painter().rect_filled(rects.remove, theme::RADIUS, del_fill);
-    if can_delete {
-        ui.painter().rect_stroke(
-            rects.remove,
-            theme::RADIUS,
-            Stroke::new(1.0, theme::DANGER),
-            StrokeKind::Inside,
-        );
+    let hot = can_delete && del_resp.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(rects.remove, theme::RADIUS, theme::DANGER_DIM);
     }
     ui.painter().text(
         rects.remove.center(),
         Align2::CENTER_CENTER,
         "×",
         theme::strong(),
-        del_ink,
+        match (can_delete, hot) {
+            (false, _) => theme::SELECTED,
+            (true, true) => theme::DANGER,
+            (true, false) => theme::FAINT,
+        },
     );
     if can_delete && del_resp.clicked() {
         state.confirm_delete_layer = Some(index);
@@ -526,7 +506,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let narrow = scenes_w < 130.0;
 
     let footer_h = MIXER_H + 6.0;
-    let scroll_h = (area.height() - footer_h).max(60.0);
+    let scroll_h = (area.height() - footer_h).max(0.0);
     let scenes_x = (area.left() + columns_width).min(area.right() - scenes_w);
     let mut horiz_offset = 0.0_f32;
 
@@ -614,11 +594,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     Pos2::new(scenes_x + 8.0, rect.top() + header_h - 12.0),
                     Align2::LEFT_BOTTOM,
                     if narrow {
-                        "SCENES  1-9"
+                        "SCENES 1–9"
                     } else {
-                        "SCENES   keys 1-9 launch"
+                        "SCENES · KEYS 1–9"
                     },
-                    theme::small(),
+                    theme::tiny(),
                     theme::FAINT,
                 );
 
@@ -652,12 +632,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     );
                     let launch = Rect::from_min_size(button.min, Vec2::new(LAUNCH, button.height()));
                     if lit {
-                        ui.painter().rect_filled(launch, theme::RADIUS, theme::ACCENT);
+                        ui.painter().rect_filled(launch, LAUNCH_CORNERS, theme::ACCENT);
                     }
                     widgets::play_icon(
                         ui.painter(),
                         launch,
-                        if lit { theme::ON_ACCENT } else { theme::TEXT },
+                        if lit { theme::ON_ACCENT } else { theme::DIM },
                     );
                     let label = Rect::from_min_max(
                         Pos2::new(launch.right() + 6.0, button.top()),
@@ -740,7 +720,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         Pos2::new(area.left(), area.bottom() - footer_h),
         area.max,
     );
-    ui.painter().rect_filled(footer_rect, 0.0, theme::BG);
+    ui.painter().rect_filled(footer_rect, 0.0, theme::PANEL);
     ui.painter()
         .hline(footer_rect.x_range(), footer_rect.top(), theme::line());
 
@@ -787,13 +767,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.close();
                 }
             });
-            ui.painter().rect_filled(strip, theme::RADIUS, theme::PANEL);
-            ui.painter().rect_stroke(
-                strip,
-                theme::RADIUS,
-                theme::line(),
-                StrokeKind::Inside,
-            );
+            if state.selected_layer == layer {
+                ui.painter().rect_filled(strip, theme::RADIUS, theme::SLOT);
+            }
             let idx = layer.min(7);
             let pad = 3.0;
             let gap = 3.0;
@@ -890,7 +866,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 x_rect,
                 ("footer_stop", layer),
                 theme::RAISED,
-                theme::DIM,
+                theme::FAINT,
                 widgets::stop_icon,
             )
             .on_hover_text("stop clip on this layer")
@@ -1021,7 +997,7 @@ fn slot(
             ui.painter().rect_stroke(
                 rect,
                 theme::RADIUS,
-                Stroke::new(1.0, theme::FAINT),
+                Stroke::new(1.0, theme::SELECTED),
                 StrokeKind::Inside,
             );
             clipped_text(
@@ -1039,10 +1015,20 @@ fn slot(
                 "Empty slot — click to select for Browser + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
             );
         if response.double_clicked() {
-            let vis = model
-                .selected_clip()
-                .map(|c| c.visualizer.clone())
-                .unwrap_or_else(|| "tunnel".to_string());
+            let is_overlay = model
+                .project()
+                .session
+                .layers
+                .get(layer)
+                .is_some_and(|l| l.kind == LayerKind::Overlay);
+            let vis = if is_overlay {
+                "overlay".to_string()
+            } else {
+                model
+                    .selected_clip()
+                    .map(|c| c.visualizer.clone())
+                    .unwrap_or_else(|| "tunnel".to_string())
+            };
             state.selected_empty_cell = None;
             state.selected_layer = layer;
             out.push(Command::SetCell {
@@ -1082,7 +1068,7 @@ fn slot(
                 ("fluid", "Fluid"),
                 ("spectrum", "Spectrum"),
                 ("kaleido", "Kaleido"),
-                ("overlay", "Video Overlay"),
+                ("overlay", "Video / Image Overlay"),
                 ("text", "Text"),
                 ("camera", "Camera"),
             ] {
@@ -1134,9 +1120,9 @@ fn slot(
     } else if queued {
         (if flash { theme::AMBER } else { theme::AMBER_DIM }, if flash { theme::ON_ACCENT } else { theme::AMBER })
     } else {
-        (theme::dimmed(color, 0.35), theme::TEXT)
+        (egui::Color32::TRANSPARENT, if response.hovered() { theme::TEXT } else { theme::DIM })
     };
-    painter.rect_filled(launch, theme::RADIUS, fill);
+    painter.rect_filled(launch, LAUNCH_CORNERS, fill);
     widgets::play_icon(&painter, launch, ink);
 
     // The picture: a thumbnail of the clip's look, or its colour. A narrow column keeps the
@@ -1148,7 +1134,7 @@ fn slot(
             if roomy {
                 (rect.height() - 8.0) * 16.0 / 9.0
             } else {
-                5.0
+                3.0
             },
             rect.height() - 8.0,
         ),
@@ -1171,8 +1157,8 @@ fn slot(
     }
 
     let text = Rect::from_min_max(
-        Pos2::new(picture.right() + 6.0, rect.top() + 4.0),
-        Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0),
+        Pos2::new(picture.right() + 8.0, rect.top() + 5.0),
+        Pos2::new(rect.right() - 4.0, rect.bottom() - 6.0),
     );
     clipped_text(
         &painter,
@@ -1351,7 +1337,7 @@ fn mix_pill(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        theme::strong(),
+        theme::small(),
         if active { theme::ON_ACCENT } else { theme::DIM },
     );
     response.clicked()

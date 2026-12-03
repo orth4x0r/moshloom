@@ -63,7 +63,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                                 ui.painter().rect_stroke(
                                     r,
                                     theme::RADIUS,
-                                    Stroke::new(1.5, accent),
+                                    Stroke::new(1.0, theme::FAINT),
                                     StrokeKind::Inside,
                                 );
                             }
@@ -202,7 +202,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         "Layer Opacity",
                         layer.opacity,
                         1.0,
-                        theme::dimmed(accent, 0.35),
                         accent,
                         "Layer compositing opacity",
                     );
@@ -231,7 +230,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (b_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
                         let mute_clicked = toggle_button(
                             ui,
                             b_rect,
@@ -256,7 +255,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             state.actions.push(UiAction::SetLayerMix(state.layer_mix));
                         }
                         let (s_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
                         let solo_clicked = toggle_button(
                             ui,
                             s_rect,
@@ -322,14 +321,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         }
                         if layers.len() > 1 {
                             let (rm_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
                             if toggle_button(
                                 ui,
                                 rm_rect,
                                 ("layer_tab_remove", idx),
                                 "Delete Layer…",
                                 true,
-                                theme::DANGER_DIM,
+                                theme::RAISED,
                                 theme::DANGER,
                                 "Delete this layer from the project (asks for confirmation)",
                             ) {
@@ -355,8 +354,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
                     let (card, _) = ui.allocate_exact_size(Vec2::new(230.0, 74.0), Sense::hover());
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
-                    ui.painter()
-                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
                     let row_rect = |top: f32, bottom: f32| {
                         Rect::from_min_max(
                             Pos2::new(card.left() + 10.0, card.top() + top),
@@ -394,7 +391,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         Align2::LEFT_CENTER,
                         mix_note,
                         theme::small(),
-                        theme::ACCENT,
+                        if playing.is_some() { theme::ACCENT } else { theme::FAINT },
                     );
 
                     if let Some(clip_id) = playing {

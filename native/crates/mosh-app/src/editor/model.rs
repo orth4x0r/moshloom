@@ -191,6 +191,11 @@ pub enum Command {
         clip: ClipId,
         seed: u64,
     },
+    /// 2D stage placement (`x`, `y`, `scale`, `rotation`) applied when compositing the clip.
+    SetClipTransform {
+        clip: ClipId,
+        transform: mosh_core::ClipTransform,
+    },
     /// The value range a parameter moves in at intensity level 1..=4.
     SetRange {
         clip: ClipId,
@@ -932,6 +937,10 @@ impl EditorModel {
                 self.clip_mut(clip)?.params.seed = seed;
                 Ok(EditorOutcome::changed())
             }
+            Command::SetClipTransform { clip, transform } => {
+                self.clip_mut(clip)?.transform = transform.sanitized();
+                Ok(EditorOutcome::changed())
+            }
             Command::SetRange {
                 clip,
                 level,
@@ -1580,6 +1589,7 @@ impl EditorModel {
                     pulse_depth: Some(clip.pulse_depth),
                     param_mods: clip.param_mods,
                     video: clip.video.clone(),
+                    transform: clip.transform.sanitized(),
                 };
                 self.project.presets.push(preset);
                 Ok(EditorOutcome::changed())
@@ -1616,6 +1626,9 @@ impl EditorModel {
                         .any(|m| m.source != mosh_core::AudioModSource::None)
                 {
                     clip.param_mods = preset.param_mods;
+                }
+                if preset.ranges.is_some() || !preset.transform.is_identity() {
+                    clip.transform = preset.transform.sanitized();
                 }
                 Ok(EditorOutcome::changed())
             }
@@ -2056,6 +2069,7 @@ fn undo_key(command: &Command) -> Option<UndoKey> {
         Command::RenameMarker { index, .. } => (12, *index as u32, 0),
         Command::SetDefaultTransition { kind, .. } => (13, *kind as u32, 0),
         Command::SetParamMod { clip, index, .. } => (14, *clip, *index as u32),
+        Command::SetClipTransform { clip, .. } => (15, *clip, 0),
         _ => return None,
     })
 }
@@ -2127,6 +2141,7 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
         follow_after_bars: 8,
         react_to_events: true,
         video: default_media(visualizer),
+        transform: mosh_core::ClipTransform::default(),
     }
 }
 
@@ -2480,5 +2495,56 @@ mod tests {
         assert_eq!(model.message(), Some("recovered autosave"));
         model.clear_message();
         assert_eq!(model.message(), None);
+    }
+
+    #[test]
+    fn set_clip_transform_sanitizes_coalesces_undo_and_saves_in_presets() {
+        let mut model = EditorModel::new(crate::core::default_project());
+        let id = model.selected().expect("default selected clip");
+        assert!(model.clip(id).unwrap().transform.is_identity());
+
+        // Non-finite and out-of-range values clamp cleanly and wrap rotation to (-180, 180].
+        model
+            .apply(Command::SetClipTransform {
+                clip: id,
+                transform: mosh_core::ClipTransform {
+                    x: 9.0,
+                    y: f32::NAN,
+                    scale: 0.0,
+                    rotation: 270.0,
+                },
+            })
+            .expect("transform 1");
+        model
+            .apply(Command::SetClipTransform {
+                clip: id,
+                transform: mosh_core::ClipTransform {
+                    x: 0.25,
+                    y: -0.15,
+                    scale: 0.5,
+                    rotation: 270.0,
+                },
+            })
+            .expect("transform 2");
+
+        let xf = model.clip(id).unwrap().transform;
+        assert!((xf.x - 0.25).abs() < 1e-5);
+        assert!((xf.y + 0.15).abs() < 1e-5);
+        assert!((xf.scale - 0.5).abs() < 1e-5);
+        assert!((xf.rotation + 90.0).abs() < 1e-4);
+
+        // Save preset while transformed, then coalesce-undo back to identity in 1 undo step.
+        model
+            .apply(Command::SavePreset {
+                name: "PiP".to_string(),
+            })
+            .expect("save preset");
+        let preset_idx = model.project().presets.len() - 1;
+        assert_eq!(model.project().presets[preset_idx].transform, xf);
+
+        // Undo SavePreset, then 1 undo covers both coalesced SetClipTransform drags.
+        model.apply(Command::Undo).expect("undo preset");
+        model.apply(Command::Undo).expect("undo coalesced transform");
+        assert!(model.clip(id).unwrap().transform.is_identity());
     }
 }

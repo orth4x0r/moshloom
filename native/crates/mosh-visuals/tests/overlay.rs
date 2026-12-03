@@ -624,3 +624,36 @@ fn overlay_cpu_time_per_frame_1080p() {
     );
     assert_no_validation_messages(&gpu);
 }
+
+#[test]
+fn overlay_preserves_bgra_alpha_channel() {
+    let gpu = gpu();
+    let (width, height) = (160u32, 90u32);
+    let mut overlay = OverlayLayer::new(&gpu).expect("overlay");
+    let dst = LayerTarget::new(&gpu, width, height);
+
+    // Left half: transparent black BGRA [0, 0, 0, 0]; right half: opaque bright red BGRA [0, 0, 255, 255].
+    let mut frame = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            if x >= width / 2 {
+                frame[idx..idx + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+
+    overlay
+        .set_frame(&gpu, 0, width, height, &frame)
+        .expect("upload bgra alpha frame");
+    let mut recorder = FrameRecorder::new(&gpu);
+    overlay.draw(&mut recorder, 0, &dst).expect("draw bgra alpha");
+    gpu.wait_frame(recorder.submit());
+
+    let pixels = gpu.read_back(&dst);
+    let left = stage_pixel(&pixels, width, height, width / 4, height / 2);
+    let right = stage_pixel(&pixels, width, height, width * 3 / 4, height / 2);
+    assert_eq!(left, [0, 0, 0, 0], "transparent half must keep alpha 0");
+    assert_pixel(right, [255, 0, 0, 255], 2, "opaque red half");
+    assert_no_validation_messages(&gpu);
+}

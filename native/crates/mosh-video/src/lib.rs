@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 
 pub mod camera;
 pub mod hap;
+mod image_win;
 mod mov;
 pub mod record;
 mod win;
@@ -135,10 +136,11 @@ const SEEK_FORWARD_S: f64 = 0.75;
 /// Tolerance for comparing a requested time with a frame's presentation time.
 const EPSILON_S: f64 = 1e-9;
 
-/// Which decoder opened the file. HAP is plain Rust; Media Foundation needs `win.rs`.
+/// Which decoder opened the file. HAP is plain Rust; Media Foundation/WIC live in `win.rs` / `image_win.rs`.
 enum Decoder {
     MediaFoundation(win::WinReader),
     Hap(Box<hap::HapReader>),
+    Image,
 }
 
 impl Decoder {
@@ -149,6 +151,7 @@ impl Decoder {
                 reader.seek(t_s);
                 Ok(())
             }
+            Self::Image => Ok(()),
         }
     }
 
@@ -171,12 +174,13 @@ impl Decoder {
                 }
                 Ok(pts)
             }
+            Self::Image => Ok(Some(0.0)),
         }
     }
 
     fn memory_bytes(&self) -> usize {
         match self {
-            Self::MediaFoundation(_) => 0,
+            Self::MediaFoundation(_) | Self::Image => 0,
             Self::Hap(reader) => reader.memory_bytes(),
         }
     }
@@ -205,6 +209,23 @@ impl VideoSource {
         let path = path.as_ref();
         if !path.is_file() {
             return Err(VideoError::NotFound(path.to_path_buf()));
+        }
+
+        if image_win::is_image_path(path) {
+            let (info, bgra) = image_win::load_image_bgra(path)?;
+            return Ok(Self {
+                info,
+                frame: VideoFrame {
+                    w: info.w,
+                    h: info.h,
+                    bgra,
+                    pts_s: 0.0,
+                    hap: None,
+                },
+                decoder: Decoder::Image,
+                cur_pts_s: Some(0.0),
+                last_error: None,
+            });
         }
 
         let (decoder, info) = match hap::HapReader::open_if_hap(path)? {
@@ -282,6 +303,10 @@ impl VideoSource {
 
     /// Like [`Self::frame_at`], with optional ping-pong (forward then backward) looping.
     pub fn frame_at_ex(&mut self, t_s: f64, ping_pong: bool) -> Option<&VideoFrame> {
+        if matches!(self.decoder, Decoder::Image) {
+            self.last_error = None;
+            return Some(&self.frame);
+        }
         let duration = self.info.duration_s;
         if !duration.is_finite() || duration <= 0.0 {
             return None;

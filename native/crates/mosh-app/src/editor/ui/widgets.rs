@@ -13,8 +13,8 @@ pub fn caption(painter: &egui::Painter, pos: Pos2, text: &str) {
         pos,
         Align2::LEFT_TOP,
         text,
-        egui::FontId::proportional(11.5),
-        theme::DIM,
+        theme::tiny(),
+        theme::FAINT,
     );
 }
 
@@ -222,10 +222,17 @@ pub fn segmented(
 ) -> Option<usize> {
     let mut clicked = None;
     let width = rect.width() / labels.len().max(1) as f32;
-    ui.painter().rect_filled(rect, theme::RADIUS, theme::RAISED);
-    // Words in narrow cells are all set smaller, rather than some of them running into their
-    // neighbours (numbers and three-letter labels fit as they are).
-    let small = width < 40.0 && labels.iter().any(|label| label.len() > 3);
+    ui.painter()
+        .rect_filled(rect, theme::RADIUS, theme::alpha(theme::RAISED, 0.6));
+    // One size of type for the whole row: the one the longest word fits in.
+    let longest = labels.iter().map(|label| label.len()).max().unwrap_or(0) as f32;
+    let font = if rect.height() >= 24.0 && longest * 7.2 + 10.0 <= width {
+        theme::body()
+    } else if longest * 6.4 + 8.0 <= width {
+        theme::small()
+    } else {
+        theme::tiny()
+    };
     for (index, label) in labels.iter().enumerate() {
         let cell = Rect::from_min_size(
             Pos2::new(rect.left() + width * index as f32, rect.top()),
@@ -239,25 +246,75 @@ pub fn segmented(
         }
         let on = selected == Some(index);
         let fill = if on {
-            theme::ACCENT
+            theme::SELECTED
         } else if response.hovered() {
             theme::HOVER
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(cell.shrink(1.0), theme::RADIUS - 1.0, fill);
+        ui.painter().rect_filled(cell.shrink(1.5), theme::RADIUS - 1.0, fill);
         ui.painter().text(
             cell.center(),
             Align2::CENTER_CENTER,
             *label,
-            if small { theme::small() } else { theme::body() },
-            if on { theme::ON_ACCENT } else { theme::TEXT },
+            font.clone(),
+            if on || response.hovered() { theme::TEXT } else { theme::DIM },
         );
         if response.clicked() {
             clicked = Some(index);
         }
     }
     clicked
+}
+
+/// The body of every fader: a well, how far it is up, and the edge the hand is on. Labels go on
+/// top, so a fader is as wide as its row and never needs a column for its name.
+pub fn fader_body(painter: &egui::Painter, rect: Rect, value: f32, hot: bool, edge: Color32) {
+    painter.rect_filled(rect, theme::RADIUS - 1.0, theme::SLOT);
+    let x = rect.left() + rect.width() * value.clamp(0.0, 1.0);
+    if x - rect.left() > 0.5 {
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, Pos2::new(x, rect.bottom())),
+            theme::RADIUS - 1.0,
+            if hot { theme::SELECTED } else { theme::FADER },
+        );
+    }
+    // At rest the edge is a rail under the text, so it never cuts through a label; the hand gets
+    // a full-height line.
+    if x - rect.left() > 2.0 {
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(rect.left() + 1.0, rect.bottom() - 2.0), Pos2::new(x, rect.bottom())),
+            1.0,
+            theme::alpha(edge, 0.6),
+        );
+    }
+    if hot {
+        let edge_x = x.clamp(rect.left() + 1.0, rect.right() - 1.0);
+        painter.vline(edge_x, rect.y_range(), Stroke::new(2.0, theme::TEXT));
+    }
+}
+
+/// A fader's name on the left and its value on the right; the name gives way to the value.
+pub fn fader_text(painter: &egui::Painter, rect: Rect, label: &str, value: &str) {
+    let galley = painter.layout_no_wrap(value.to_string(), theme::small(), theme::TEXT);
+    let size = galley.size();
+    let inner = rect.shrink2(Vec2::new(7.0, 0.0));
+    clipped_text(
+        painter,
+        Rect::from_min_max(
+            inner.min,
+            Pos2::new((inner.right() - size.x - 6.0).max(inner.left()), inner.bottom()),
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        theme::small(),
+        theme::DIM,
+    );
+    painter.galley(
+        Pos2::new(inner.right() - size.x, rect.center().y - size.y * 0.5),
+        galley,
+        theme::TEXT,
+    );
 }
 
 /// A pill that is on or off. Takes its width from the label.
@@ -294,7 +351,7 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
     response
 }
 
-/// A flat button in `rect` with a text label; `on` lights it.
+/// A flat button in `rect` with a text label; `on` marks it as the one in force.
 pub fn flat_button(
     ui: &mut Ui,
     rect: Rect,
@@ -306,29 +363,68 @@ pub fn flat_button(
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if on {
-        theme::ACCENT_DIM
+        theme::SELECTED
     } else if response.hovered() {
         theme::HOVER
     } else {
         theme::RAISED
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
-    if on {
-        ui.painter().rect_stroke(
+    clipped_text(
+        ui.painter(),
+        rect.shrink2(Vec2::new(3.0, 0.0)),
+        Align2::CENTER_CENTER,
+        label,
+        theme::small(),
+        theme::TEXT,
+    );
+    response
+}
+
+/// A button with no body until the pointer is on it, for what is used rarely. `ink` is its colour
+/// at rest; a destructive one turns red under the pointer.
+pub fn ghost_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    ink: Color32,
+    destructive: bool,
+) -> Response {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = response.hovered();
+    if hot {
+        ui.painter().rect_filled(
             rect,
             theme::RADIUS,
-            Stroke::new(1.0, theme::ACCENT),
-            StrokeKind::Inside,
+            if destructive { theme::DANGER_DIM } else { theme::HOVER },
         );
     }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        theme::body(),
-        theme::TEXT,
+        theme::small(),
+        match (hot, destructive) {
+            (true, true) => theme::DANGER,
+            (true, false) => theme::TEXT,
+            (false, _) => ink,
+        },
     );
     response
+}
+
+/// Two bars, "pause", centred in `rect`.
+pub fn pause_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    for dx in [-2.5, 2.5] {
+        painter.rect_filled(
+            Rect::from_center_size(rect.center() + Vec2::new(dx, 0.0), Vec2::new(2.5, 9.0)),
+            0.5,
+            color,
+        );
+    }
 }
 
 /// A play triangle centred in `rect`.
@@ -431,7 +527,7 @@ pub fn kind_texture(painter: &egui::Painter, rect: Rect, kind: LayerKind) {
         LayerKind::Visualizer | LayerKind::Overlay => {}
         LayerKind::Adjustment => {
             let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-            let stroke = Stroke::new(1.0, theme::alpha(theme::TEXT, 0.07));
+            let stroke = Stroke::new(1.0, theme::alpha(theme::TEXT, 0.035));
             let step = 8.0;
             let mut x = rect.left() - rect.height();
             while x < rect.right() {
@@ -446,7 +542,7 @@ pub fn kind_texture(painter: &egui::Painter, rect: Rect, kind: LayerKind) {
             }
         }
         LayerKind::Mask => {
-            let stroke = Stroke::new(1.0, theme::alpha(theme::TEXT, 0.22));
+            let stroke = Stroke::new(1.0, theme::alpha(theme::TEXT, 0.07));
             let inner = rect.shrink(2.0);
             let dash = 5.0;
             let mut x = inner.left();

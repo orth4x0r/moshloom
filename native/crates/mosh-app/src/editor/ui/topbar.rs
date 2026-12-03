@@ -21,9 +21,10 @@ use crate::monitor::OutputMode;
 use crate::preview::fit;
 
 const BRAND: f32 = 104.0;
-const TEMPO: f32 = 62.0;
-const POSITION: f32 = 70.0;
-const FRAME: f32 = 74.0;
+/// The tempo, then half, double and tap.
+const TEMPO: f32 = 110.0;
+const POSITION: f32 = 58.0;
+const FRAME: f32 = 62.0;
 const PREVIEW: f32 = 86.0;
 const STAGE: f32 = 84.0;
 const HELP: f32 = 26.0;
@@ -44,19 +45,19 @@ pub struct TopBarPlan {
 
 impl TopBarPlan {
     fn view(self) -> f32 {
-        if self.compact { 2.0 * 46.0 } else { 2.0 * 96.0 }
+        if self.compact { 2.0 * 42.0 } else { 2.0 * 84.0 }
     }
 
     fn mode(self) -> f32 {
-        if self.compact { 3.0 * 42.0 } else { 3.0 * 68.0 }
+        if self.compact { 3.0 * 38.0 } else { 3.0 * 64.0 }
     }
 
     fn lamps(self) -> f32 {
-        if self.compact { 3.0 * 26.0 } else { 3.0 * 52.0 }
+        if self.compact { 3.0 * 26.0 } else { 3.0 * 46.0 }
     }
 
     fn source(self) -> f32 {
-        if self.compact { 62.0 } else { 78.0 }
+        if self.compact { 78.0 } else { 96.0 }
     }
 
     fn intensity(self) -> f32 {
@@ -145,11 +146,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let painter = ui.painter().clone();
     painter.hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
 
-    let top = rect.top() + 5.0;
-    let control_top = rect.top() + 23.0;
-    let control_h = 28.0;
+    let top = rect.top() + 4.0;
+    let control_top = rect.top() + 19.0;
+    let control_h = 25.0;
     let pad = plan.pad();
     let mut x = rect.left() + pad;
+    // A hairline between "what drives the show", "what it hears" and "what it makes of it".
+    let divide = |x: f32| {
+        painter.vline(
+            (x - pad * 0.5).round() + 0.5,
+            (rect.top() + 10.0)..=(rect.bottom() - 10.0),
+            egui::Stroke::new(1.0, theme::RAISED),
+        );
+    };
     // A group: its caption, and the rectangle its control goes in.
     let group = |x: &mut f32, width: f32, title: &str| -> Rect {
         caption(&painter, Pos2::new(*x, top), title);
@@ -161,24 +170,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     if plan.brand {
         let area = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(BRAND, rect.height()));
         painter.text(
-            Pos2::new(area.left(), rect.top() + 12.0),
+            Pos2::new(area.left(), rect.top() + 8.0),
             Align2::LEFT_TOP,
             "ilanaVisual",
             egui::FontId::proportional(17.5),
             theme::TEXT,
         );
         painter.text(
-            Pos2::new(area.left() + 1.0, rect.top() + 34.0),
+            Pos2::new(area.left() + 1.0, rect.top() + 29.0),
             Align2::LEFT_TOP,
             "ILANA AUDIO",
-            egui::FontId::proportional(11.0),
-            theme::DIM,
+            theme::tiny(),
+            theme::FAINT,
         );
         x += BRAND + pad;
+        divide(x);
     }
 
     // View: the two main views, Tab toggles.
-    let area = group(&mut x, plan.view(), "VIEW  (TAB)");
+    let area = group(&mut x, plan.view(), "VIEW");
     let labels: [&str; 2] = if plan.compact {
         ["Time", "Deck"]
     } else {
@@ -207,7 +217,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 
     // Show mode: what drives the stage.
-    let area = group(&mut x, plan.mode(), "PLAYBACK  (M)");
+    let area = group(&mut x, plan.mode(), "PLAYBACK");
     let labels: [&str; 3] = if plan.compact {
         ["Time", "Man", "Auto"]
     } else {
@@ -221,21 +231,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         &labels,
         modes.iter().position(|mode| *mode == project.mode),
         &[
-            "Timeline: visuals follow the arrangement timeline",
-            "Manual: launch scenes and clips by hand",
-            "Auto-DJ: automatically switches scenes on drops and energy changes",
+            "Timeline: visuals follow the arrangement timeline (M cycles)",
+            "Manual: launch scenes and clips by hand (M cycles)",
+            "Auto-DJ: automatically switches scenes on drops and energy changes (M cycles)",
         ],
     ) {
         out.push(Command::SetMode(modes[index]));
     }
 
     // Source: built-in Song player, Ableton Live Tap, System Loopback / Line-In, or Silent.
-    let area = group(&mut x, plan.source(), if plan.compact { "SRC" } else { "AUDIO" });
-    // Compact "+Song" button tucked beside the AUDIO caption (0 px impact on TopBarPlan).
-    let song_btn_w = if plan.compact { 38.0 } else { 44.0 };
+    divide(x);
+    let area = group(&mut x, plan.source(), "AUDIO");
+    // Add a song: a small plus at the end of the source, where the audio comes from.
     let song_btn_rect = Rect::from_min_size(
-        Pos2::new(area.right() - song_btn_w, rect.top() + 3.0),
-        Vec2::new(song_btn_w, 18.0),
+        Pos2::new(area.right() - 20.0, area.center().y - 10.0),
+        Vec2::splat(20.0),
     );
     let song_btn_resp = ui
         .interact(
@@ -247,31 +257,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .on_hover_text(
             "Add / queue .mp3 / .wav songs or import Ableton .als / .asd files.\nSibling .asd warp markers auto-lock BPM & beat grid.",
         );
-    let song_active = status.source.0 == SourceKind::Song;
     painter.rect_filled(
         song_btn_rect,
-        3.0,
-        if song_active {
-            theme::ACCENT_DIM
-        } else if song_btn_resp.hovered() {
-            theme::ACCENT
-        } else {
-            theme::RAISED
-        },
+        theme::RADIUS,
+        if song_btn_resp.hovered() { theme::HOVER } else { theme::RAISED },
     );
-    painter.text(
-        song_btn_rect.center(),
-        Align2::CENTER_CENTER,
-        "+Song",
-        egui::FontId::proportional(11.0),
-        if song_btn_resp.hovered() && !song_active {
-            theme::ON_ACCENT
-        } else if song_active {
-            theme::ACCENT
-        } else {
-            theme::TEXT
-        },
-    );
+    widgets::plus_icon(&painter, song_btn_rect, theme::TEXT);
     if song_btn_resp.clicked() {
         state.actions.push(UiAction::PickSongFiles);
     }
@@ -288,27 +279,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     };
     let has_song = state.song.current.is_some();
     let show_audio_play = has_song && plan.song <= 0.0;
-    let source_area = if show_audio_play {
-        Rect::from_min_max(area.min, Pos2::new(area.right() - 24.0, area.bottom()))
-    } else {
-        area
-    };
-    painter.circle_filled(Pos2::new(source_area.left() + 5.0, source_area.center().y), 4.0, dot);
+    let source_area = Rect::from_min_max(
+        area.min,
+        Pos2::new(
+            song_btn_rect.left() - if show_audio_play { 22.0 } else { 2.0 },
+            area.bottom(),
+        ),
+    );
+    painter.circle_filled(Pos2::new(source_area.left() + 4.0, source_area.center().y), 3.5, dot);
     clipped_text(
         &painter,
         Rect::from_min_max(
-            Pos2::new(source_area.left() + 14.0, source_area.top()),
+            Pos2::new(source_area.left() + 12.0, source_area.top()),
             source_area.max,
         ),
         Align2::LEFT_CENTER,
         label,
-        if plan.compact { theme::body() } else { theme::strong() },
+        if show_audio_play { theme::small() } else { theme::body() },
         theme::TEXT,
     );
     if show_audio_play {
         let play_rect = Rect::from_min_size(
-            Pos2::new(area.right() - 22.0, area.center().y - 10.0),
-            Vec2::new(22.0, 20.0),
+            Pos2::new(song_btn_rect.left() - 21.0, area.center().y - 10.0),
+            Vec2::splat(20.0),
         );
         let play_resp = ui
             .interact(
@@ -325,33 +318,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         painter.rect_filled(
             play_rect,
             theme::RADIUS,
-            if play_resp.hovered() {
-                theme::ACCENT
-            } else if state.song.playing {
-                theme::ACCENT_DIM
-            } else {
-                theme::RAISED
-            },
+            if play_resp.hovered() { theme::HOVER } else { theme::RAISED },
         );
-        let ink = if play_resp.hovered() {
-            theme::ON_ACCENT
-        } else if state.song.playing {
-            theme::ACCENT
-        } else {
-            theme::TEXT
-        };
+        let ink = if state.song.playing { theme::ACCENT } else { theme::TEXT };
         if state.song.playing {
-            let c = play_rect.center();
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x - 2.5, c.y), Vec2::new(2.5, 9.0)),
-                0.5,
-                ink,
-            );
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + 2.5, c.y), Vec2::new(2.5, 9.0)),
-                0.5,
-                ink,
-            );
+            widgets::pause_icon(&painter, play_rect, ink);
         } else {
             widgets::play_icon(&painter, play_rect, ink);
         }
@@ -388,42 +359,51 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 
     let area = group(&mut x, TEMPO, if status.manual_bpm { "MAN" } else { "BPM" });
-    // Readable TAP button tucked beside the BPM caption so it adds 0 px to the top bar plan.
-    let tap_rect = Rect::from_min_size(
-        Pos2::new(area.right() - 34.0, rect.top() + 3.0),
-        Vec2::new(34.0, 18.0),
+    // Number, then one row of three equal cells: half, double, tap.
+    let cell_w = 22.0;
+    let cells = Rect::from_min_max(
+        Pos2::new(area.right() - cell_w * 2.0 - 26.0, area.center().y - 10.0),
+        Pos2::new(area.right(), area.center().y + 10.0),
     );
-    let tap_resp = ui
-        .interact(tap_rect, ui.scope_id().with("tap_tempo"), egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Tap tempo (T) — sets manual BPM and resyncs beat phase.\nDouble-click BPM to return to Auto.");
-    painter.rect_filled(
-        tap_rect,
-        3.0,
-        if status.manual_bpm {
-            theme::AMBER_DIM
-        } else if tap_resp.hovered() {
-            theme::HOVER
-        } else {
-            theme::RAISED
-        },
-    );
-    painter.text(
-        tap_rect.center(),
-        Align2::CENTER_CENTER,
+    painter.rect_filled(cells, theme::RADIUS, theme::RAISED);
+    let mut tempo_cell = |left: f32, width: f32, id: &str, label: &str, ink, tip: &str| -> bool {
+        let cell = Rect::from_min_size(Pos2::new(left, cells.top()), Vec2::new(width, cells.height()));
+        widgets::ghost_button(ui, cell, id, label, ink, false)
+            .on_hover_text(tip)
+            .clicked()
+    };
+    if tempo_cell(
+        cells.left(),
+        cell_w,
+        "bpm_d2",
+        "÷2",
+        theme::DIM,
+        "Halve tempo (÷2) — fix double-time BPM lock",
+    ) {
+        state.actions.push(UiAction::NudgeBpmFactor(0.5));
+    }
+    if tempo_cell(
+        cells.left() + cell_w,
+        cell_w,
+        "bpm_x2",
+        "×2",
+        theme::DIM,
+        "Double tempo (×2) — fix half-time BPM lock",
+    ) {
+        state.actions.push(UiAction::NudgeBpmFactor(2.0));
+    }
+    if tempo_cell(
+        cells.left() + cell_w * 2.0,
+        26.0,
+        "tap_tempo",
         "Tap",
-        egui::FontId::proportional(11.0),
-        if status.manual_bpm {
-            theme::AMBER
-        } else {
-            theme::TEXT
-        },
-    );
-    if tap_resp.clicked() {
+        if status.manual_bpm { theme::AMBER } else { theme::TEXT },
+        "Tap tempo (T) — sets manual BPM and resyncs beat phase.\nDouble-click BPM to return to Auto.",
+    ) {
         state.actions.push(UiAction::TapTempo);
     }
 
-    let bpm_area = Rect::from_min_max(area.min, Pos2::new(area.right() - 23.0, area.bottom()));
+    let bpm_area = Rect::from_min_max(area.min, Pos2::new(cells.left() - 2.0, area.bottom()));
     let bpm_edit_id = ui.scope_id().with("bpm_inline_edit");
     if state.bpm_edit_open {
         let dbl_click = ui.input(|i| {
@@ -521,36 +501,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         }
     }
 
-    // Readable ×2 / ÷2 octave-flip buttons inside the right edge of TEMPO.
-    let x2_rect = Rect::from_min_size(Pos2::new(area.right() - 21.0, area.top()), Vec2::new(21.0, 13.5));
-    let d2_rect = Rect::from_min_size(Pos2::new(area.right() - 21.0, area.top() + 14.5), Vec2::new(21.0, 13.5));
-    for (r, id, lbl, factor, tip) in [
-        (x2_rect, "bpm_x2", "×2", 2.0f32, "Double tempo (×2) — fix half-time BPM lock"),
-        (d2_rect, "bpm_d2", "÷2", 0.5f32, "Halve tempo (÷2) — fix double-time BPM lock"),
-    ] {
-        let resp = ui
-            .interact(r, ui.scope_id().with(id), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip);
-        painter.rect_filled(
-            r,
-            2.0,
-            if resp.hovered() { theme::ACCENT_DIM } else { theme::RAISED },
-        );
-        painter.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            lbl,
-            egui::FontId::proportional(11.0),
-            if resp.hovered() { theme::ACCENT } else { theme::DIM },
-        );
-        if resp.clicked() {
-            state.actions.push(UiAction::NudgeBpmFactor(factor));
-        }
-    }
-
     // Position, with the bar's progress under it.
-    let area = group(&mut x, POSITION, "BAR . BEAT");
+    let area = group(&mut x, POSITION, "BAR");
     let beats = bar_len_at(&project.arrangement.sig_map, status.ppq);
     painter.text(
         area.left_center(),
@@ -565,7 +517,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
     let track = Rect::from_min_size(
         Pos2::new(area.left(), area.bottom() + 1.0),
-        Vec2::new(POSITION - 8.0, 2.0),
+        Vec2::new(POSITION - 6.0, 2.0),
     );
     painter.rect_filled(track, 1.0, theme::RAISED);
     painter.rect_filled(
@@ -594,22 +546,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             painter.rect_filled(
                 play_r,
                 theme::RADIUS,
-                if playing {
-                    theme::ACCENT_DIM
-                } else if play_resp.hovered() {
+                if play_resp.hovered() {
                     theme::HOVER
                 } else {
                     theme::RAISED
                 },
             );
             if playing {
-                painter.text(
-                    play_r.center(),
-                    Align2::CENTER_CENTER,
-                    "||",
-                    theme::small(),
-                    theme::ACCENT,
-                );
+                widgets::pause_icon(&painter, play_r, theme::ACCENT);
             } else {
                 widgets::play_icon(&painter, play_r, theme::TEXT);
             }
@@ -631,25 +575,26 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             text_area,
             Align2::LEFT_CENTER,
             name.unwrap_or("—"),
-            theme::strong(),
+            theme::body(),
             if name.is_some() { theme::TEXT } else { theme::FAINT },
         );
     }
 
     // Intensity: the continuous meter, and the level 1-4 it was quantized to.
+    divide(x);
     let intensity = plan.intensity();
     let area = group(&mut x, intensity, "ENERGY");
     let meter = Rect::from_min_size(
-        Pos2::new(area.left(), area.top() + 3.0),
-        Vec2::new(intensity - 4.0, 6.0),
+        Pos2::new(area.left(), area.top() + 2.0),
+        Vec2::new(intensity - 4.0, 4.0),
     );
-    painter.rect_filled(meter, 3.0, theme::RAISED);
+    painter.rect_filled(meter, 2.0, theme::RAISED);
     painter.rect_filled(
         Rect::from_min_size(
             meter.min,
-            Vec2::new(meter.width() * status.intensity.clamp(0.0, 1.0), 6.0),
+            Vec2::new(meter.width() * status.intensity.clamp(0.0, 1.0), 4.0),
         ),
-        3.0,
+        2.0,
         theme::ACCENT,
     );
     let pip = (intensity - 4.0 - 3.0 * 3.0) / 4.0;
@@ -657,18 +602,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let cell = Rect::from_min_size(
             Pos2::new(
                 area.left() + (pip + 3.0) * f32::from(level - 1),
-                area.top() + 13.0,
+                area.top() + 9.0,
             ),
             Vec2::new(pip, 14.0),
         );
         let lit = level <= status.level;
-        painter.rect_filled(cell, 2.0, if lit { theme::ACCENT } else { theme::RAISED });
+        let now = level == status.level;
+        painter.rect_filled(
+            cell,
+            2.0,
+            match (now, lit) {
+                (true, _) => theme::ACCENT,
+                (false, true) => theme::ACCENT_DIM,
+                (false, false) => theme::RAISED,
+            },
+        );
         painter.text(
             cell.center(),
             Align2::CENTER_CENTER,
             level,
             egui::FontId::proportional(11.0),
-            if lit { theme::ON_ACCENT } else { theme::DIM },
+            if now { theme::ON_ACCENT } else if lit { theme::TEXT } else { theme::FAINT },
         );
     }
 
@@ -681,8 +635,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     if status.locked {
         let lock_w = if plan.compact { area.width() } else { 74.0 };
         let lock_rect = Rect::from_min_size(
-            Pos2::new(area.right() - lock_w, rect.top() + 3.0),
-            Vec2::new(lock_w, 17.0),
+            Pos2::new(area.right() - lock_w, rect.top() + 2.0),
+            Vec2::new(lock_w, 15.0),
         );
         let lock_resp = ui
             .interact(
@@ -719,13 +673,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let names: [&str; 3] = if plan.compact {
         ["Bld", "Drp", "Brk"]
     } else {
-        ["BUILD", "DROP", "BREAK"]
+        ["Build", "Drop", "Break"]
     };
     let lamp = area.width() / 3.0;
     for (index, name) in names.iter().enumerate() {
         let cell = Rect::from_min_size(
             Pos2::new(area.left() + lamp * index as f32, area.top() + 2.0),
-            Vec2::new(lamp - 3.0, 22.0),
+            Vec2::new(lamp - 3.0, 21.0),
         );
         let level = status.lamps[index].clamp(0.0, 1.0);
         painter.rect_filled(cell, theme::RADIUS, theme::RAISED);
@@ -740,13 +694,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if level > 0.5 {
                 theme::ON_ACCENT
             } else {
-                theme::DIM
+                theme::FAINT
             },
         );
     }
 
     if plan.frame {
-        let area = group(&mut x, FRAME, "FRAME  ms");
+        let area = group(&mut x, FRAME, "FRAME MS");
         let line = |y: f32, name: &str, value: f32, budget: f32| {
             painter.text(
                 Pos2::new(area.left(), y),
@@ -763,8 +717,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 if value > budget { theme::WARN } else { theme::DIM },
             );
         };
-        line(area.top(), "GPU", status.gpu_ms, GPU_MS_PER_FRAME);
-        line(area.top() + 13.0, "CPU", status.cpu_ms, CPU_MS_PER_FRAME);
+        line(area.top() - 1.0, "GPU", status.gpu_ms, GPU_MS_PER_FRAME);
+        line(area.top() + 12.0, "CPU", status.cpu_ms, CPU_MS_PER_FRAME);
         ui.interact(area, ui.scope_id().with("frame"), egui::Sense::hover())
             .on_hover_text("the stage's frame: GPU under 6 ms, render thread under 2 ms");
     }
@@ -804,10 +758,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(stage).id_salt("output_dropdown"),
         |ui| {
-            ui.spacing_mut().button_padding.x = 6.0;
+            ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+            ui.spacing_mut().interact_size.y = control_h;
             if mode.is_active() {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::ACCENT_DIM;
-                ui.visuals_mut().widgets.hovered.weak_bg_fill = theme::ACCENT;
             }
             egui::ComboBox::from_id_salt("output_mode")
                 .width(stage.width())
@@ -910,7 +864,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         },
     );
     painter.circle_filled(
-        Pos2::new(stage.right() - 18.0, top + 5.0),
+        Pos2::new(stage.right() - 5.0, top + 6.0),
         3.0,
         dot_color,
     );

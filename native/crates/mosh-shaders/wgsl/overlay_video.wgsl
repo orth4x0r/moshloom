@@ -55,11 +55,12 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
     let in_bounds = source_uv.x >= 0.0 && source_uv.x <= 1.0 && source_uv.y >= 0.0 && source_uv.y <= 1.0;
     let clamped_uv = clamp(source_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let raw = textureSample(video, video_sampler, clamped_uv).rgb;
+    let sample = textureSample(video, video_sampler, clamped_uv);
+    let raw = sample.rgb;
     let bright = max(cover.extra.y, 0.0);
     let rgb = raw * bright;
 
-    var alpha = select(0.0, 1.0, in_bounds);
+    var alpha = select(0.0, sample.a, in_bounds);
     let luma_key = clamp(cover.transform.z, 0.0, 1.0);
     if (luma_key > 0.001) {
         let luma = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));

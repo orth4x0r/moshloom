@@ -158,6 +158,85 @@ pub struct ParamMod {
     pub amount: f32,
 }
 
+fn default_transform_scale() -> f32 {
+    1.0
+}
+
+/// Stage 2D placement transform per clip (`x`, `y`, `scale`, `rotation`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipTransform {
+    /// Horizontal offset as a fraction of stage width (`-2.0..=2.0`, `0.0` = centered).
+    #[serde(default)]
+    pub x: f32,
+    /// Vertical offset as a fraction of stage height (`-2.0..=2.0`, `0.0` = centered).
+    #[serde(default)]
+    pub y: f32,
+    /// Uniform scale (`0.05..=4.0`, `1.0` = full stage).
+    #[serde(default = "default_transform_scale")]
+    pub scale: f32,
+    /// Clockwise rotation in degrees (`-180.0..=180.0`, `0.0` = upright).
+    #[serde(default)]
+    pub rotation: f32,
+}
+
+impl ClipTransform {
+    /// Neutral centered full-stage placement.
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        scale: 1.0,
+        rotation: 0.0,
+    };
+
+    /// True when this transform matches the neutral identity placement.
+    pub fn is_identity(self) -> bool {
+        self.x.abs() < 1e-5
+            && self.y.abs() < 1e-5
+            && (self.scale - 1.0).abs() < 1e-5
+            && self.rotation.abs() < 1e-4
+    }
+
+    /// Replace non-finite values with identity defaults, clamp ranges, and wrap `rotation` to `(-180.0, 180.0]`.
+    pub fn sanitized(self) -> Self {
+        let x = if self.x.is_finite() {
+            self.x.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+        let y = if self.y.is_finite() {
+            self.y.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+        let scale = if self.scale.is_finite() {
+            self.scale.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let rotation = if self.rotation.is_finite() {
+            let mut r = self.rotation.rem_euclid(360.0);
+            if r > 180.0 {
+                r -= 360.0;
+            }
+            if r.abs() < 1e-4 { 0.0 } else { r }
+        } else {
+            0.0
+        };
+        Self {
+            x,
+            y,
+            scale,
+            rotation,
+        }
+    }
+}
+
+impl Default for ClipTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -184,6 +263,9 @@ pub struct Clip {
     /// `camera:<device name>` (or `camera:` for the default camera); `text` -> `text:<the words>`
     /// (lines separated by a newline). Unused by other visualizers.
     pub video: Option<String>,
+    /// Stage 2D placement (`x`, `y`, `scale`, `rotation`), identity by default.
+    #[serde(default)]
+    pub transform: ClipTransform,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -291,6 +373,8 @@ pub struct Preset {
     pub param_mods: [ParamMod; 8],
     #[serde(default)]
     pub video: Option<String>,
+    #[serde(default)]
+    pub transform: ClipTransform,
 }
 
 /// Crossfader bus assignment persisted in project files.

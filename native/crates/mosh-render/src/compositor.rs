@@ -36,7 +36,7 @@
 use std::sync::Arc;
 
 use ash::vk;
-use mosh_core::show::BlendMode;
+use mosh_core::show::{BlendMode, ClipTransform};
 
 use crate::device::{align_up, Gpu, MappedBuffer};
 use crate::pipeline::{Blend, DescriptorLayouts, Pipeline};
@@ -47,16 +47,16 @@ use crate::target::{
 use crate::RenderError;
 
 /// Bytes in the compositor's per-layer uniform block (`COMPOSITOR_UNIFORM_SIZE` in the WGSL).
-pub(crate) const COMPOSITOR_UNIFORM_SIZE: usize = 16;
+pub(crate) const COMPOSITOR_UNIFORM_SIZE: usize = 32;
 /// Front door for the uniform ring when the show grows past this: layers are 3-4 today.
 const MAX_LAYERS: usize = 24;
 /// Layers the single stack pass can take (three visualizer layers plus an overlay, with room).
 pub const MAX_STACK: usize = 8;
-/// Bytes of the stack pass's uniform block: a header plus one `vec4<f32>` per stack layer.
-const COMPOSITOR_STACK_UNIFORM_SIZE: usize = 16 + MAX_STACK * 16;
-/// Bytes of the masked stack pass's uniform block (`struct Stack` in the masked WGSL): a header,
-/// one `vec4<f32>` per layer and one per mask.
-const MASKED_UNIFORM_SIZE: usize = 16 + MAX_STACK * 16 + MAX_STACK * 16;
+/// Bytes of the stack pass's uniform block: header + 8 layer params + 8 transforms.
+const COMPOSITOR_STACK_UNIFORM_SIZE: usize = 16 + MAX_STACK * 16 * 2;
+/// Bytes of the masked stack pass's uniform block (`struct Stack` in the masked WGSL):
+/// header + 8 layers + 8 masks + 8 layer transforms + 8 mask transforms.
+const MASKED_UNIFORM_SIZE: usize = 16 + MAX_STACK * 16 * 4;
 /// Sampled images one masked pass binds: the base image, [`MAX_STACK`] layers, [`MAX_STACK`]
 /// masks. One more than Vulkan guarantees (16), so the pipeline is only built when the adapter
 /// reports room for it.
@@ -75,6 +75,8 @@ pub struct StackInput<'a> {
     pub blend: BlendMode,
     pub opacity: f32,
     pub mask: Option<&'a LayerTarget>,
+    pub transform: ClipTransform,
+    pub mask_transform: ClipTransform,
 }
 
 impl<'a> StackInput<'a> {
@@ -86,6 +88,8 @@ impl<'a> StackInput<'a> {
             blend,
             opacity,
             mask: None,
+            transform: ClipTransform::IDENTITY,
+            mask_transform: ClipTransform::IDENTITY,
         }
     }
 
@@ -101,7 +105,21 @@ impl<'a> StackInput<'a> {
             blend,
             opacity,
             mask: Some(mask),
+            transform: ClipTransform::IDENTITY,
+            mask_transform: ClipTransform::IDENTITY,
         }
+    }
+
+    /// Attach a 2D stage placement transform to this layer.
+    pub fn with_transform(mut self, transform: ClipTransform) -> Self {
+        self.transform = transform.sanitized();
+        self
+    }
+
+    /// Attach a 2D stage placement transform to this layer's mask.
+    pub fn with_mask_transform(mut self, transform: ClipTransform) -> Self {
+        self.mask_transform = transform.sanitized();
+        self
     }
 }
 
@@ -415,17 +433,30 @@ impl Compositor {
         view: vk::ImageView,
         extent: vk::Extent2D,
     ) -> Result<(), RenderError> {
+        let stack: Vec<StackInput<'_>> = layers
+            .iter()
+            .map(|(target, blend, opacity)| StackInput::new(target, *blend, *opacity))
+            .collect();
+        self.record_stack_into(cmd, &stack, view, extent)
+    }
+
+    /// Records the whole stack (with per-layer 2D transforms) into `view` (a swapchain image, or
+    /// any colour attachment in `self.format()`), inside a command buffer the caller submits.
+    pub fn record_stack_into(
+        &self,
+        cmd: vk::CommandBuffer,
+        layers: &[StackInput<'_>],
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+    ) -> Result<(), RenderError> {
         if layers.len() > MAX_STACK {
             return Err(RenderError::TooManyLayers {
                 max: MAX_STACK,
                 got: layers.len(),
             });
         }
-        let layers: Vec<StackInput<'_>> = layers
-            .iter()
-            .map(|(target, blend, opacity)| StackInput::new(target, *blend, *opacity))
-            .collect();
-        write_stack_uniform(&self.uniforms, self.stack_offset(), &layers);
+        let aspect = (extent.width.max(1) as f32) / (extent.height.max(1) as f32);
+        write_stack_uniform(&self.uniforms, self.stack_offset(), aspect, layers);
         let area = vk::Rect2D::default().extent(extent);
         let viewport = vk::Viewport::default()
             .width(extent.width as f32)
@@ -456,7 +487,7 @@ impl Compositor {
                 .set_layouts(&set_layouts);
             self.device.allocate_descriptor_sets(&allocate)?[0]
         };
-        bind_stack_set(self, set, &layers);
+        bind_stack_set(self, set, layers);
         unsafe {
             let rendering = vk::RenderingInfo::default()
                 .render_area(area)
@@ -519,6 +550,17 @@ impl Compositor {
             .map(|(target, blend, opacity)| StackInput::new(target, *blend, *opacity))
             .collect();
         self.segment_with_readback(None, &layers, CompositeTarget::Output(out), preview, capture)
+    }
+
+    /// Like [`Self::composite_with_readback`], preserving per-layer [`StackInput`] transforms.
+    pub fn composite_stack_with_readback(
+        &mut self,
+        layers: &[StackInput<'_>],
+        out: &OutputImage,
+        preview: Option<(&mut crate::AsyncReadback, Option<&LayerTarget>)>,
+        capture: Option<(&mut crate::AsyncReadback, &LayerTarget, u64)>,
+    ) -> Result<(), RenderError> {
+        self.segment_with_readback(None, layers, CompositeTarget::Output(out), preview, capture)
     }
 
     /// Composites `layers` over `base` into `out`: the layers above an `Adjustment` layer drawn
@@ -601,6 +643,8 @@ impl Compositor {
             None => None,
         };
 
+        let aspect = (extent.width.max(1) as f32) / (extent.height.max(1) as f32);
+
         // The uniform blocks. The mask pass reads one block for the whole stack; the plain pass
         // reads the per-layer slices (the per-layer fallback path) and the stack's own block.
         for (index, layer) in layers.iter().enumerate() {
@@ -613,6 +657,11 @@ impl Compositor {
                 0
             };
             block[8..12].copy_from_slice(&flags.to_le_bytes());
+            block[12..16].copy_from_slice(&aspect.to_le_bytes());
+            for (slot, value) in transform_vec4(layer.transform).iter().enumerate() {
+                let at = 16 + slot * 4;
+                block[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
             let offset = index as u64 * self.stride;
             unsafe {
                 self.uniforms.zero(offset, self.stride);
@@ -620,14 +669,14 @@ impl Compositor {
             }
         }
         if plain {
-            write_stack_uniform(&self.uniforms, self.stack_offset(), layers);
+            write_stack_uniform(&self.uniforms, self.stack_offset(), aspect, layers);
         } else {
             // A pass into an intermediate samples at `1 - uv.y`: the crate's fullscreen uv is
             // V-mirrored relative to `@builtin(position)`, and the intermediates must stay in the
             // layers' own orientation for the position-based effects and mosh passes. See the
             // masked shader's header.
             let flip = matches!(target, CompositeTarget::Layer(_));
-            write_masked_uniform(&self.uniforms, self.masked_offset, base, layers, flip);
+            write_masked_uniform(&self.uniforms, self.masked_offset, aspect, base, layers, flip);
         }
 
         unsafe {
@@ -1031,15 +1080,29 @@ fn layer_params(layer: &StackInput<'_>) -> [f32; 4] {
     ]
 }
 
-/// Fills the stack pass's uniform block: the count, then (opacity, mode, luma threshold, flip)
-/// per layer.
-fn write_stack_uniform(uniforms: &MappedBuffer, offset: u64, layers: &[StackInput<'_>]) {
+fn transform_vec4(transform: ClipTransform) -> [f32; 4] {
+    let t = transform.sanitized();
+    [t.x, t.y, t.scale, t.rotation.to_radians()]
+}
+
+/// Fills the stack pass's uniform block: count, aspect, then layer params and per-layer transforms.
+fn write_stack_uniform(
+    uniforms: &MappedBuffer,
+    offset: u64,
+    aspect: f32,
+    layers: &[StackInput<'_>],
+) {
     let mut block = [0u8; COMPOSITOR_STACK_UNIFORM_SIZE];
     block[0..4].copy_from_slice(&(layers.len() as u32).to_le_bytes());
+    block[4..8].copy_from_slice(&aspect.to_le_bytes());
     for (index, layer) in layers.iter().enumerate() {
         let at = 16 + index * 16;
         for (slot, value) in layer_params(layer).iter().enumerate() {
             block[at + slot * 4..at + slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let xf_at = 16 + MAX_STACK * 16 + index * 16;
+        for (slot, value) in transform_vec4(layer.transform).iter().enumerate() {
+            block[xf_at + slot * 4..xf_at + slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
     unsafe {
@@ -1048,14 +1111,14 @@ fn write_stack_uniform(uniforms: &MappedBuffer, offset: u64, layers: &[StackInpu
     }
 }
 
-/// Fills the masked pass's uniform block: the count, the flags, then (opacity, mode, luma
-/// threshold, flip) per layer and the mask input slot per layer (-1 when it has no mask).
+/// Fills the masked pass's uniform block: count, flags, aspect, layer params, mask slots, layer transforms, mask transforms.
 ///
 /// `flip` sets bit 1 of the flags: the pass samples at `1 - uv.y`, which a pass that writes an
 /// intermediate does (see the shader's header).
 fn write_masked_uniform(
     uniforms: &MappedBuffer,
     offset: u64,
+    aspect: f32,
     base: Option<&LayerTarget>,
     layers: &[StackInput<'_>],
     flip: bool,
@@ -1064,6 +1127,7 @@ fn write_masked_uniform(
     block[0..4].copy_from_slice(&(layers.len() as u32).to_le_bytes());
     let flags: u32 = if base.is_some() { 1 } else { 0 } | if flip { 2 } else { 0 };
     block[4..8].copy_from_slice(&flags.to_le_bytes());
+    block[8..12].copy_from_slice(&aspect.to_le_bytes());
     for (index, layer) in layers.iter().enumerate() {
         let at = 16 + index * 16;
         for (slot, value) in layer_params(layer).iter().enumerate() {
@@ -1072,6 +1136,14 @@ fn write_masked_uniform(
         let mask_at = 16 + MAX_STACK * 16 + index * 16;
         let slot = if layer.mask.is_some() { index as f32 } else { -1.0 };
         block[mask_at..mask_at + 4].copy_from_slice(&slot.to_le_bytes());
+        let xf_at = 16 + MAX_STACK * 16 * 2 + index * 16;
+        for (slot, value) in transform_vec4(layer.transform).iter().enumerate() {
+            block[xf_at + slot * 4..xf_at + slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mxf_at = 16 + MAX_STACK * 16 * 3 + index * 16;
+        for (slot, value) in transform_vec4(layer.mask_transform).iter().enumerate() {
+            block[mxf_at + slot * 4..mxf_at + slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
     }
     unsafe {
         uniforms.zero(offset, MASKED_UNIFORM_SIZE as u64);

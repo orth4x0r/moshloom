@@ -52,6 +52,7 @@ pub fn clip(id: ClipId) -> Clip {
         follow_after_bars: 1,
         react_to_events: false,
         video: None,
+        transform: mosh_core::ClipTransform::default(),
     }
 }
 

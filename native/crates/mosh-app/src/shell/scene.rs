@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use mosh_core::{
-    AnalysisFrame, BlendMode, Clip, ClipId, EffectKind, Layer, LayerKind, LayerState, Project,
-    RenderPlan, TransitionKind,
+    AnalysisFrame, BlendMode, Clip, ClipId, ClipTransform, EffectKind, Layer, LayerKind,
+    LayerState, Project, RenderPlan, TransitionKind,
 };
 use mosh_render::{
     AsyncReadback, BlockFormat, CompositeTarget, Compositor, FrameRecorder, Gpu, LayerTarget,
-    OutputImage, Readback, RenderError, Stage,
+    OutputImage, Readback, RenderError, StackInput, Stage,
 };
 use mosh_video::hap::HapTextureFormat;
 use mosh_visuals::stack::{Stack, StackLayer};
@@ -49,6 +49,8 @@ pub(super) struct Scene {
     /// Scratch targets for live solo auditioning when `MonitorSource::SelectedClip` is on an idle clip.
     clip_preview: Option<LayerTarget>,
     clip_preview_fx: Option<LayerTarget>,
+    /// Transformed copy of the `SelectedClip` preview source when its `ClipTransform` is non-identity.
+    clip_preview_xformed: Option<LayerTarget>,
     pub(super) visuals: Option<Visuals>,
     /// The internal size `visuals` was built for.
     visuals_size: (u32, u32),
@@ -96,6 +98,7 @@ impl Scene {
             thumb: None,
             clip_preview: None,
             clip_preview_fx: None,
+            clip_preview_xformed: None,
             visuals: Some(visuals),
             visuals_size: (w, h),
             gpu: Some(gpu),
@@ -516,6 +519,7 @@ pub(super) fn render_frame(
     let mut recorded_draws = false;
     let mut audition_used_fx = false;
     let mut audition_drawn = false;
+    let mut presented_meta: Vec<(Option<usize>, BlendMode, f32, ClipTransform)> = Vec::new();
     {
         let Some(visuals) = scene.visuals.as_mut() else {
             return Err(RenderError::Stage("no visuals".into()));
@@ -536,7 +540,9 @@ pub(super) fn render_frame(
                 {
                     continue;
                 }
-                recorder.layer(scene.slots[index].output(), state.blend, opacity);
+                let xform = clip_transform(project, state.clip);
+                recorder.layer_transformed(scene.slots[index].output(), state.blend, opacity, xform);
+                presented_meta.push((Some(index), state.blend, opacity, xform));
             }
         }
         // Live audition for `MonitorSource::SelectedClip` when the selected clip isn't currently
@@ -612,6 +618,7 @@ pub(super) fn render_frame(
                         eff_opacities[index],
                         state,
                     )
+                    .with_transform(clip_transform(project, state.clip))
                 })
                 .collect();
             let composed = Instant::now();
@@ -628,22 +635,48 @@ pub(super) fn render_frame(
             recorded_draws = false;
         }
         recorder.layer(target, BlendMode::Normal, master_alpha);
+        presented_meta.clear();
+        presented_meta.push((None, BlendMode::Normal, master_alpha, ClipTransform::IDENTITY));
     }
 
-    let preview_source: Option<&LayerTarget> = if let Some(idx) = preview_source_idx {
-        Some(scene.slots[idx].output())
+    #[derive(Clone, Copy)]
+    enum PreviewSrc {
+        Slot(usize),
+        AuditionFx,
+        Audition,
+    }
+    let preview_src_kind = if let Some(idx) = preview_source_idx {
+        Some(PreviewSrc::Slot(idx))
     } else if audition_drawn {
-        if audition_used_fx {
-            scene.clip_preview_fx.as_ref()
+        Some(if audition_used_fx {
+            PreviewSrc::AuditionFx
         } else {
-            scene.clip_preview.as_ref()
-        }
+            PreviewSrc::Audition
+        })
     } else {
         None
     };
+    fn resolve_preview_src<'a>(
+        slots: &'a [LayerSlot],
+        audition: Option<&'a LayerTarget>,
+        audition_fx: Option<&'a LayerTarget>,
+        kind: Option<PreviewSrc>,
+    ) -> Option<&'a LayerTarget> {
+        match kind? {
+            PreviewSrc::Slot(idx) => Some(slots[idx].output()),
+            PreviewSrc::AuditionFx => audition_fx,
+            PreviewSrc::Audition => audition,
+        }
+    }
+    let selected_xform = clip_transform(project, selected_clip);
+    let wants_xformed_preview = pictures.preview
+        && !pictures.export
+        && master.monitor_source == MonitorSource::SelectedClip
+        && preview_src_kind.is_some()
+        && !selected_xform.is_identity();
 
     // A clip thumbnail, when this frame carries one: works both with a stage and offscreen.
-    let mut capture = None;
+    let mut capture_thumb_key = None;
     let mut thumb_failed = None;
     if let Some(request) = pictures.thumb.as_ref() {
         let target = scene
@@ -662,7 +695,7 @@ pub(super) fn render_frame(
         };
         match drawn {
             Ok(()) => {
-                capture = Some((&*target, request.key));
+                capture_thumb_key = Some(request.key);
                 recorded_draws = true;
             }
             Err(_) => thumb_failed = Some(request.key),
@@ -677,6 +710,48 @@ pub(super) fn render_frame(
         EXPORT_SIZE
     };
     if let Some(stage) = scene.stage.as_mut() {
+        let mut xformed_ready = false;
+        if wants_xformed_preview {
+            gpu.wait_frame(recorder.submit());
+            recorder = FrameRecorder::new(gpu);
+            for (slot_idx, blend, opacity, xform) in &presented_meta {
+                if let Some(t_ref) = match slot_idx {
+                    Some(i) => Some(scene.slots[*i].output()),
+                    None => scene.stacked.as_ref(),
+                } {
+                    recorder.layer_transformed(t_ref, *blend, *opacity, *xform);
+                }
+            }
+            let raw_src = resolve_preview_src(
+                &scene.slots,
+                scene.clip_preview.as_ref(),
+                scene.clip_preview_fx.as_ref(),
+                preview_src_kind,
+            );
+            if scene.offscreen_compositor.is_none() {
+                scene.offscreen_compositor = Some(Compositor::new(gpu)?);
+            }
+            if let (Some(compositor), Some(src)) = (scene.offscreen_compositor.as_mut(), raw_src) {
+                xformed_ready = transform_preview_target(
+                    gpu,
+                    compositor,
+                    &mut scene.clip_preview_xformed,
+                    src,
+                    selected_xform,
+                );
+            }
+        }
+        let preview_source = if xformed_ready {
+            scene.clip_preview_xformed.as_ref()
+        } else {
+            resolve_preview_src(
+                &scene.slots,
+                scene.clip_preview.as_ref(),
+                scene.clip_preview_fx.as_ref(),
+                preview_src_kind,
+            )
+        };
+        let capture = scene.thumb.as_ref().zip(capture_thumb_key);
         let extent = stage.extent();
         let target_preview_size = if pictures.export {
             export_dim
@@ -689,15 +764,20 @@ pub(super) fn render_frame(
         if (pictures.preview || pictures.export) && preview_ready {
             stage.request_preview();
         }
-        if capture.is_some() && stage.set_capture_size(gpu, THUMB_SIZE.0, THUMB_SIZE.1).is_err() {
-            thumb_failed = capture.take().map(|(_, key)| key);
-        }
+        let (capture, mut thumb_failed) = if capture.is_some()
+            && stage.set_capture_size(gpu, THUMB_SIZE.0, THUMB_SIZE.1).is_err()
+        {
+            (None, capture_thumb_key.or(thumb_failed))
+        } else {
+            (capture, thumb_failed)
+        };
         let present = stage.present_with_sources(recorder, capture, preview_source);
         let preview = stage.take_preview().map(Picture::from);
         let mut thumbs = Vec::new();
         while let Some(picture) = stage.take_capture() {
             thumbs.push((picture.tag, Picture::from(picture)));
         }
+        let _ = &mut thumb_failed;
         return Ok(Outcome {
             cpu_ms,
             gpu_ms: stage.timings().frame_ms + stack_ms,
@@ -712,7 +792,7 @@ pub(super) fn render_frame(
     // nothing was drawn (e.g. Master Blackout or HOLD), then composite straight into an
     // appropriately sized offscreen image (preview-sized when not exporting -> up to 11x fewer
     // compositor fragments than 1280x720!).
-    let layers: Vec<(&LayerTarget, BlendMode, f32)> = recorder.layers().to_vec();
+    let layers = recorder.stack_inputs();
     let layer_ms = if recorded_draws {
         let ticket = recorder.submit();
         gpu.wait_frame(ticket).frame_ms
@@ -740,6 +820,34 @@ pub(super) fn render_frame(
     if scene.offscreen_compositor.is_none() {
         scene.offscreen_compositor = Some(Compositor::new(gpu)?);
     }
+    let mut xformed_ready = false;
+    if wants_xformed_preview {
+        let raw_src = resolve_preview_src(
+            &scene.slots,
+            scene.clip_preview.as_ref(),
+            scene.clip_preview_fx.as_ref(),
+            preview_src_kind,
+        );
+        if let (Some(compositor), Some(src)) = (scene.offscreen_compositor.as_mut(), raw_src) {
+            xformed_ready = transform_preview_target(
+                gpu,
+                compositor,
+                &mut scene.clip_preview_xformed,
+                src,
+                selected_xform,
+            );
+        }
+    }
+    let preview_source = if xformed_ready {
+        scene.clip_preview_xformed.as_ref()
+    } else {
+        resolve_preview_src(
+            &scene.slots,
+            scene.clip_preview.as_ref(),
+            scene.clip_preview_fx.as_ref(),
+            preview_src_kind,
+        )
+    };
     let want_preview = if pictures.export {
         export_dim
     } else {
@@ -775,7 +883,7 @@ pub(super) fn render_frame(
         None
     };
 
-    let capture_arg = if let Some((target, key)) = capture {
+    let capture_arg = if let Some(key) = capture_thumb_key {
         let rebuild = scene
             .offscreen_capture
             .as_ref()
@@ -783,9 +891,9 @@ pub(super) fn render_frame(
         if rebuild {
             scene.offscreen_capture = AsyncReadback::new(gpu, THUMB_SIZE.0, THUMB_SIZE.1).ok();
         }
-        match scene.offscreen_capture.as_mut() {
-            Some(rb) => Some((rb, target, key)),
-            None => {
+        match (scene.offscreen_capture.as_mut(), scene.thumb.as_ref()) {
+            (Some(rb), Some(target)) => Some((rb, target, key)),
+            _ => {
                 thumb_failed = Some(key);
                 None
             }
@@ -798,7 +906,7 @@ pub(super) fn render_frame(
         .offscreen_compositor
         .as_mut()
         .ok_or_else(|| RenderError::Stage("no offscreen compositor".into()))?;
-    compositor.composite_with_readback(&layers, out_image, preview_arg, capture_arg)?;
+    compositor.composite_stack_with_readback(&layers, out_image, preview_arg, capture_arg)?;
     let composite_ms = compositor.timings().frame_ms;
 
     let mut thumbs = Vec::new();
@@ -877,6 +985,40 @@ pub(super) fn compute_layer_visibility(
             _ => false,
         });
     (eff_opacities, visible, stacked)
+}
+
+fn clip_transform(project: &Project, clip_id: Option<ClipId>) -> ClipTransform {
+    clip_id
+        .and_then(|id| project.clips.iter().find(|c| c.id == id))
+        .map_or(ClipTransform::IDENTITY, |c| c.transform.sanitized())
+}
+
+fn transform_preview_target(
+    gpu: &Gpu,
+    compositor: &mut Compositor,
+    slot: &mut Option<LayerTarget>,
+    src: &LayerTarget,
+    transform: ClipTransform,
+) -> bool {
+    if !compositor.supports_masks() || transform.is_identity() {
+        return false;
+    }
+    let w = src.width().max(1);
+    let h = src.height().max(1);
+    let rebuild = slot.as_ref().is_none_or(|t| (t.width(), t.height()) != (w, h));
+    if rebuild {
+        *slot = Some(LayerTarget::new(gpu, w, h));
+    }
+    let Some(dst) = slot.as_ref() else {
+        return false;
+    };
+    compositor
+        .composite_into(
+            None,
+            &[StackInput::new(src, BlendMode::Normal, 1.0).with_transform(transform)],
+            dst,
+        )
+        .is_ok()
 }
 
 /// Upload the current frame for an overlay clip into `layer`, or clear the layer so missing/empty

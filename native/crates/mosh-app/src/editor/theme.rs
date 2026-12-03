@@ -3,10 +3,11 @@
 //! Everything a view paints takes its colours and sizes from here, so the two views, the browser
 //! and the detail panel cannot drift apart. The rules:
 //!
-//! * **Dark, three surfaces.** The window (`BG`), panels and lanes (`PANEL`), things that sit on
-//!   them (`RAISED`). Lines are one colour.
-//! * **One accent** ([`ACCENT`]) means "live": what is playing, what is selected for launch, the
-//!   playhead, the lit lamps, the level meter. Nothing else uses it.
+//! * **Surfaces, not outlines.** Depth is tone: a well (`SLOT`) is cut into the window (`BG`),
+//!   panels (`PANEL`) lie on it, controls (`RAISED`) lie on panels, and the chosen one of several
+//!   (`SELECTED`) is the lightest. Lines are hairlines between regions; controls have none.
+//! * **One accent** ([`ACCENT`]) means "live": what is playing, the playhead, the lit lamps, the
+//!   level meter. A choice that is merely set is `SELECTED`, so a teal thing is always running.
 //! * **Clip colours are data, not decoration**: a clip's hue comes from its visualizer
 //!   ([`clip_color`]), so the same scene is the same colour in the browser, the grid and the
 //!   timeline.
@@ -15,16 +16,20 @@
 
 use egui::{Color32, FontId, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(0x0c, 0x0e, 0x13);
-pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1f);
-pub const RAISED: Color32 = Color32::from_rgb(0x1f, 0x24, 0x2e);
-pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3f);
-pub const LINE: Color32 = Color32::from_rgb(0x29, 0x30, 0x3e);
-pub const SLOT: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
+pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x10);
+pub const SLOT: Color32 = Color32::from_rgb(0x0f, 0x11, 0x15);
+pub const PANEL: Color32 = Color32::from_rgb(0x16, 0x18, 0x1e);
+pub const RAISED: Color32 = Color32::from_rgb(0x20, 0x23, 0x2b);
+pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x38);
+/// The chosen one of several: a tab, a segment, a panel toggle that is on.
+pub const SELECTED: Color32 = Color32::from_rgb(0x38, 0x3e, 0x4b);
+/// How far a fader is up.
+pub const FADER: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
+pub const LINE: Color32 = Color32::from_rgb(0x24, 0x27, 0x30);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf4, 0xfa);
-pub const DIM: Color32 = Color32::from_rgb(0xb4, 0xbf, 0xd2);
-pub const FAINT: Color32 = Color32::from_rgb(0x90, 0x9d, 0xb2);
+pub const TEXT: Color32 = Color32::from_rgb(0xea, 0xed, 0xf3);
+pub const DIM: Color32 = Color32::from_rgb(0xb0, 0xb8, 0xc6);
+pub const FAINT: Color32 = Color32::from_rgb(0x92, 0x9b, 0xab);
 
 /// Visual 3-stop preview swatches matching `palT` in `mosh-visuals/src/scenes/palette.wgsl`
 /// (row 0 picks each scene's `DEFPAL` default; rows 1..=7 match `KEYS[1..=7]`).
@@ -113,11 +118,18 @@ pub const GAP: f32 = 4.0;
 /// A row of controls.
 pub const ROW: f32 = 28.0;
 /// Standard Windows menu bar height (`File | Edit | View | Output | Help`).
-pub const MENU_BAR: f32 = 28.0;
+pub const MENU_BAR: f32 = 26.0;
 /// The top bar.
-pub const TOP_BAR: f32 = 58.0;
+pub const TOP_BAR: f32 = 50.0;
+/// The Quick Start strip.
+pub const QUICKSTART: f32 = 24.0;
 /// Corner radius of blocks, cells and buttons.
-pub const RADIUS: f32 = 5.0;
+pub const RADIUS: f32 = 4.0;
+
+/// Section captions and the labels of small fixed cells.
+pub fn tiny() -> FontId {
+    FontId::proportional(11.0)
+}
 
 pub fn small() -> FontId {
     FontId::proportional(12.0)
@@ -207,14 +219,18 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     visuals.widgets.hovered.bg_fill = HOVER;
     visuals.widgets.hovered.weak_bg_fill = HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, FAINT);
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.active.bg_fill = ACCENT_DIM;
-    visuals.widgets.active.weak_bg_fill = ACCENT_DIM;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.bg_fill = SELECTED;
+    visuals.widgets.active.weak_bg_fill = SELECTED;
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
     visuals.widgets.open.bg_fill = HOVER;
     visuals.widgets.open.weak_bg_fill = HOVER;
+    visuals.widgets.open.bg_stroke = Stroke::NONE;
+    // A widget under the pointer changes tone, not size.
+    visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.active.expansion = 0.0;
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -227,8 +243,8 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(GAP * 2.0, GAP);
-        style.spacing.button_padding = egui::vec2(GAP * 2.5, GAP + 1.0);
-        style.spacing.interact_size = egui::vec2(36.0, 26.0);
+        style.spacing.button_padding = egui::vec2(GAP * 2.0, GAP);
+        style.spacing.interact_size = egui::vec2(36.0, 24.0);
         style.spacing.slider_width = 132.0;
         style.spacing.combo_width = 104.0;
         style.interaction.resize_grab_radius_side = 6.0;
@@ -278,12 +294,15 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        for surface in [BG, PANEL, RAISED, HOVER, SLOT] {
+        for surface in [BG, SLOT, PANEL, RAISED, HOVER] {
             assert!(contrast(TEXT, surface) >= 7.0, "text on {surface:?}");
             assert!(contrast(DIM, surface) >= 4.5, "dim text on {surface:?}");
             assert!(contrast(FAINT, surface) >= 4.5, "faint text on {surface:?}");
             assert!(contrast(ACCENT, surface) >= 4.5, "accent on {surface:?}");
         }
+        // Values and tab names are set on these two.
+        assert!(contrast(TEXT, SELECTED) >= 7.0 && contrast(TEXT, FADER) >= 7.0);
+        assert!(contrast(DIM, FADER) >= 4.5);
         // Labels sit on accent fills (a playing cell, a lit lamp) and on clip colours.
         assert!(contrast(ON_ACCENT, ACCENT) >= 7.0);
         for entry in crate::editor::model::catalog() {

@@ -391,7 +391,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         };
         let x = axis.x(at);
         let current = status.song == Some(index as u16);
-        let galley = painter.layout_no_wrap(song.name.clone(), theme::small(), theme::TEXT);
+        let galley = painter.layout_no_wrap(
+            song.name.clone(),
+            theme::small(),
+            egui::Color32::PLACEHOLDER,
+        );
         let flag = Rect::from_min_size(
             Pos2::new(x, marker_row.top() + 2.0),
             Vec2::new(galley.size().x + 12.0, MARKERS - 4.0),
@@ -683,17 +687,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     && let Some(ppq) = pressed_at
                     && hit_span(spans, ppq, edge).is_none()
                 {
-                    // A new block of whatever is being worked on: the selected clip's
-                    // visualizer, or the first one in the catalog.
+                    // A new block of whatever is being worked on: an Overlay lane defaults to
+                    // `"overlay"` so the file picker opens immediately; otherwise the selected
+                    // clip's visualizer or the first catalog entry.
                     state.selected_layer = lane;
-                    let visualizer = model
-                        .selected_clip()
-                        .map(|clip| clip.visualizer.clone())
-                        .or_else(|| {
-                            crate::editor::model::catalog()
-                                .first()
-                                .map(|entry| entry.id.to_string())
-                        });
+                    let is_overlay = layers
+                        .get(lane)
+                        .is_some_and(|l| l.kind == LayerKind::Overlay);
+                    let visualizer = if is_overlay {
+                        Some("overlay".to_string())
+                    } else {
+                        model
+                            .selected_clip()
+                            .map(|clip| clip.visualizer.clone())
+                            .or_else(|| {
+                                crate::editor::model::catalog()
+                                    .first()
+                                    .map(|entry| entry.id.to_string())
+                            })
+                    };
                     if let Some(visualizer) = visualizer {
                         out.push(Command::AddSpan {
                             lane,
@@ -753,7 +765,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             ("fluid", "Fluid"),
                             ("spectrum", "Spectrum"),
                             ("kaleido", "Kaleido"),
-                            ("overlay", "Video Overlay"),
+                            ("overlay", "Video / Image Overlay"),
                             ("text", "Text"),
                             ("camera", "Camera"),
                         ] {

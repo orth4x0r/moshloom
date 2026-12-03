@@ -21,13 +21,16 @@
 use std::ops::Deref;
 use std::sync::{Mutex, MutexGuard};
 
-use mosh_core::{AnalysisFrame, BlendMode, ClipParams};
+use mosh_core::{AnalysisFrame, BlendMode, ClipParams, ClipTransform, LayerKind, LayerState};
 use mosh_render::upload::BlockFormat;
 use mosh_render::{
-    AsyncReadback, Compositor, FrameRecorder, Gpu, GpuPreference, LayerTarget, OutputImage,
+    AsyncReadback, CompositeTarget, Compositor, FrameRecorder, Gpu, GpuPreference, LayerTarget,
+    OutputImage, StackInput,
 };
+use mosh_visuals::LayerSlot;
 use mosh_visuals::overlay::OverlayLayer;
 use mosh_visuals::scenes::Scenes;
+use mosh_visuals::stack::{Stack, StackLayer};
 use mosh_visuals::text::TextLayer;
 
 /// One GPU test at a time in this binary: several short offscreen tests in parallel fight for the
@@ -634,5 +637,156 @@ fn clip_thumbnail_matches_stage_orientation() {
         "thumbnail must match stage orientation (top={thumb_top_header:.1}, \
          bottom={thumb_bottom:.1})"
     );
+    assert_no_validation_messages(&gpu);
+}
+
+#[test]
+fn compositor_and_stack_apply_2d_layer_transforms() {
+    let gpu = gpu();
+    let (width, height) = SIZE;
+
+    let mut overlay = OverlayLayer::new(&gpu).expect("overlay");
+    let pixels = bgra_frame(SRC.0, SRC.1);
+    overlay
+        .set_frame(&gpu, 0, SRC.0, SRC.1, &pixels)
+        .expect("upload fixture");
+    let layer = LayerTarget::new(&gpu, width, height);
+    {
+        let mut recorder = FrameRecorder::new(&gpu);
+        overlay.draw(&mut recorder, 0, &layer).expect("draw fixture");
+        gpu.wait_frame(recorder.submit());
+    }
+
+    let out = OutputImage::new(&gpu, width, height);
+    let mut compositor = Compositor::new(&gpu).expect("compositor");
+
+    // 1. Translate right (+0.25) and down (+0.25) at half scale (0.5): moves into bottom-right quadrant.
+    let shifted = ClipTransform {
+        x: 0.25,
+        y: 0.25,
+        scale: 0.5,
+        rotation: 0.0,
+    };
+    compositor
+        .composite_stack_with_readback(
+            &[StackInput::new(&layer, BlendMode::Normal, 1.0).with_transform(shifted)],
+            &out,
+            None,
+            None,
+        )
+        .expect("composite shifted");
+    let out_pixels = gpu.read_back_output(&out);
+    assert_eq!(
+        pixel(&out_pixels, width, width / 4, height / 4),
+        [0, 0, 0, 0],
+        "outside moved clip in top-left must stay transparent"
+    );
+    assert!(
+        distance(pixel(&out_pixels, width, width * 3 / 4, height * 3 / 4), GREEN) <= 3,
+        "center of bottom-right quadrant should be green"
+    );
+    assert!(
+        distance(pixel(&out_pixels, width, width * 3 / 4, height / 2 + 4), RED) <= 3,
+        "top band of moved clip should be red"
+    );
+    assert!(
+        distance(pixel(&out_pixels, width, width * 3 / 4, height - 4), BLUE) <= 3,
+        "bottom band of moved clip should be blue"
+    );
+
+    // 2. Clockwise +90 deg rotation at 0.5 scale: top red band moves to the right side of the inner quad.
+    let rotated = ClipTransform {
+        x: 0.0,
+        y: 0.0,
+        scale: 0.5,
+        rotation: 90.0,
+    };
+    compositor
+        .composite_stack_with_readback(
+            &[StackInput::new(&layer, BlendMode::Normal, 1.0).with_transform(rotated)],
+            &out,
+            None,
+            None,
+        )
+        .expect("composite rotated");
+    let rot_pixels = gpu.read_back_output(&out);
+    assert_eq!(
+        pixel(&rot_pixels, width, 16, 16),
+        [0, 0, 0, 0],
+        "corners outside 0.5 scaled rotated clip must stay transparent"
+    );
+    assert!(
+        distance(pixel(&rot_pixels, width, width / 2 + 38, height / 2), RED) <= 4,
+        "+90 deg CW rotation must place source top red band on right edge: {:?}",
+        pixel(&rot_pixels, width, width / 2 + 38, height / 2)
+    );
+    assert!(
+        distance(pixel(&rot_pixels, width, width / 2 - 38, height / 2), BLUE) <= 4,
+        "+90 deg CW rotation must place source bottom blue band on left edge: {:?}",
+        pixel(&rot_pixels, width, width / 2 - 38, height / 2)
+    );
+
+    // 3. Masked stack path (`compositor_stack_masked.frag.wgsl`) transforms both layer and mask cleanly.
+    if compositor.supports_masks() {
+        let white_bgra = vec![255u8; (SRC.0 * SRC.1 * 4) as usize];
+        let mut mask_overlay = OverlayLayer::new(&gpu).expect("mask overlay");
+        mask_overlay
+            .set_frame(&gpu, 0, SRC.0, SRC.1, &white_bgra)
+            .expect("upload white mask");
+        let mask_slot = LayerSlot::new(&gpu, 0, width, height);
+        let pic_slot = LayerSlot::new(&gpu, 1, width, height);
+        let mut stack_rec = FrameRecorder::new(&gpu);
+        mask_overlay
+            .draw(&mut stack_rec, 0, &mask_slot.scene)
+            .expect("draw mask slot");
+        overlay
+            .draw(&mut stack_rec, 0, &pic_slot.scene)
+            .expect("draw pic slot");
+
+        let mask_state = LayerState {
+            layer: 0,
+            clip: Some(1),
+            visualizer: Some("overlay".into()),
+            params: ClipParams::default(),
+            effects: Vec::new(),
+            transition: None,
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            seed: 0,
+        };
+        let pic_state = LayerState {
+            layer: 1,
+            clip: Some(2),
+            ..mask_state.clone()
+        };
+        let stack_layers = [
+            StackLayer::new(&mask_slot, LayerKind::Mask, BlendMode::Normal, 1.0, &mask_state)
+                .with_transform(shifted),
+            StackLayer::new(&pic_slot, LayerKind::Overlay, BlendMode::Normal, 1.0, &pic_state),
+        ];
+        let mut stack = Stack::new();
+        stack
+            .compose(
+                stack_rec,
+                None,
+                &stack_layers,
+                CompositeTarget::Output(&out),
+                &AnalysisFrame::default(),
+                0.0,
+            )
+            .expect("stack compose with transformed mask");
+        let stack_pixels = gpu.read_back_output(&out);
+        assert_eq!(
+            pixel(&stack_pixels, width, width / 4, height / 4),
+            [0, 0, 0, 0],
+            "masked out quadrant must stay transparent"
+        );
+        assert!(
+            distance(pixel(&stack_pixels, width, width * 3 / 4, height * 3 / 4), GREEN) <= 3,
+            "visible shifted mask quadrant must show underlying green pixel: {:?}",
+            pixel(&stack_pixels, width, width * 3 / 4, height * 3 / 4)
+        );
+    }
+
     assert_no_validation_messages(&gpu);
 }

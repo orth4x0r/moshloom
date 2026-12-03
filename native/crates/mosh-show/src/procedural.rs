@@ -71,6 +71,7 @@ mod tests {
             follow_after_bars: 4,
             react_to_events: false,
             video: None,
+            transform: mosh_core::ClipTransform::default(),
         }
     }
 

@@ -222,11 +222,13 @@ pub fn save_project_file_dialog(default_name: &str) -> Option<std::path::PathBuf
     }
 }
 
-/// Open the native Windows file picker for a Video Overlay clip (`.mp4`, `.mov`, `.mkv`, etc.).
+const MEDIA_FILES_FILTER: &str = "Video & Image Files (*.mp4;*.mov;*.mkv;*.avi;*.webm;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.mp4;*.mov;*.mkv;*.avi;*.webm;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0Video Files (*.mp4;*.mov;*.mkv;*.avi;*.webm)\0*.mp4;*.mov;*.mkv;*.avi;*.webm\0Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0All Files (*.*)\0*.*\0\0";
+
+/// Open the native Windows file picker for a Video or Image overlay clip (`.mp4`, `.mov`, `.png`, `.jpg`, etc.).
 pub fn open_video_file_dialog() -> Option<std::path::PathBuf> {
     open_files_dialog(
-        "Video Files (*.mp4;*.mov;*.mkv;*.avi;*.webm)\0*.mp4;*.mov;*.mkv;*.avi;*.webm\0All Files (*.*)\0*.*\0\0",
-        "Select Video Overlay Clip — ilanaVisual\0",
+        MEDIA_FILES_FILTER,
+        "Select Video or Image File — ilanaVisual\0",
         false,
     )
     .into_iter()
@@ -428,5 +430,13 @@ mod tests {
     fn audio_files_filter_includes_aac_and_double_nul() {
         assert!(AUDIO_FILES_FILTER.contains("*.aac"));
         assert!(AUDIO_FILES_FILTER.ends_with("\0\0"));
+    }
+
+    #[test]
+    fn media_files_filter_includes_video_image_and_double_nul() {
+        for ext in ["*.mp4", "*.mov", "*.png", "*.jpg", "*.webp", "*.gif"] {
+            assert!(MEDIA_FILES_FILTER.contains(ext), "missing {ext}");
+        }
+        assert!(MEDIA_FILES_FILTER.ends_with("\0\0"));
     }
 }

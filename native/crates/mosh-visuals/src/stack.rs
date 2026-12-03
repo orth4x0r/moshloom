@@ -41,7 +41,7 @@
 //!
 //! `mosh-budget` measures all three cases (plain, with a mask, with an adjustment) at 1080p.
 
-use mosh_core::{AnalysisFrame, BlendMode, EffectKind, LayerKind, LayerState};
+use mosh_core::{AnalysisFrame, BlendMode, ClipTransform, EffectKind, LayerKind, LayerState};
 use mosh_render::{
     CompositeTarget, Compositor, FrameRecorder, Gpu, LayerTarget, RenderError, StackInput,
 };
@@ -61,6 +61,8 @@ pub struct StackLayer<'a> {
     pub opacity: f32,
     /// This frame's clip state: its effects are what an `Adjustment` layer applies.
     pub state: &'a LayerState,
+    /// Optional 2D stage placement transform for this layer (or mask).
+    pub transform: ClipTransform,
 }
 
 impl<'a> StackLayer<'a> {
@@ -77,7 +79,14 @@ impl<'a> StackLayer<'a> {
             blend,
             opacity,
             state,
+            transform: ClipTransform::IDENTITY,
         }
+    }
+
+    /// Attach a 2D stage placement transform to this stack layer.
+    pub fn with_transform(mut self, transform: ClipTransform) -> StackLayer<'a> {
+        self.transform = transform.sanitized();
+        self
     }
 }
 
@@ -476,16 +485,18 @@ fn resolve_inputs<'a>(layers: &[StackLayer<'a>], start: usize, end: usize) -> Ve
                 below.kind == LayerKind::Mask
                     && below.state.clip.is_some()
                     && below.opacity > 0.0
-            })
-            .map(|below| below.slot.output());
+            });
         inputs.push(match mask {
             Some(mask) => StackInput::masked(
                 layer.slot.output(),
                 layer.blend,
                 layer.opacity,
-                mask,
-            ),
-            None => StackInput::new(layer.slot.output(), layer.blend, layer.opacity),
+                mask.slot.output(),
+            )
+            .with_transform(layer.transform)
+            .with_mask_transform(mask.transform),
+            None => StackInput::new(layer.slot.output(), layer.blend, layer.opacity)
+                .with_transform(layer.transform),
         });
     }
     inputs

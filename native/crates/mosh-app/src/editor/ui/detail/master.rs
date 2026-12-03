@@ -1,7 +1,7 @@
 //! Context tab 3 of the bottom inspector: Master Output Mix, Default Transition,
 //! Resolume Stage Routing, MP4 Recording, Spout2 Virtual Output, and Settings shortcut.
 
-use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Vec2};
 use mosh_core::{ControlEvent, TransitionKind};
 
 use crate::editor::model::{Command, EditorModel};
@@ -36,16 +36,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         "Master Opacity",
                         state.master.opacity,
                         1.0,
-                        if state.master.blackout {
-                            theme::DANGER_DIM
-                        } else {
-                            theme::ACCENT_DIM
-                        },
-                        if state.master.blackout {
-                            theme::DANGER
-                        } else {
-                            theme::ACCENT
-                        },
+                        if state.master.blackout { theme::DANGER } else { theme::DIM },
                         "Master output dimmer applied after compositing",
                     );
                     if !midi_learn_overlay(
@@ -145,16 +136,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         ui.allocate_exact_size(Vec2::new(258.0, 21.0), Sense::hover());
                     let mosh_on = !state.master.mosh_disabled;
                     let mosh_label = if mosh_on {
-                        "Datamosh FX: ON (click to disable)"
+                        "Datamosh effects: on"
                     } else {
-                        "Datamosh FX: OFF (all bypassed)"
+                        "Datamosh effects: off everywhere"
                     };
                     if toggle_button(
                         ui,
                         mosh_rect,
                         "master_tab_mosh_toggle",
                         mosh_label,
-                        mosh_on,
+                        !mosh_on,
                         theme::AMBER_DIM,
                         theme::AMBER,
                         "Global Datamosh switch — click to turn Datamosh OFF or ON across every layer, clip, and transition immediately.",
@@ -384,8 +375,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     heading(ui, "ENGINE & CAPTURE");
                     let (card, _) = ui.allocate_exact_size(Vec2::new(210.0, 72.0), Sense::hover());
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
-                    ui.painter()
-                        .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
                     let mode_label = match project.mode {
                         mosh_core::ShowMode::Arrangement => "Timeline",
                         mosh_core::ShowMode::Session => "Manual",
@@ -546,68 +535,16 @@ fn transition_duration_bar(
         .on_hover_text(
             "Default transition time in beats (0..16 beats, 0.25-beat steps)\nDrag left/right · Double-click to reset to 2.0 beats",
         );
+    let norm = if is_cut { 0.0 } else { beats / crate::editor::ui::monitor::MAX_TRANSITION_BEATS };
     let painter = ui.painter();
-    let norm = (beats / crate::editor::ui::monitor::MAX_TRANSITION_BEATS).clamp(0.0, 1.0);
-    painter.rect_filled(
-        rect,
-        3.0,
-        if response.hovered() || response.dragged() {
-            theme::HOVER
-        } else {
-            theme::SLOT
-        },
-    );
-    let fill_w = (rect.width() * norm).round();
-    if fill_w > 0.5 && !is_cut {
-        let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(fill, 3.0, theme::alpha(theme::PURPLE_DIM, 0.65));
-        let rail = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, rect.bottom() - 2.5),
-            Pos2::new((rect.left() + fill_w).min(rect.right() - 1.0), rect.bottom() - 0.5),
-        );
-        if rail.width() > 0.5 {
-            painter.rect_filled(rail, 1.0, theme::PURPLE);
-        }
-    }
-    painter.rect_stroke(
-        rect,
-        3.0,
-        if response.hovered() || response.dragged() {
-            Stroke::new(1.0, theme::PURPLE)
-        } else {
-            theme::line()
-        },
-        StrokeKind::Inside,
-    );
-    let pad_x = 7.0;
+    let hot = response.hovered() || response.dragged();
+    widgets::fader_body(painter, rect, norm, hot, theme::DIM);
     let readout = if is_cut || beats <= 0.0 {
         "Instant".to_string()
     } else {
         format!("{beats:.2} beats")
     };
-    let val_color = if is_cut { theme::FAINT } else { theme::TEXT };
-    let val_galley = painter.layout_no_wrap(readout, theme::small(), val_color);
-    let val_w = val_galley.size().x;
-    let label_right = (rect.right() - pad_x - val_w - 6.0).max(rect.left() + pad_x);
-    widgets::clipped_text(
-        painter,
-        Rect::from_min_max(
-            Pos2::new(rect.left() + pad_x, rect.top()),
-            Pos2::new(label_right, rect.bottom()),
-        ),
-        Align2::LEFT_CENTER,
-        "Duration",
-        theme::small(),
-        theme::DIM,
-    );
-    painter.galley(
-        Pos2::new(
-            rect.right() - pad_x - val_w,
-            rect.center().y - val_galley.size().y * 0.5,
-        ),
-        val_galley,
-        val_color,
-    );
+    widgets::fader_text(painter, rect, "Duration", &readout);
     if response.double_clicked() {
         return Some(2.0);
     }

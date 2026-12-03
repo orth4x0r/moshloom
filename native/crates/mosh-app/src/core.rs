@@ -1617,6 +1617,7 @@ pub fn default_project() -> Project {
                 follow_after_bars: 8,
                 react_to_events: true,
                 video: None,
+                transform: mosh_core::ClipTransform::default(),
             });
             cells.push(Some(id));
         }
@@ -1719,6 +1720,7 @@ pub fn simple_clip(id: u32, visualizer: &str) -> Clip {
         follow_after_bars: 4,
         react_to_events: false,
         video: None,
+        transform: mosh_core::ClipTransform::default(),
     }
 }
 

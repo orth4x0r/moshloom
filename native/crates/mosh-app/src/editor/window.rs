@@ -27,7 +27,7 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
@@ -247,7 +247,14 @@ impl EditorWindow {
             self.window.resize_surface(&self.surface, &self.context);
         }
         let response = self.state.on_window_event(&self.window, event);
-        if response.repaint {
+        let scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
+        if scale_changed {
+            let size = self.window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                self.window.resize_surface(&self.surface, &self.context);
+            }
+        }
+        if response.repaint || scale_changed {
             self.request_paint(Instant::now());
         }
         response.consumed
@@ -324,7 +331,7 @@ impl Drop for EditorWindow {
 fn control_attributes(title: &str, place: Option<SavedWindow>) -> WindowAttributes {
     let mut attributes = Window::default_attributes()
         .with_title(title)
-        .with_min_inner_size(PhysicalSize::new(800, 560));
+        .with_min_inner_size(LogicalSize::new(800.0, 560.0));
     if let Some(icon) = crate::icon::window_icon() {
         attributes = attributes.with_window_icon(Some(icon));
     }
@@ -332,6 +339,6 @@ fn control_attributes(title: &str, place: Option<SavedWindow>) -> WindowAttribut
         Some(place) => attributes
             .with_inner_size(PhysicalSize::new(place.width, place.height))
             .with_position(PhysicalPosition::new(place.x, place.y)),
-        None => attributes.with_inner_size(PhysicalSize::new(1280, 800)),
+        None => attributes.with_inner_size(LogicalSize::new(1280.0, 800.0)),
     }
 }

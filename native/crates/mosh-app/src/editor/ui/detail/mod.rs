@@ -34,11 +34,13 @@ use crate::editor::ui::{
 
 
 pub const HEIGHT: f32 = 268.0;
-const CLIP_COLUMN: f32 = 204.0;
-const EFFECT_COLUMN: f32 = 236.0;
-const LAST_COLUMN: f32 = 204.0;
+const CLIP_COLUMN: f32 = 220.0;
+const EFFECT_COLUMN: f32 = 256.0;
+const LAST_COLUMN: f32 = 220.0;
 /// The parameters column never gets narrower than this; the panel scrolls sideways instead.
-const PARAMS_MIN: f32 = 372.0;
+const PARAMS_MIN: f32 = 320.0;
+/// A row of controls in this panel.
+const ROW: f32 = 22.0;
 /// The gap between columns.
 const GAP: f32 = 12.0;
 /// Height of the top context strip (`Clip | Layer | Master` + intensity level controls).
@@ -151,7 +153,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     // Top context strip: [Clip | Layer N | Master] on the left, level/pulse controls on the right.
     let clip = model.selected_clip();
     context_strip(ui, state, model, clip, out);
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     match state.detail_tab {
         DetailTab::Clip => draw_clip_tab(ui, state, model, clip, out),
@@ -247,8 +249,7 @@ fn context_strip(
                 "Pulse",
                 clip.pulse_depth[slot],
                 0.25,
-                theme::ACCENT_DIM,
-                theme::ACCENT,
+                theme::DIM,
                 "how hard the beat pushes parameters at this intensity level",
             ) {
                 out.push(Command::SetPulseDepth {
@@ -393,12 +394,12 @@ fn draw_clip_tab(
                     clip_column(ui, state, clip, plan, out);
                 });
                 if !plan.paged || page == DetailPage::Parameters {
-                    column(ui, plan.params, height, |ui| {
+                    column_area(ui, plan.params, height, |ui| {
                         params_column(ui, state, model, clip, !strip_has_ranges, out);
                     });
                 }
                 if !plan.paged || page == DetailPage::Effects {
-                    column(ui, plan.effects, height, |ui| {
+                    column_area(ui, plan.effects, height, |ui| {
                         effects_column(ui, clip, plan.effects, out);
                     });
                     column(ui, plan.last, height, |ui| {
@@ -409,24 +410,62 @@ fn draw_clip_tab(
         });
 }
 
-/// One fixed-width column of the panel.
-pub(super) fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, height),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            ui.set_max_width(width);
-            ui.set_min_height(height);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            add(ui);
-        },
+/// One fixed-width column of the panel: exactly `width` x `height`, so a control that is too
+/// wide is cut off in its own column instead of pushing the next ones out of the panel.
+pub(super) fn column_area(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let place = (rect.left() - ui.min_rect().left()).round() as i32;
+    let mut column = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("column", place))
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    column.shrink_clip_rect(rect.expand2(Vec2::new(3.0, 0.0)));
+    column.spacing_mut().item_spacing.y = 4.0;
+    add(&mut column);
 }
 
-pub(super) fn heading(ui: &mut egui::Ui, text: &str) {
+/// A [`column_area`] that scrolls when the panel is too low for it.
+pub(super) fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    column_area(ui, width, height, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                add(ui);
+            });
+    });
+}
+
+/// A small text button at the right end of a heading row: "Reset".
+fn heading_action(
+    ui: &mut egui::Ui,
+    row: Rect,
+    id: &str,
+    label: &str,
+    ink: Color32,
+    tip: &str,
+) -> bool {
+    let width = label.len() as f32 * 6.2 + 10.0;
+    let area = Rect::from_min_size(
+        Pos2::new(row.right() - width, row.top() - 2.0),
+        Vec2::new(width, row.height() + 3.0),
+    );
+    widgets::ghost_button(ui, area, id, label, ink, false)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+pub(super) fn heading(ui: &mut egui::Ui, text: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
     caption(ui.painter(), rect.min, text);
+    rect
 }
 
 /// Picture, name, visualizer, palette, seed, media source, save as preset.
@@ -438,15 +477,36 @@ fn clip_column(
     out: &mut Vec<Command>,
 ) {
     let column_width = plan.clip;
-    let inner_w = (column_width - 8.0).max(120.0);
-    let field_w = (column_width - 12.0).max(116.0);
+    let inner_w = column_width - 4.0;
+    let field_w = inner_w;
+    ui.spacing_mut().interact_size.y = ROW;
+    ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
     let is_media = MediaKind::of(&clip.visualizer) != MediaKind::None;
     let id = clip.id;
-    heading(ui, "CLIP");
+    // Too narrow for everything at once: this switch says which half is beside this column.
+    if plan.paged {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, ROW), Sense::hover());
+        let pages = [DetailPage::Parameters, DetailPage::Effects];
+        if let Some(index) = widgets::segmented(
+            ui,
+            rect,
+            "detail_page",
+            &["Controls", "Effects"],
+            pages.iter().position(|page| *page == state.detail_page),
+            &[
+                "the parameters and the range each moves in",
+                "effect device chain, transition in, and follow action",
+            ],
+        ) {
+            state.detail_page = pages[index];
+        }
+    } else {
+        heading(ui, "CLIP");
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let pic_w = if plan.paged { 74.0 } else { 86.0 };
-        let pic_h = if plan.paged { 42.0 } else { 48.0 };
+        let pic_w = if plan.paged { 72.0 } else { 80.0 };
+        let pic_h = if plan.paged { 40.0 } else { 45.0 };
         let (picture, _) = ui.allocate_exact_size(Vec2::new(pic_w, pic_h), Sense::hover());
         ui.painter()
             .rect_filled(picture, 3.0, theme::clip_color(&clip.visualizer));
@@ -481,9 +541,6 @@ fn clip_column(
                 theme::ON_ACCENT,
             );
         }
-        ui.painter()
-            .rect_stroke(picture, 3.0, theme::line(), StrokeKind::Inside);
-
         let right_w = (inner_w - pic_w - 6.0).max(60.0);
         ui.allocate_ui_with_layout(
             Vec2::new(right_w, pic_h),
@@ -494,7 +551,7 @@ fn clip_column(
                 ui.spacing_mut().item_spacing.y = 3.0;
                 if is_media {
                     let kind_caption = match MediaKind::of(&clip.visualizer) {
-                        MediaKind::File => "Video File",
+                        MediaKind::File => "Video / Image File",
                         MediaKind::Camera => "Live Camera",
                         MediaKind::Text => "Display Text",
                         MediaKind::None => "",
@@ -523,10 +580,10 @@ fn clip_column(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let mut seed = clip.params.seed;
-                        let seed_w = (right_w - 26.0).max(40.0);
+                        let seed_w = (right_w - 28.0).max(40.0);
                         if ui
                             .add_sized(
-                                Vec2::new(seed_w, 20.0),
+                                Vec2::new(seed_w, ROW),
                                 egui::DragValue::new(&mut seed).speed(1.0).prefix("seed "),
                             )
                             .on_hover_text("the seed fixes the look; a preset carries it")
@@ -535,7 +592,7 @@ fn clip_column(
                             out.push(Command::SetSeed { clip: id, seed });
                         }
                         let (dice, _) =
-                            ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(24.0, ROW), Sense::hover());
                         if widgets::icon_button(
                             ui,
                             dice,
@@ -563,7 +620,7 @@ fn clip_column(
                         Align2::LEFT_CENTER,
                         pal_name,
                         theme::small(),
-                        theme::DIM,
+                        theme::FAINT,
                     );
                     pal_resp.on_hover_text(format!("Palette {}: {pal_name}", pal_idx + 1));
                 }
@@ -573,7 +630,7 @@ fn clip_column(
 
     // Visual 8-palette color swatch strip (hidden for media clips that ignore palettes).
     if !is_media {
-        let (pal_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 18.0), Sense::hover());
+        let (pal_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 14.0), Sense::hover());
         let gap = 3.0;
         let sw_w = ((pal_row.width() - gap * 7.0) / 8.0).max(12.0);
         for (i, &(c0, c1, c2, name)) in theme::PALETTE_SWATCHES.iter().enumerate() {
@@ -614,7 +671,7 @@ fn clip_column(
                     2.0,
                     Stroke::new(
                         if active { 2.0 } else { 1.0 },
-                        if active { theme::TEXT } else { theme::ACCENT },
+                        if active { theme::TEXT } else { theme::DIM },
                     ),
                     StrokeKind::Inside,
                 );
@@ -691,16 +748,18 @@ fn clip_column(
 
     media_source(ui, state, clip, field_w, out);
 
+    stage_transform(ui, clip, inner_w, out);
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let save_w = 48.0;
         ui.add(
             egui::TextEdit::singleline(&mut state.preset_name)
-                .hint_text("preset name")
-                .desired_width((field_w - save_w - 6.0).max(60.0)),
+                .hint_text("save look as…")
+                .desired_width((field_w - save_w - 4.0).max(60.0)),
         );
         if ui
-            .add_sized(Vec2::new(save_w, 22.0), egui::Button::new("Save"))
+            .add_sized(Vec2::new(save_w, ROW), egui::Button::new("Save"))
             .on_hover_text("keep this look (visualizer, parameters, seed) in the browser")
             .clicked()
         {
@@ -710,24 +769,79 @@ fn clip_column(
             state.preset_name.clear();
         }
     });
+}
 
-    // Too narrow for everything at once: this switch says which half is beside this column.
-    if plan.paged {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
-        let pages = [DetailPage::Parameters, DetailPage::Effects];
-        if let Some(index) = widgets::segmented(
+/// Where the clip sits on the stage: the same transform the Stage Preview's handles edit.
+fn stage_transform(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
+    let id = clip.id;
+    ui.add_space(1.0);
+    let title = heading(ui, "STAGE POSITION");
+    if !clip.transform.is_identity()
+        && heading_action(
             ui,
-            rect,
-            "detail_page",
-            &["Parameters", "Device Chain"],
-            pages.iter().position(|page| *page == state.detail_page),
-            &[
-                "the parameters and the range each moves in",
-                "effect device chain, transition in, and follow action",
-            ],
-        ) {
-            state.detail_page = pages[index];
-        }
+            Rect::from_min_size(title.min, Vec2::new(width, title.height())),
+            "transform_reset",
+            "Reset",
+            theme::DIM,
+            "Back to the centre, full size, no rotation",
+        )
+    {
+        out.push(Command::SetClipTransform {
+            clip: id,
+            transform: mosh_core::ClipTransform::IDENTITY,
+        });
+    }
+    let mut xf = clip.transform.sanitized();
+    let mut values = [xf.x * 100.0, xf.y * 100.0, xf.scale * 100.0, xf.rotation];
+    let cells = [
+        ("X", "%", -200.0..=200.0, 0.23, "left / right of centre"),
+        ("Y", "%", -200.0..=200.0, 0.23, "above / below centre"),
+        ("Size", "%", 5.0..=400.0, 0.31, "size"),
+        ("Rot", "", -180.0..=180.0, 0.23, "rotation, clockwise degrees"),
+    ];
+    let mut changed = false;
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    let gap = 3.0;
+    let mut x = row.left();
+    for ((name, unit, range, share, tip), value) in cells.into_iter().zip(&mut values) {
+        let cell = Rect::from_min_size(
+            Pos2::new(x, row.top()),
+            Vec2::new((width - gap * 3.0) * share, row.height()),
+        );
+        x = cell.right() + gap;
+        ui.painter().rect_filled(cell, theme::RADIUS, theme::SLOT);
+        ui.painter().text(
+            Pos2::new(cell.center().x, cell.top() + 8.0),
+            Align2::CENTER_CENTER,
+            name,
+            theme::tiny(),
+            theme::FAINT,
+        );
+        let field = Rect::from_min_max(Pos2::new(cell.left(), cell.top() + 14.0), cell.max);
+        let mut field_ui = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(field));
+        field_ui.spacing_mut().button_padding = Vec2::ZERO;
+        field_ui.spacing_mut().interact_size = field.size();
+        field_ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+        field_ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        changed |= field_ui
+            .put(
+                field,
+                egui::DragValue::new(value)
+                    .speed(1.0)
+                    .range(range)
+                    .fixed_decimals(0)
+                    .suffix(unit),
+            )
+            .on_hover_text(format!("{tip}\nDrag here, or use the handles in the Stage Preview"))
+            .changed();
+    }
+    if changed {
+        [xf.x, xf.y, xf.scale, xf.rotation] =
+            [values[0] / 100.0, values[1] / 100.0, values[2] / 100.0, values[3]];
+        out.push(Command::SetClipTransform {
+            clip: id,
+            transform: xf.sanitized(),
+        });
     }
 }
 
@@ -755,7 +869,7 @@ fn media_source(
                     widgets::field_key(("video", id)),
                     value,
                     (width - browse_w - 3.0).max(60.0),
-                    "path to a video file",
+                    "path to a video or image file",
                     1,
                 ) {
                     out.push(Command::SetVideo {
@@ -766,7 +880,9 @@ fn media_source(
                 if ui
                     .add_sized(Vec2::new(browse_w, 20.0), egui::Button::new("Browse"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Pick a video file (.mp4 / .mov / .mkv / .webm)")
+                    .on_hover_text(
+                        "Pick a video or image file (.mp4 / .mov / .mkv / .webm / .png / .jpg / .webp)",
+                    )
                     .clicked()
                 {
                     state.actions.push(UiAction::PickVideoFile(id));
@@ -900,16 +1016,22 @@ fn params_column(
     let active_layer = state.selected_layer;
 
     let reactive = state.show_reactive_ranges;
-    heading(
+    let title = heading(
         ui,
-        if reactive {
-            "VISUAL CONTROLS · RANGES & MOD   drag · Shift=fine · dbl-click=reset"
-        } else {
-            "VISUAL CONTROLS   drag slider · Shift=fine · double-click=reset"
-        },
+        if reactive { "VISUAL CONTROLS · RANGES & MOD" } else { "VISUAL CONTROLS" },
     );
+    if width >= 440.0 {
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(Pos2::new(title.left() + 190.0, title.top()), title.max),
+            Align2::RIGHT_TOP,
+            "Shift: fine · double-click: reset",
+            theme::tiny(),
+            theme::alpha(theme::FAINT, 0.7),
+        );
+    }
     if reactive && inline_level_controls {
-        let row_w = (width - 8.0).max(160.0);
+        let row_w = width.max(160.0);
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::hover());
         let lvl_w = 88.0;
         let lvl_rect = Rect::from_min_size(bar_rect.min, Vec2::new(lvl_w, 20.0));
@@ -944,8 +1066,7 @@ fn params_column(
             "Pulse",
             clip.pulse_depth[slot],
             0.25,
-            theme::ACCENT_DIM,
-            theme::ACCENT,
+            theme::DIM,
             "how hard the beat pushes parameters at this intensity level",
         ) {
             out.push(Command::SetPulseDepth {
@@ -955,28 +1076,21 @@ fn params_column(
             });
         }
     }
-    ui.spacing_mut().item_spacing.y = if reactive { 3.0 } else { 4.0 };
+    ui.spacing_mut().item_spacing.y = 3.0;
 
     let labels = param_labels(&clip.visualizer);
     let param_count: usize = if is_classic_four_param(&labels) { 4 } else { 8 };
-    let two = width >= 540.0;
-    let row_width = if two { (width - 14.0) * 0.5 } else { width - 10.0 };
-    let row_h = if reactive { 20.0 } else { 23.0 };
+    let two = width >= if param_count == 4 { 720.0 } else { 480.0 };
+    let row_width = if two { (width - 10.0) * 0.5 } else { width };
+    let row_h = if param_count == 4 && !two { 28.0 } else { ROW };
+    ui.spacing_mut().interact_size.y = row_h;
 
     let mut row = |ui: &mut egui::Ui, index: usize| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let name_w = 88.0;
-            let (name, _) = ui.allocate_exact_size(Vec2::new(name_w, row_h), Sense::hover());
-            clipped_text(
-                ui.painter(),
-                name,
-                Align2::LEFT_CENTER,
-                labels[index],
-                theme::small(),
-                theme::TEXT,
-            );
-
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size = Vec2::new(0.0, row_h);
+            ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
+            ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
             let pm = clip.param_mods[index];
             let live_mod = if pm.source == AudioModSource::None {
                 None
@@ -986,19 +1100,16 @@ fn params_column(
             };
 
             let range = clip.ranges[slot][index];
-            let val_w = if clip.visualizer == "camera" { 48.0 } else { 38.0 };
-            let extra_w = if reactive {
-                38.0 + 2.0 * 42.0 + 18.0
-            } else {
-                val_w + 6.0
-            };
-            let track_w = (row_width - name_w - extra_w).max(56.0);
+            let cell_w = 36.0;
+            let extra_w = if reactive { (cell_w + 4.0) * 3.0 } else { 0.0 };
+            let track_w = (row_width - extra_w).max(56.0);
             let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, row_h), Sense::hover());
             let def_val = param_default(&clip.visualizer, index);
             let dragged_param = param_track(
                 ui,
                 track_rect,
                 ("param_track", id, index),
+                labels[index],
                 &clip.visualizer,
                 index,
                 clip.params.p[index],
@@ -1029,21 +1140,11 @@ fn params_column(
             }
 
             if !reactive {
-                let (val_rect, _) = ui.allocate_exact_size(Vec2::new(val_w, row_h), Sense::hover());
-                let formatted = format_param_value(&clip.visualizer, index, clip.params.p[index]);
-                clipped_text(
-                    ui.painter(),
-                    val_rect,
-                    Align2::RIGHT_CENTER,
-                    &formatted,
-                    theme::small(),
-                    theme::DIM,
-                );
                 return;
             }
 
             // Per-parameter audio modulation routing button (`~` or `LOW`/`MID`/`HI`/`RMS`/`BRT`/`ONS`/`BEAT`).
-            let mod_w = 38.0;
+            let mod_w = cell_w;
             let (mod_rect, mod_resp) =
                 ui.allocate_exact_size(Vec2::new(mod_w, row_h), Sense::click());
             let mod_resp = mod_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1059,14 +1160,6 @@ fn params_column(
                     theme::RAISED
                 },
             );
-            if mod_on {
-                ui.painter().rect_stroke(
-                    mod_rect,
-                    3.0,
-                    Stroke::new(1.0, theme::AMBER),
-                    StrokeKind::Inside,
-                );
-            }
             ui.painter().text(
                 mod_rect.center(),
                 Align2::CENTER_CENTER,
@@ -1145,7 +1238,7 @@ fn params_column(
             let (mut lo, mut hi) = (range.lo, range.hi);
             let a = ui
                 .add_sized(
-                    Vec2::new(38.0, 16.0),
+                    Vec2::new(cell_w, row_h),
                     egui::DragValue::new(&mut lo)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -1154,7 +1247,7 @@ fn params_column(
                 .on_hover_text("lowest value at this intensity level");
             let b = ui
                 .add_sized(
-                    Vec2::new(38.0, 16.0),
+                    Vec2::new(cell_w, row_h),
                     egui::DragValue::new(&mut hi)
                         .speed(0.005)
                         .range(0.0..=1.0)
@@ -1176,7 +1269,7 @@ fn params_column(
     if two {
         let half = param_count.div_ceil(2);
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.spacing_mut().item_spacing.x = 10.0;
             ui.vertical(|ui| {
                 ui.set_width(row_width);
                 for index in 0..half {
@@ -1203,8 +1296,8 @@ fn params_column(
     }
     if param_count == 4 {
         ui.label(
-            egui::RichText::new("Post FX (Datamosh, Bloom, RGB Split) live in Device Chain")
-                .font(theme::small())
+            egui::RichText::new("Datamosh, Bloom and RGB Split are in the device chain")
+                .font(theme::tiny())
                 .color(theme::FAINT),
         );
     }
@@ -1231,6 +1324,7 @@ fn param_track(
     ui: &mut egui::Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
     visualizer: &str,
     index: usize,
     value: f32,
@@ -1245,98 +1339,49 @@ fn param_track(
     let map_in_range = |pos: f32| (lo_c + span * pos.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let eff_val = map_in_range(value);
 
-    let readout = if visualizer == "camera" {
-        format_param_value(visualizer, index, eff_val)
-    } else {
-        format!("{eff_val:.2}")
-    };
+    let readout = format_param_value(visualizer, index, eff_val);
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text(format!(
-            "Output: {readout}  (pos {:.0}% inside {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset ({:.0}%)",
+            "{label}: {readout}  (pos {:.0}% inside {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset ({:.0}%)",
             value * 100.0,
             lo_c,
             hi_c,
             default_value * 100.0
         ));
     let painter = ui.painter();
-    let track = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + 2.0),
-        Pos2::new(rect.right(), rect.bottom() - 2.0),
-    );
-    painter.rect_filled(track, 3.0, theme::SLOT);
-
-    let inner_left = track.left() + 2.0;
-    let inner_w = (track.width() - 4.0).max(1.0);
+    let hot = response.hovered() || response.dragged();
+    let inner_left = rect.left();
+    let inner_w = rect.width().max(1.0);
     let to_x = |t: f32| inner_left + inner_w * t.clamp(0.0, 1.0);
+    widgets::fader_body(painter, rect, eff_val, hot, theme::DIM);
 
-    // Highlighted intensity range bracket band.
-    let band = Rect::from_min_max(
-        Pos2::new(to_x(lo_c), track.top() + 1.0),
-        Pos2::new(to_x(hi_c).max(to_x(lo_c) + 2.0), track.bottom() - 1.0),
-    );
-    painter.rect_filled(band, 2.0, theme::alpha(theme::ACCENT, 0.22));
-    painter.vline(band.left(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
-    painter.vline(band.right(), band.y_range(), Stroke::new(1.5, theme::ACCENT_DIM));
-
-    // Live audio modulation excursion bar + amber marker (mapped inside [lo..hi]).
-    let val_x = to_x(eff_val);
-    if let Some(mod_pos) = live_mod {
-        let mod_x = to_x(map_in_range(mod_pos));
-        let excursion = Rect::from_min_max(
-            Pos2::new(val_x.min(mod_x), track.top() + 2.0),
-            Pos2::new(val_x.max(mod_x).max(val_x.min(mod_x) + 1.5), track.bottom() - 2.0),
-        );
-        painter.rect_filled(excursion, 1.5, theme::alpha(theme::AMBER, 0.55));
-        painter.vline(mod_x, track.y_range(), Stroke::new(1.5, theme::AMBER));
-    }
-
-    // Current base value needle + crisp thumb handle inside [lo..hi].
-    painter.vline(
-        val_x,
-        (track.top() - 1.0)..=(track.bottom() + 1.0),
-        Stroke::new(2.0, theme::TEXT),
-    );
-    painter.circle_filled(
-        Pos2::new(val_x, track.center().y),
-        4.5,
-        if response.hovered() || response.dragged() {
-            theme::ACCENT
-        } else {
-            theme::TEXT
-        },
-    );
-
-    // Subtle live numeric readout on hover/drag showing the resolved output value.
-    if response.hovered() || response.dragged() {
-        let align_right = eff_val < 0.68;
-        painter.text(
-            Pos2::new(
-                if align_right {
-                    track.right() - 4.0
-                } else {
-                    track.left() + 4.0
-                },
-                track.center().y,
+    // The range this intensity level allows, as a rail along the top.
+    if span < 0.999 {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(to_x(lo_c), rect.top()),
+                Pos2::new(to_x(hi_c).max(to_x(lo_c) + 2.0), rect.top() + 2.0),
             ),
-            if align_right {
-                Align2::RIGHT_CENTER
-            } else {
-                Align2::LEFT_CENTER
-            },
-            readout,
-            theme::small(),
-            theme::TEXT,
+            0.0,
+            theme::PURPLE,
         );
     }
-
-    let border = if response.hovered() || response.dragged() {
-        Stroke::new(1.0, theme::ACCENT)
-    } else {
-        theme::line()
-    };
-    painter.rect_stroke(track, 3.0, border, StrokeKind::Inside);
+    // Where audio modulation has it right now.
+    if let Some(mod_pos) = live_mod {
+        let (from, to) = (to_x(eff_val), to_x(map_in_range(mod_pos)));
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(from.min(to), rect.top()),
+                Pos2::new(from.max(to).max(from.min(to) + 1.5), rect.bottom()),
+            ),
+            0.0,
+            theme::alpha(theme::AMBER, 0.28),
+        );
+        painter.vline(to, rect.y_range(), Stroke::new(1.5, theme::AMBER));
+    }
+    widgets::fader_text(painter, rect, label, &readout);
 
     if response.double_clicked() {
         return Some(default_value);
@@ -1365,29 +1410,26 @@ fn param_track(
 /// Ableton-style Effect Device Chain: quick toggle chips for all 15 FX + framed per-device cards.
 fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
     let id = clip.id;
-    heading(ui, "DEVICE CHAIN   click to toggle FX");
+    heading(ui, "DEVICE CHAIN");
 
-    // Compact wrapped toggle chips for all 15 effects.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        for &kind in widgets::ALL_EFFECTS {
-            let slot = clip.effects.iter().position(|slot| slot.kind == kind);
-            let is_mosh = kind == EffectKind::Mosh;
-            if fx_chip(ui, widgets::fx_short_label(kind), slot.is_some(), is_mosh)
-                .on_hover_text(format!(
-                    "{}: {}",
-                    widgets::fx_name(kind),
-                    widgets::fx_description(kind)
-                ))
-                .clicked()
-            {
-                out.push(match slot {
-                    Some(index) => Command::RemoveEffect { clip: id, index },
-                    None => Command::AddEffect { clip: id, kind },
-                });
-            }
+    // One switch per effect, on a fixed grid so each keeps its place.
+    let gap = 3.0;
+    let columns = (((width + gap) / (48.0 + gap)).floor() as usize).clamp(3, 5);
+    let cell = Vec2::new(((width + gap) / columns as f32) - gap, 20.0);
+    let rows = widgets::ALL_EFFECTS.len().div_ceil(columns) as f32;
+    let (grid, _) =
+        ui.allocate_exact_size(Vec2::new(width, rows * (cell.y + gap) - gap), Sense::hover());
+    for (index, &kind) in widgets::ALL_EFFECTS.iter().enumerate() {
+        let at = Vec2::new((index % columns) as f32, (index / columns) as f32);
+        let rect = Rect::from_min_size(grid.min + at * (cell + Vec2::splat(gap)), cell);
+        let slot = clip.effects.iter().position(|slot| slot.kind == kind);
+        if fx_chip(ui, rect, kind, slot.is_some()).clicked() {
+            out.push(match slot {
+                Some(index) => Command::RemoveEffect { clip: id, index },
+                None => Command::AddEffect { clip: id, kind },
+            });
         }
-    });
+    }
     ui.add_space(2.0);
 
     // Framed Ableton device cards for active effects.
@@ -1398,51 +1440,32 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
         .show(ui, |ui| {
             if clip.effects.is_empty() {
                 let empty =
-                    Rect::from_min_size(ui.cursor().min, Vec2::new((width - 8.0).max(80.0), 42.0));
+                    Rect::from_min_size(ui.cursor().min, Vec2::new(width, 42.0));
                 let _ = ui.allocate_rect(empty, Sense::hover());
                 ui.painter().rect_filled(empty, 4.0, theme::SLOT);
-                ui.painter()
-                    .rect_stroke(empty, 4.0, theme::line(), StrokeKind::Inside);
                 ui.painter().text(
                     empty.center(),
                     Align2::CENTER_CENTER,
-                    "No FX active — click a chip or FX tab",
+                    "No effects on this clip",
                     theme::small(),
                     theme::FAINT,
                 );
                 return;
             }
-            let card_w = (width - 12.0).max(120.0);
+            let card_w = width.max(120.0);
             for (index, slot) in clip.effects.iter().enumerate() {
                 let is_mosh = slot.kind == EffectKind::Mosh;
-                let (accent, accent_dim) = if is_mosh {
-                    (theme::AMBER, theme::AMBER_DIM)
-                } else {
-                    (theme::PURPLE, theme::PURPLE_DIM)
-                };
-                let card_h = 68.0;
+                let accent = if is_mosh { theme::AMBER } else { theme::PURPLE };
+                let card_h = 66.0;
                 let (card_rect, _) =
                     ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
-                ui.painter().rect_filled(card_rect, 4.0, theme::SLOT);
+                ui.painter().rect_filled(card_rect, theme::RADIUS, theme::RAISED);
 
                 // Device header strip.
                 let hdr = Rect::from_min_size(card_rect.min, Vec2::new(card_w, 20.0));
-                ui.painter().rect_filled(
-                    hdr,
-                    egui::CornerRadius {
-                        nw: 4,
-                        ne: 4,
-                        sw: 0,
-                        se: 0,
-                    },
-                    accent_dim,
-                );
-                // Left color accent bar.
-                ui.painter().rect_filled(
-                    Rect::from_min_size(hdr.min, Vec2::new(3.0, hdr.height())),
-                    0.0,
-                    accent,
-                );
+                // The device's lamp.
+                ui.painter()
+                    .circle_filled(Pos2::new(hdr.left() + 10.0, hdr.center().y), 3.0, accent);
 
                 // Reorder (`^` / `v`) and Remove (`×`) buttons on header right.
                 let fx_len = clip.effects.len();
@@ -1505,7 +1528,7 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     }
                 }
                 let title_rect = Rect::from_min_max(
-                    Pos2::new(hdr.left() + 8.0, hdr.top()),
+                    Pos2::new(hdr.left() + 19.0, hdr.top()),
                     Pos2::new(title_right.max(hdr.left() + 24.0), hdr.bottom()),
                 );
                 clipped_text(
@@ -1532,11 +1555,11 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                 }
 
                 // Body: full-width stacked bars (`Mix` and the device's named parameter) so labels and `%` never collide.
-                let pad = 6.0;
+                let pad = 5.0;
                 let bar_w = (card_w - pad * 2.0).max(60.0);
-                let bar_h = 19.0;
+                let bar_h = 18.0;
                 let amt_rect = Rect::from_min_size(
-                    Pos2::new(card_rect.left() + pad, hdr.bottom() + 4.0),
+                    Pos2::new(card_rect.left() + pad, hdr.bottom() + 2.0),
                     Vec2::new(bar_w, bar_h),
                 );
                 let prm_rect = Rect::from_min_size(
@@ -1555,7 +1578,6 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     "Mix",
                     amount,
                     0.5,
-                    accent_dim,
                     accent,
                     "Wet/dry effect strength",
                 ) {
@@ -1570,8 +1592,7 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     param_label,
                     param,
                     param_default,
-                    if is_mosh { theme::AMBER_DIM } else { theme::RAISED },
-                    if is_mosh { theme::AMBER } else { theme::TEXT },
+                    accent,
                     param_tip,
                 ) {
                     param = v;
@@ -1587,48 +1608,38 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                     });
                 }
 
-                ui.painter()
-                    .rect_stroke(card_rect, 4.0, theme::line(), StrokeKind::Inside);
-                ui.add_space(4.0);
+
             }
         });
 }
 
-/// Compact effect toggle chip with Mosh amber / FX purple color coding.
-fn fx_chip(ui: &mut egui::Ui, label: &str, on: bool, is_mosh: bool) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), theme::small(), theme::TEXT);
-    let size = Vec2::new(galley.size().x + 9.0, 18.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (accent, accent_dim) = if is_mosh {
+/// One effect's switch: lit in its colour (amber: the mosh, violet: the rest) while it is on.
+fn fx_chip(ui: &mut egui::Ui, rect: Rect, kind: EffectKind, on: bool) -> egui::Response {
+    let response = ui
+        .interact(rect, ui.scope_id().with(("fx_chip", kind as u32)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{}: {}",
+            widgets::fx_name(kind),
+            widgets::fx_description(kind)
+        ));
+    let (ink, dim) = if kind == EffectKind::Mosh {
         (theme::AMBER, theme::AMBER_DIM)
     } else {
-        (theme::PURPLE, theme::PURPLE_DIM)
+        (theme::TEXT, theme::PURPLE_DIM)
     };
-    let fill = if on {
-        accent_dim
-    } else if response.hovered() {
-        theme::HOVER
-    } else {
-        theme::RAISED
+    let fill = match (on, response.hovered()) {
+        (true, _) => dim,
+        (false, true) => theme::HOVER,
+        (false, false) => theme::RAISED,
     };
-    ui.painter().rect_filled(rect, 9.0, fill);
-    if on {
-        ui.painter().rect_stroke(
-            rect,
-            9.0,
-            Stroke::new(1.0, accent),
-            StrokeKind::Inside,
-        );
-    }
+    ui.painter().rect_filled(rect, theme::RADIUS - 1.0, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
-        theme::small(),
-        if on { theme::TEXT } else { theme::DIM },
+        widgets::fx_short_label(kind),
+        theme::tiny(),
+        if on { ink } else { theme::DIM },
     );
     response
 }
@@ -1650,43 +1661,35 @@ fn last_column(
         clip.transition_in
     };
 
-    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width - 6.0, 18.0), Sense::hover());
-    caption(ui.painter(), Pos2::new(hdr_rect.left(), hdr_rect.top() + 3.0), "TRANSITION IN");
+    ui.spacing_mut().interact_size.y = ROW;
+    ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
+    let title = heading(ui, "TRANSITION IN");
     if following_default {
-        let pill = Rect::from_min_size(
-            Pos2::new(hdr_rect.right() - 80.0, hdr_rect.top()),
-            Vec2::new(80.0, 17.0),
-        );
-        ui.painter().rect_filled(pill, 3.0, theme::SLOT);
-        ui.painter()
-            .rect_stroke(pill, 3.0, theme::line(), StrokeKind::Inside);
         ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            "Show Default",
-            theme::small(),
-            theme::DIM,
+            title.right_top(),
+            Align2::RIGHT_TOP,
+            "show default",
+            theme::tiny(),
+            theme::FAINT,
         );
-        ui.interact(pill, ui.scope_id().with("clip_tr_default_badge"), Sense::hover())
+        ui.interact(title, ui.scope_id().with("clip_tr_default_badge"), Sense::hover())
             .on_hover_text(
                 "Inheriting show default transition (set in Output Monitor or Master tab).\nClick any type or drag beats below to override for this clip.",
             );
-    } else if session.use_default_transition {
-        let pill = Rect::from_min_size(
-            Pos2::new(hdr_rect.right() - 54.0, hdr_rect.top()),
-            Vec2::new(54.0, 17.0),
-        );
-        ui.painter().rect_filled(pill, 3.0, theme::AMBER_DIM);
-        ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            "Custom",
-            theme::small(),
+    } else if session.use_default_transition
+        && heading_action(
+            ui,
+            title,
+            "clip_tr_reset",
+            "Use default",
             theme::AMBER,
-        );
+            "This clip has its own transition. Click to follow the show default again",
+        )
+    {
+        out.push(Command::UseDefaultTransition { clip: id });
     }
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width - 6.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
     let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
     if let Some(index) = widgets::segmented(
         ui,
@@ -1720,7 +1723,8 @@ fn last_column(
     }
     let mut beats = effective.beats;
     if ui
-        .add(
+        .add_sized(
+            Vec2::new(width, ROW),
             egui::DragValue::new(&mut beats)
                 .speed(0.25)
                 .range(0.0..=64.0)
@@ -1741,48 +1745,8 @@ fn last_column(
             beats,
         });
     }
-    if !following_default && session.use_default_transition {
-        let (reset_rect, reset_resp) =
-            ui.allocate_exact_size(Vec2::new(width - 6.0, 23.0), Sense::click());
-        let reset_resp = reset_resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Clear this clip's custom override and follow the show default transition");
-        ui.painter().rect_filled(
-            reset_rect,
-            theme::RADIUS,
-            if reset_resp.hovered() {
-                theme::HOVER
-            } else {
-                theme::RAISED
-            },
-        );
-        ui.painter().rect_stroke(
-            reset_rect,
-            theme::RADIUS,
-            Stroke::new(
-                1.0,
-                if reset_resp.hovered() {
-                    theme::ACCENT
-                } else {
-                    theme::ACCENT_DIM
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            reset_rect.center(),
-            Align2::CENTER_CENTER,
-            "Reset to Default",
-            theme::small(),
-            theme::TEXT,
-        );
-        if reset_resp.clicked() {
-            out.push(Command::UseDefaultTransition { clip: id });
-        }
-    }
-
-    ui.add_space(4.0);
-    heading(ui, "FOLLOW ACTION");
+    ui.add_space(8.0);
+    heading(ui, "THEN");
     let current = FOLLOWS
         .iter()
         .find(|(action, _, _)| *action == clip.follow)
@@ -1790,7 +1754,7 @@ fn last_column(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         egui::ComboBox::from_id_salt("follow")
-            .width(76.0)
+            .width(width * 0.5 - 2.0)
             .truncate()
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -1810,7 +1774,8 @@ fn last_column(
             });
         let mut bars = u32::from(clip.follow_after_bars);
         if ui
-            .add(
+            .add_sized(
+                Vec2::new(width * 0.5 - 2.0, ROW),
                 egui::DragValue::new(&mut bars)
                     .speed(0.1)
                     .range(1..=64)
@@ -1846,7 +1811,6 @@ pub(super) fn value_bar(
     label: &str,
     value: f32,
     default_value: f32,
-    fill_color: Color32,
     edge_color: Color32,
     tip: &str,
 ) -> Option<f32> {
@@ -1858,56 +1822,10 @@ pub(super) fn value_bar(
             default_value * 100.0
         ));
     let painter = ui.painter();
-    let v = value.clamp(0.0, 1.0);
-    painter.rect_filled(rect, 3.0, theme::SLOT);
-    let fill_w = (rect.width() * v).round();
-    if fill_w > 0.5 {
-        let filled = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(filled, 3.0, theme::alpha(fill_color, 0.58));
-        // Bottom accent rail shows exact position without slicing through label or % text.
-        let rail = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, rect.bottom() - 2.5),
-            Pos2::new((rect.left() + fill_w).min(rect.right() - 1.0), rect.bottom() - 0.5),
-        );
-        if rail.width() > 0.5 {
-            painter.rect_filled(rail, 1.0, edge_color);
-        }
-    }
-    painter.rect_stroke(
-        rect,
-        3.0,
-        if response.hovered() || response.dragged() {
-            Stroke::new(1.0, edge_color)
-        } else {
-            theme::line()
-        },
-        StrokeKind::Inside,
-    );
-    let pad_x = 6.0;
-    let val_text = format!("{}%", (v * 100.0).round() as u32);
-    let val_galley = painter.layout_no_wrap(val_text, theme::small(), theme::TEXT);
-    let val_w = val_galley.size().x;
-    let label_right = (rect.right() - pad_x - val_w - 6.0).max(rect.left() + pad_x);
-    let label_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + pad_x, rect.top()),
-        Pos2::new(label_right, rect.bottom()),
-    );
-    clipped_text(
-        painter,
-        label_rect,
-        Align2::LEFT_CENTER,
-        label,
-        theme::small(),
-        theme::TEXT,
-    );
-    painter.galley(
-        Pos2::new(
-            rect.right() - pad_x - val_w,
-            rect.center().y - val_galley.size().y * 0.5,
-        ),
-        val_galley,
-        theme::TEXT,
-    );
+    let hot = response.hovered() || response.dragged();
+    widgets::fader_body(painter, rect, value, hot, edge_color);
+    let percent = (value.clamp(0.0, 1.0) * 100.0).round() as u32;
+    widgets::fader_text(painter, rect, label, &format!("{percent}%"));
     if response.double_clicked() {
         return Some(default_value);
     }

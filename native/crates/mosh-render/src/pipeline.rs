@@ -12,9 +12,10 @@
 use std::sync::Arc;
 
 use ash::vk;
-use mosh_core::show::BlendMode;
+use mosh_core::show::{BlendMode, ClipTransform};
 
 use crate::RenderError;
+use crate::compositor::StackInput;
 use crate::device::{FRAMES_IN_FLIGHT, Gpu, MAX_DRAWS_PER_FRAME, MAX_UNIFORM_BYTES};
 use crate::target::{
     Barrier, LayerTarget, OFFSCREEN_FORMAT, cmd_barrier, from_transfer_write,
@@ -399,6 +400,7 @@ pub struct FrameRecorder<'a> {
     draws: u32,
     names: Vec<String>,
     layers: Vec<(&'a LayerTarget, BlendMode, f32)>,
+    layer_transforms: Vec<ClipTransform>,
     finished: bool,
 }
 
@@ -446,6 +448,7 @@ impl<'a> FrameRecorder<'a> {
             draws: 0,
             names: Vec::new(),
             layers: Vec::new(),
+            layer_transforms: Vec::new(),
             finished: false,
         }
     }
@@ -461,11 +464,35 @@ impl<'a> FrameRecorder<'a> {
     /// image. An app that composites itself (`Compositor::composite`) can leave this empty.
     pub fn layer(&mut self, target: &'a LayerTarget, blend: BlendMode, opacity: f32) {
         self.layers.push((target, blend, opacity));
+        self.layer_transforms.push(ClipTransform::IDENTITY);
+    }
+
+    /// Registers a layer's output with a 2D stage placement transform.
+    pub fn layer_transformed(
+        &mut self,
+        target: &'a LayerTarget,
+        blend: BlendMode,
+        opacity: f32,
+        transform: ClipTransform,
+    ) {
+        self.layers.push((target, blend, opacity));
+        self.layer_transforms.push(transform.sanitized());
     }
 
     /// The layer stack registered with `layer`, in draw order.
     pub fn layers(&self) -> &[(&'a LayerTarget, BlendMode, f32)] {
         &self.layers
+    }
+
+    /// The layer stack with transforms as [`StackInput`] entries, in draw order.
+    pub fn stack_inputs(&self) -> Vec<StackInput<'a>> {
+        self.layers
+            .iter()
+            .zip(self.layer_transforms.iter().copied().chain(std::iter::repeat(ClipTransform::IDENTITY)))
+            .map(|((target, blend, opacity), xform)| {
+                StackInput::new(target, *blend, *opacity).with_transform(xform)
+            })
+            .collect()
     }
 
     /// Records one pass: `target`'s back image is the colour attachment (cleared), `inputs` are

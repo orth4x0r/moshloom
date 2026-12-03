@@ -7,12 +7,14 @@
 //! all four default layers visible without horizontal scroll.
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use mosh_core::{ControlEvent, TransitionKind};
+use mosh_core::{ClipId, ClipTransform, ControlEvent, LayerKind, TransitionKind};
 
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
-use crate::editor::ui::{EditorUi, UiAction, midi_learn_overlay};
+use crate::editor::ui::{
+    EditorUi, PreviewDragMode, PreviewTransformDrag, UiAction, midi_learn_overlay,
+};
 use crate::monitor::{MonitorSource, OutputMode};
 use crate::preview::fit;
 
@@ -43,8 +45,6 @@ pub fn dock_width(window_width: f32, open: bool) -> f32 {
 
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     let outer = ui.max_rect();
-    ui.painter().vline(outer.left(), outer.y_range(), theme::line());
-
     let avail_h = outer.height().max(120.0);
     let avail_w = outer.width().max(100.0);
     let pad = 10.0;
@@ -61,7 +61,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     // Compute total natural height: when Audio Reactivity is collapsed (default), Stage Output,
     // REC MP4, and OBS Stream fit cleanly inside 1280x800 without scrolling.
-    let fixed_h = 6.0 + 26.0 + (vp_h + 5.0) + 30.0 + 24.0 + 25.0 + 26.0 + 59.0 + 58.0 + 18.0;
+    let fixed_h = 6.0 + 26.0 + (vp_h + 5.0) + 30.0 + 24.0 + 25.0 + 26.0 + 62.0 + 58.0 + 18.0;
     let audio_body_h = if state.monitor_audio_open {
         let spare = (avail_h - fixed_h).max(0.0);
         spare.clamp(98.0, 136.0)
@@ -88,7 +88,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(inner_left + inner_w - 22.0, y),
                 Vec2::new(22.0, 22.0),
             );
-            if widgets::flat_button(ui, close_rect, "close_monitor", "×", false)
+            if widgets::ghost_button(ui, close_rect, "close_monitor", "×", theme::FAINT, false)
                 .on_hover_text("Hide Stage Preview dock")
                 .clicked()
             {
@@ -96,7 +96,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             let expand_w = 42.0;
             let expand_rect = Rect::from_min_size(
-                Pos2::new(close_rect.left() - expand_w - 4.0, y),
+                Pos2::new(close_rect.left() - expand_w - 1.0, y),
                 Vec2::new(expand_w, 22.0),
             );
             let expand_resp = ui
@@ -114,39 +114,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             painter.rect_filled(
                 expand_rect,
                 theme::RADIUS,
-                if state.preview_expanded {
-                    theme::ACCENT_DIM
-                } else if expand_resp.hovered() {
+                if expand_resp.hovered() {
                     theme::HOVER
+                } else if state.preview_expanded {
+                    theme::SELECTED
                 } else {
-                    theme::RAISED
+                    theme::PANEL
                 },
             );
-            if state.preview_expanded {
-                painter.rect_stroke(
-                    expand_rect,
-                    theme::RADIUS,
-                    Stroke::new(1.0, theme::ACCENT),
-                    StrokeKind::Inside,
-                );
-            }
             painter.text(
                 expand_rect.center(),
                 Align2::CENTER_CENTER,
                 if state.preview_expanded { "Norm" } else { "Wide" },
                 theme::small(),
-                if state.preview_expanded {
-                    theme::ACCENT
-                } else {
-                    theme::TEXT
-                },
+                if state.preview_expanded { theme::TEXT } else { theme::DIM },
             );
             if expand_resp.clicked() {
                 state.preview_expanded = !state.preview_expanded;
             }
-            let pause_w = 32.0;
+            let pause_w = 24.0;
             let pause_rect = Rect::from_min_size(
-                Pos2::new(expand_rect.left() - pause_w - 4.0, y),
+                Pos2::new(expand_rect.left() - pause_w - 1.0, y),
                 Vec2::new(pause_w, 22.0),
             );
             let on_hdr = state.preview_enabled();
@@ -170,19 +158,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 } else if pause_resp.hovered() {
                     theme::HOVER
                 } else {
-                    theme::RAISED
+                    theme::PANEL
                 },
             );
-            painter.text(
-                pause_rect.center(),
-                Align2::CENTER_CENTER,
-                if on_hdr { "||" } else { ">" },
-                theme::small(),
-                if !on_hdr { theme::AMBER } else { theme::TEXT },
-            );
+            if on_hdr {
+                widgets::pause_icon(&painter, pause_rect, theme::DIM);
+            } else {
+                widgets::play_icon(&painter, pause_rect, theme::AMBER);
+            }
             if pause_resp.clicked() {
                 state.preview_on = Some(!on_hdr);
             }
+            // What the picture is, said here so that nothing has to sit on the picture.
+            let (source_title, source_ink) = if state.master.monitor_source
+                == MonitorSource::SelectedClip
+                && !state.recording
+                && !state.virtual_out
+            {
+                ("SELECTED CLIP", theme::PURPLE)
+            } else if state.stage.output_mode.is_active() {
+                ("STAGE · LIVE", theme::ACCENT)
+            } else {
+                ("STAGE PREVIEW", theme::FAINT)
+            };
             let perf = format!("{:.1}ms", status.gpu_ms);
             let mut title_right = pause_rect.left() - 4.0;
             if inner_w >= 260.0 {
@@ -203,31 +201,36 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     Pos2::new(title_right.max(inner_left + 40.0), y + 20.0),
                 ),
                 Align2::LEFT_CENTER,
-                "STAGE PREVIEW",
-                egui::FontId::proportional(11.5),
-                theme::DIM,
+                source_title,
+                theme::tiny(),
+                source_ink,
             );
             y += header_h + 4.0;
 
             // 2. 16:9 Live Preview Viewport (grows smoothly when monitor dock is widened or Big).
             let vp = Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, vp_h));
             let on = state.preview_enabled();
+            let aspect = state
+                .preview
+                .as_ref()
+                .map_or(16.0 / 9.0, |(_, aspect)| *aspect);
+            let (dx, dy, width, height) = fit(aspect, (vp.width(), vp.height()));
+            let picture = Rect::from_min_size(vp.min + Vec2::new(dx, dy), Vec2::new(width, height));
+
             let vp_resp = ui
-                .interact(vp, ui.scope_id().with("monitor_viewport"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .interact(
+                    vp,
+                    ui.scope_id().with("monitor_viewport"),
+                    Sense::click_and_drag(),
+                )
                 .on_hover_text(if on {
-                    "Live internal output monitor\nDouble-click: Big/Normal size · Press P or click || to pause · Drag left border to resize"
+                    "Drag to move clip · Drag corners to resize · Top knob to rotate · Shift snaps · Ctrl+Scroll zooms · Right-click to reset · Double-click toggles Wide"
                 } else {
-                    "Preview paused\nClick (or press P) to resume · Double-click: Big/Normal size"
+                    "Preview paused\nClick (or press P) to resume · Double-click: Wide/Normal size"
                 });
             painter.rect_filled(vp, 4.0, Color32::from_rgb(8, 9, 12));
             match state.preview.as_ref() {
-                Some((texture, aspect)) if on => {
-                    let (dx, dy, width, height) = fit(*aspect, (vp.width(), vp.height()));
-                    let picture = Rect::from_min_size(
-                        vp.min + Vec2::new(dx, dy),
-                        Vec2::new(width, height),
-                    );
+                Some((texture, _)) if on => {
                     painter.image(
                         texture.id(),
                         picture,
@@ -251,7 +254,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     painter.text(
                         vp.center(),
                         Align2::CENTER_CENTER,
-                        if on { "OFFSCREEN LIVE" } else { "PREVIEW PAUSED (P)" },
+                        if on { "Waiting for the first frame" } else { "Preview paused (P)" },
                         theme::small(),
                         theme::FAINT,
                     );
@@ -268,73 +271,159 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 );
             }
 
-            // Viewport overlay pills: source (top-left) and state (top-right).
-            let selected_is_live = model
-                .selected()
-                .is_some_and(|id| status.playing.contains(&Some(id)));
-            let src_text = if state.recording || state.virtual_out {
-                "STAGE (REC/OBS)"
+            // Direct 2D stage transform manipulation inside the live preview viewport.
+            let target_clip = if on && !state.master.blackout {
+                resolve_target_clip(state, model)
             } else {
-                match state.master.monitor_source {
-                    MonitorSource::Program => "STAGE",
-                    MonitorSource::SelectedClip if selected_is_live => "CLIP LIVE",
-                    MonitorSource::SelectedClip => "CLIP PREVIEW",
+                state.preview_drag = None;
+                None
+            };
+            let mut active_handle: Option<PreviewDragMode> = None;
+            if on && !state.master.blackout {
+                let hover_pos = ui.input(|i| i.pointer.hover_pos());
+                let shift = ui.input(|i| i.modifiers.shift);
+                if let Some((_, tx)) = target_clip {
+                    if let Some(pos) = hover_pos
+                        && vp.contains(pos)
+                    {
+                        active_handle = hit_gizmo_handle(picture, tx, pos);
+                    }
+                    let cursor = if let Some(drag) = state.preview_drag {
+                        match drag.mode {
+                            PreviewDragMode::Move => egui::CursorIcon::Grabbing,
+                            PreviewDragMode::Rotate => egui::CursorIcon::Grabbing,
+                            PreviewDragMode::ScaleCorner(0 | 2) => egui::CursorIcon::ResizeNwSe,
+                            PreviewDragMode::ScaleCorner(_) => egui::CursorIcon::ResizeNeSw,
+                        }
+                    } else if vp_resp.hovered() {
+                        match active_handle {
+                            Some(PreviewDragMode::ScaleCorner(0 | 2)) => {
+                                egui::CursorIcon::ResizeNwSe
+                            }
+                            Some(PreviewDragMode::ScaleCorner(_)) => {
+                                egui::CursorIcon::ResizeNeSw
+                            }
+                            Some(PreviewDragMode::Rotate) => egui::CursorIcon::Grab,
+                            Some(PreviewDragMode::Move) => egui::CursorIcon::Grab,
+                            None if point_in_quad(picture, tx, hover_pos.unwrap_or(Pos2::ZERO)) => {
+                                egui::CursorIcon::Grab
+                            }
+                            None => egui::CursorIcon::PointingHand,
+                        }
+                    } else {
+                        egui::CursorIcon::Default
+                    };
+                    if vp_resp.hovered() || state.preview_drag.is_some() {
+                        ui.ctx().set_cursor_icon(cursor);
+                    }
+                } else if vp_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-            };
-            let src_color = if state.recording
-                || state.virtual_out
-                || state.master.monitor_source == MonitorSource::Program
-            {
-                theme::ACCENT
-            } else {
-                theme::PURPLE
-            };
 
-            let (badge_text, badge_color) = if state.master.blackout {
-                ("BLACKOUT", theme::DANGER)
-            } else if state.master.hold {
-                ("FROZEN", theme::AMBER)
-            } else if state.stage.output_mode.is_active() {
-                ("STAGE LIVE", theme::ACCENT)
-            } else {
-                ("PREVIEW", theme::DIM)
-            };
-            let src_text_w = painter
-                .layout_no_wrap(src_text.to_string(), theme::small(), src_color)
-                .size()
-                .x;
-            let badge_text_w = painter
-                .layout_no_wrap(badge_text.to_string(), theme::small(), badge_color)
-                .size()
-                .x;
-            let max_pills_w = (vp.width() - 16.0).max(40.0);
-            let badge_w = (badge_text_w + 12.0).min(max_pills_w * 0.45);
-            let src_w = (src_text_w + 12.0).min((max_pills_w - badge_w).max(40.0));
-            let src_pill =
-                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(src_w, 20.0));
-            painter.rect_filled(src_pill, 4.0, theme::alpha(Color32::BLACK, 0.78));
-            clipped_text(
-                &painter,
-                src_pill.shrink2(Vec2::new(4.0, 0.0)),
-                Align2::CENTER_CENTER,
-                src_text,
-                theme::small(),
-                src_color,
-            );
+                if vp_resp.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(interact_pos) = vp_resp.interact_pointer_pos()
+                {
+                    let start_pos = ui
+                        .input(|i| i.pointer.press_origin())
+                        .filter(|p| vp.contains(*p))
+                        .unwrap_or(interact_pos);
+                    let started_on_handle = target_clip.and_then(|(tid, tx)| {
+                        hit_gizmo_handle(picture, tx, start_pos).map(|mode| (tid, tx, mode))
+                    });
+                    if let Some((tid, tx, mode)) = started_on_handle {
+                        state.preview_drag =
+                            Some(begin_transform_drag(picture, tid, tx, mode, start_pos));
+                    } else {
+                        let chosen = if state.master.monitor_source == MonitorSource::Program {
+                            hit_test_stage_clip(state, model, picture, start_pos)
+                                .and_then(|id| {
+                                    model.clip(id).map(|c| (id, c.transform.sanitized()))
+                                })
+                                .or(target_clip)
+                        } else {
+                            target_clip
+                        };
+                        if let Some((tid, tx)) = chosen {
+                            if model.selected() != Some(tid) {
+                                out.push(Command::SelectClip(Some(tid)));
+                            }
+                            state.preview_drag = Some(begin_transform_drag(
+                                picture,
+                                tid,
+                                tx,
+                                PreviewDragMode::Move,
+                                start_pos,
+                            ));
+                        }
+                    }
+                }
 
-            let badge_pill = Rect::from_min_size(
-                Pos2::new(vp.right() - badge_w - 6.0, vp.top() + 6.0),
-                Vec2::new(badge_w, 20.0),
-            );
-            painter.rect_filled(badge_pill, 4.0, theme::alpha(Color32::BLACK, 0.78));
-            clipped_text(
-                &painter,
-                badge_pill.shrink2(Vec2::new(4.0, 0.0)),
-                Align2::CENTER_CENTER,
-                badge_text,
-                theme::small(),
-                badge_color,
-            );
+                if vp_resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(drag) = state.preview_drag
+                    && let Some(cur_pos) = ui.input(|i| i.pointer.interact_pos())
+                    && model.clip(drag.clip).is_some()
+                {
+                    let next = apply_transform_drag(picture, drag, cur_pos, shift);
+                    out.push(Command::SetClipTransform {
+                        clip: drag.clip,
+                        transform: next,
+                    });
+                }
+
+                if vp_resp.drag_stopped() || ui.input(|i| i.pointer.primary_released()) {
+                    state.preview_drag = None;
+                }
+
+                if vp_resp.hovered()
+                    && ui.input(|i| i.modifiers.ctrl)
+                    && let Some((tid, tx)) = target_clip
+                {
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.5 {
+                        let factor = if scroll_y > 0.0 { 1.08_f32 } else { 1.0 / 1.08_f32 };
+                        let mut next = tx;
+                        next.scale = (next.scale * factor).clamp(0.05, 4.0);
+                        out.push(Command::SetClipTransform {
+                            clip: tid,
+                            transform: next.sanitized(),
+                        });
+                    }
+                }
+            }
+
+            if let Some((_, tx)) = target_clip {
+                let is_dragging = state.preview_drag.is_some();
+                let show_gizmo =
+                    vp_resp.hovered() || is_dragging || !tx.is_identity();
+                if show_gizmo {
+                    draw_transform_gizmo(
+                        &painter.with_clip_rect(vp),
+                        picture,
+                        tx,
+                        state.preview_drag.map(|d| d.mode),
+                        active_handle,
+                    );
+                }
+                if is_dragging || (vp_resp.hovered() && !tx.is_identity()) {
+                    draw_transform_hud(&painter.with_clip_rect(vp), vp, tx, state.recording, state.virtual_out);
+                }
+            }
+
+            // A frozen picture looks like a running one: it is the one state said on the picture.
+            if state.master.hold && !state.master.blackout {
+                let pill = Rect::from_min_size(
+                    Pos2::new(vp.right() - 58.0, vp.top() + 6.0),
+                    Vec2::new(52.0, 18.0),
+                );
+                painter.rect_filled(pill, theme::RADIUS, theme::alpha(Color32::BLACK, 0.78));
+                painter.text(
+                    pill.center(),
+                    Align2::CENTER_CENTER,
+                    "Frozen",
+                    theme::small(),
+                    theme::AMBER,
+                );
+            }
 
             // Bottom viewport pills when recording, streaming OBS, or mosh disabled.
             if state.recording {
@@ -377,14 +466,129 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Stroke::new(1.5, theme::DANGER)
             } else if state.master.hold {
                 Stroke::new(1.5, theme::AMBER)
-            } else if vp_resp.hovered() {
-                Stroke::new(1.0, theme::ACCENT_DIM)
             } else {
-                theme::line()
+                Stroke::NONE
             };
             painter.rect_stroke(vp, 4.0, vp_stroke, StrokeKind::Inside);
+
+            if let Some((tid, tx)) = target_clip
+                && !tx.is_identity()
+                && state.preview_drag.is_none()
+            {
+                let reset_x = if state.recording { vp.left() + 94.0 } else { vp.left() + 6.0 };
+                let reset_rect = Rect::from_min_size(
+                    Pos2::new(reset_x, vp.bottom() - 26.0),
+                    Vec2::new(46.0, 20.0),
+                );
+                let reset_resp = ui
+                    .interact(
+                        reset_rect,
+                        ui.scope_id().with("monitor_transform_reset"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Reset clip stage transform to 100% centered");
+                painter.rect_filled(
+                    reset_rect,
+                    4.0,
+                    if reset_resp.hovered() {
+                        theme::HOVER
+                    } else {
+                        theme::alpha(Color32::BLACK, 0.80)
+                    },
+                );
+                painter.text(
+                    reset_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Reset",
+                    theme::small(),
+                    theme::TEXT,
+                );
+                if reset_resp.clicked() {
+                    out.push(Command::SetClipTransform {
+                        clip: tid,
+                        transform: ClipTransform::IDENTITY,
+                    });
+                }
+            }
+
+            vp_resp.context_menu(|ui| {
+                if let Some((tid, tx)) = target_clip
+                    && let Some(clip) = model.clip(tid)
+                {
+                    ui.label(
+                        egui::RichText::new(format!("TRANSFORM: {}", clip.name))
+                            .font(theme::small())
+                            .color(theme::DIM),
+                    );
+                    if ui.button("Center (0%, 0%)").clicked() {
+                        let mut next = tx;
+                        next.x = 0.0;
+                        next.y = 0.0;
+                        out.push(Command::SetClipTransform {
+                            clip: tid,
+                            transform: next.sanitized(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Picture-in-Picture (50%)").clicked() {
+                        let mut next = tx;
+                        next.scale = 0.5;
+                        out.push(Command::SetClipTransform {
+                            clip: tid,
+                            transform: next.sanitized(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Reset Transform (100%)").clicked() {
+                        out.push(Command::SetClipTransform {
+                            clip: tid,
+                            transform: ClipTransform::IDENTITY,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if ui
+                    .button(if state.preview_expanded {
+                        "Normal Preview Width"
+                    } else {
+                        "Wide Preview"
+                    })
+                    .clicked()
+                {
+                    state.preview_expanded = !state.preview_expanded;
+                    ui.close();
+                }
+                if ui
+                    .button(if on { "Pause Preview (P)" } else { "Resume Preview (P)" })
+                    .clicked()
+                {
+                    state.preview_on = Some(!on);
+                    ui.close();
+                }
+            });
+
             if vp_resp.double_clicked() {
-                state.preview_expanded = !state.preview_expanded;
+                let on_handle = vp_resp.interact_pointer_pos().is_some_and(|pos| {
+                    target_clip.is_some_and(|(tid, tx)| {
+                        if matches!(
+                            hit_gizmo_handle(picture, tx, pos),
+                            Some(PreviewDragMode::ScaleCorner(_) | PreviewDragMode::Rotate)
+                        ) {
+                            out.push(Command::SetClipTransform {
+                                clip: tid,
+                                transform: ClipTransform::IDENTITY,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !on_handle {
+                    state.preview_expanded = !state.preview_expanded;
+                }
             } else if !on && vp_resp.clicked() {
                 // Only resume on single-click when paused; never pause on click #1 of a double-click.
                 state.preview_on = Some(true);
@@ -482,23 +686,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let mosh_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, mosh_h));
             let mosh_on = !state.master.mosh_disabled;
-            let mosh_label = if inner_w < 236.0 {
-                if mosh_on {
-                    "Datamosh FX: ON"
-                } else {
-                    "Datamosh FX: OFF"
-                }
-            } else if mosh_on {
-                "Datamosh FX: ON (click to disable)"
+            let mosh_label = if mosh_on {
+                "Datamosh effects: on"
             } else {
-                "Datamosh FX: OFF (all mosh bypassed)"
+                "Datamosh effects: off everywhere"
             };
             if pill_toggle(
                 ui,
                 mosh_rect,
                 "master_mosh_toggle",
                 mosh_label,
-                mosh_on,
+                !mosh_on,
                 theme::AMBER_DIM,
                 theme::AMBER,
                 "Global Datamosh switch — click to turn Datamosh OFF or ON across every layer, clip, and transition immediately.",
@@ -573,22 +771,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new((inner_w - sum_w).max(60.0), 13.0)),
                 Align2::LEFT_TOP,
                 "SCENE TRANSITION",
-                egui::FontId::proportional(11.5),
-                theme::DIM,
+                theme::tiny(),
+                theme::FAINT,
             );
             clipped_text(
                 &painter,
                 Rect::from_min_size(Pos2::new(inner_left + inner_w - sum_w, y), Vec2::new(sum_w, 13.0)),
                 Align2::RIGHT_TOP,
                 &summary,
-                theme::small(),
-                if session.use_default_transition && def.kind != TransitionKind::Cut {
-                    theme::ACCENT
-                } else {
-                    theme::DIM
-                },
+                theme::tiny(),
+                theme::DIM,
             );
-            y += 13.0;
+            y += 16.0;
 
             let kind_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 20.0));
@@ -651,15 +845,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let route_h = 54.0;
             let route_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, route_h));
-            painter.rect_filled(route_rect, 4.0, theme::SLOT);
-            painter.rect_stroke(route_rect, 4.0, theme::line(), StrokeKind::Inside);
+            painter.rect_filled(route_rect, theme::RADIUS, theme::SLOT);
 
             let mode = state.stage.output_mode;
             let (dot, title, subtitle) = match mode {
                 OutputMode::Off => (
                     theme::FAINT,
-                    "Stage Output: Off".to_string(),
-                    "Internal monitor only".to_string(),
+                    "Output off".to_string(),
+                    String::new(),
                 ),
                 OutputMode::Windowed { width, height } => (
                     theme::ACCENT,
@@ -684,8 +877,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 }
             };
             painter.circle_filled(
-                Pos2::new(route_rect.left() + 11.0, route_rect.top() + 12.0),
-                3.5,
+                Pos2::new(route_rect.left() + 11.0, route_rect.top() + if subtitle.is_empty() { 16.0 } else { 12.0 }),
+                3.0,
                 dot,
             );
             let btn_w = if inner_w < 220.0 { 52.0 } else { 58.0 };
@@ -694,7 +887,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 &painter,
                 Rect::from_min_max(
                     Pos2::new(route_rect.left() + 20.0, route_rect.top() + 3.0),
-                    Pos2::new(text_right, route_rect.top() + 18.0),
+                    Pos2::new(
+                        text_right,
+                        route_rect.top() + if subtitle.is_empty() { 29.0 } else { 18.0 },
+                    ),
                 ),
                 Align2::LEFT_CENTER,
                 &title,
@@ -832,15 +1028,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ),
                 Align2::LEFT_CENTER,
                 "AUDIO REACTIVITY",
-                egui::FontId::proportional(11.5),
-                if audio_resp.hovered() { theme::TEXT } else { theme::DIM },
+                theme::tiny(),
+                if audio_resp.hovered() { theme::TEXT } else { theme::FAINT },
             );
             painter.text(
                 Pos2::new(audio_hdr.right() - 2.0, audio_hdr.center().y),
                 Align2::RIGHT_CENTER,
-                format!("LVL {}", status.level.clamp(1, 4)),
-                theme::small(),
-                theme::ACCENT,
+                format!("Level {}", status.level.clamp(1, 4)),
+                theme::tiny(),
+                theme::DIM,
             );
             if audio_resp.clicked() {
                 state.monitor_audio_open = !state.monitor_audio_open;
@@ -877,10 +1073,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     };
                     painter.rect_filled(bar, 1.0, color);
                 }
-                painter.rect_stroke(spec_rect, 4.0, theme::line(), StrokeKind::Inside);
                 y += spec_h + 4.0;
 
-                let lamp_names = ["BUILD", "DROP", "BREAK"];
+                let lamp_names = ["Build", "Drop", "Break"];
                 let lw = (inner_w - 8.0) / 3.0;
                 for (i, name) in lamp_names.iter().enumerate() {
                     let cell = Rect::from_min_size(
@@ -961,20 +1156,19 @@ pub fn crossfader_bar(ui: &mut egui::Ui, rect: Rect, salt: &str, value: f32) -> 
             theme::TEXT
         },
     );
-    painter.rect_stroke(rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
     painter.text(
         Pos2::new(rect.left() + 9.0, rect.center().y),
         Align2::CENTER_CENTER,
         "A",
         theme::small(),
-        if v < 0.5 { theme::ACCENT } else { theme::DIM },
+        if v < 0.45 { theme::TEXT } else { theme::FAINT },
     );
     painter.text(
         Pos2::new(rect.right() - 9.0, rect.center().y),
         Align2::CENTER_CENTER,
         "B",
         theme::small(),
-        if v > 0.5 { theme::AMBER } else { theme::DIM },
+        if v > 0.55 { theme::AMBER } else { theme::FAINT },
     );
     if response.double_clicked() {
         return Some(0.5);
@@ -1011,51 +1205,15 @@ pub fn transition_time_fader(
             "Default transition time in beats (0..16 beats, 0.25-beat steps)\ndrag left/right, double-click to reset to 2.0 beats",
         );
     let painter = ui.painter();
-    let norm = (beats / MAX_TRANSITION_BEATS).clamp(0.0, 1.0);
-    painter.rect_filled(
-        rect,
-        theme::RADIUS,
-        if response.hovered() || response.dragged() {
-            theme::HOVER
-        } else {
-            theme::SLOT
-        },
-    );
-    let fill_w = (rect.width() * norm).round();
-    if fill_w > 0.5 && !is_cut {
-        let fill = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-        painter.rect_filled(fill, theme::RADIUS, theme::PURPLE_DIM);
-        painter.vline(fill.right(), rect.y_range(), Stroke::new(1.5, theme::PURPLE));
-    }
-    painter.rect_stroke(
-        rect,
-        theme::RADIUS,
-        if response.hovered() || response.dragged() {
-            Stroke::new(1.0, theme::PURPLE)
-        } else {
-            theme::line()
-        },
-        StrokeKind::Inside,
-    );
-    painter.text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Duration",
-        theme::small(),
-        theme::DIM,
-    );
+    let norm = if is_cut { 0.0 } else { beats / MAX_TRANSITION_BEATS };
+    let hot = response.hovered() || response.dragged();
+    widgets::fader_body(painter, rect, norm, hot, theme::DIM);
     let readout = if is_cut || beats <= 0.0 {
         "Instant".to_string()
     } else {
         format!("{beats:.2} beats")
     };
-    painter.text(
-        Pos2::new(rect.right() - 7.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        readout,
-        theme::small(),
-        if is_cut { theme::FAINT } else { theme::TEXT },
-    );
+    widgets::fader_text(painter, rect, "Duration", &readout);
     if response.double_clicked() {
         return Some(2.0);
     }
@@ -1120,46 +1278,10 @@ fn master_fader(ui: &mut egui::Ui, rect: Rect, opacity: f32, blackout: bool) -> 
             opacity * 100.0
         ));
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        theme::RADIUS,
-        if response.hovered() || response.dragged() {
-            theme::HOVER
-        } else {
-            theme::SLOT
-        },
-    );
-    let fill = Rect::from_min_max(
-        rect.min,
-        Pos2::new(
-            rect.left() + rect.width() * opacity.clamp(0.0, 1.0),
-            rect.bottom(),
-        ),
-    );
-    painter.rect_filled(
-        fill,
-        theme::RADIUS,
-        if blackout {
-            theme::DANGER_DIM
-        } else {
-            theme::ACCENT_DIM
-        },
-    );
-    painter.rect_stroke(rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
-    painter.text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "MASTER",
-        theme::small(),
-        theme::DIM,
-    );
-    painter.text(
-        Pos2::new(rect.right() - 8.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format!("{:.0}%", opacity * 100.0),
-        theme::strong(),
-        theme::TEXT,
-    );
+    let hot = response.hovered() || response.dragged();
+    let edge = if blackout { theme::DANGER } else { theme::TEXT };
+    widgets::fader_body(painter, rect, opacity, hot, edge);
+    widgets::fader_text(painter, rect, "Master", &format!("{:.0}%", opacity * 100.0));
     if response.double_clicked() {
         return Some(1.0);
     }
@@ -1172,4 +1294,381 @@ fn master_fader(ui: &mut egui::Ui, rect: Rect, opacity: f32, blackout: bool) -> 
         }
     }
     None
+}
+
+const HANDLE_HIT_RADIUS: f32 = 9.0;
+const ROT_HANDLE_OFFSET: f32 = 14.0;
+
+pub(crate) fn local_to_screen(picture: Rect, t: ClipTransform, px: f32, py: f32) -> Pos2 {
+    let t = t.sanitized();
+    let w = picture.width().max(1.0);
+    let h = picture.height().max(1.0);
+    let aspect = w / h;
+    let ux = (px * t.scale) * aspect;
+    let uy = py * t.scale;
+    let (s, c) = t.rotation.to_radians().sin_cos();
+    let rx = ux * c - uy * s;
+    let ry = ux * s + uy * c;
+    let sx = rx / aspect + t.x;
+    let sy = ry + t.y;
+    Pos2::new(picture.center().x + sx * w, picture.center().y + sy * h)
+}
+
+pub(crate) fn screen_to_local(picture: Rect, t: ClipTransform, pos: Pos2) -> Vec2 {
+    let t = t.sanitized();
+    let w = picture.width().max(1.0);
+    let h = picture.height().max(1.0);
+    let aspect = w / h;
+    let dx = (pos.x - picture.center().x) / w - t.x;
+    let dy = (pos.y - picture.center().y) / h - t.y;
+    let ax = dx * aspect;
+    let ay = dy;
+    let (s, c) = t.rotation.to_radians().sin_cos();
+    let ux = ax * c + ay * s;
+    let uy = -ax * s + ay * c;
+    let scale = t.scale.max(0.05);
+    Vec2::new((ux / aspect) / scale, uy / scale)
+}
+
+pub(crate) fn quad_corners(picture: Rect, t: ClipTransform) -> [Pos2; 4] {
+    [
+        local_to_screen(picture, t, -0.5, -0.5),
+        local_to_screen(picture, t, 0.5, -0.5),
+        local_to_screen(picture, t, 0.5, 0.5),
+        local_to_screen(picture, t, -0.5, 0.5),
+    ]
+}
+
+pub(crate) fn rot_handle_pos(picture: Rect, t: ClipTransform) -> Pos2 {
+    let top_mid = local_to_screen(picture, t, 0.0, -0.5);
+    let center = local_to_screen(picture, t, 0.0, 0.0);
+    let dir = top_mid - center;
+    let len = dir.length();
+    let up = if len > 1e-3 {
+        dir / len
+    } else {
+        Vec2::new(0.0, -1.0)
+    };
+    top_mid + up * ROT_HANDLE_OFFSET
+}
+
+pub(crate) fn point_in_quad(picture: Rect, t: ClipTransform, pos: Pos2) -> bool {
+    let local = screen_to_local(picture, t, pos);
+    local.x.abs() <= 0.5 && local.y.abs() <= 0.5
+}
+
+fn hit_gizmo_handle(picture: Rect, t: ClipTransform, pos: Pos2) -> Option<PreviewDragMode> {
+    if pos.distance(rot_handle_pos(picture, t)) <= HANDLE_HIT_RADIUS {
+        return Some(PreviewDragMode::Rotate);
+    }
+    let corners = quad_corners(picture, t);
+    for (idx, corner) in corners.iter().enumerate() {
+        if pos.distance(*corner) <= HANDLE_HIT_RADIUS {
+            return Some(PreviewDragMode::ScaleCorner(idx));
+        }
+    }
+    None
+}
+
+fn resolve_target_clip(state: &EditorUi, model: &EditorModel) -> Option<(ClipId, ClipTransform)> {
+    if let Some(drag) = state.preview_drag
+        && let Some(clip) = model.clip(drag.clip)
+    {
+        return Some((clip.id, clip.transform.sanitized()));
+    }
+    if let Some(clip) = model.selected_clip() {
+        return Some((clip.id, clip.transform.sanitized()));
+    }
+    let project = model.project();
+    let status = model.status();
+    let count = project.session.layers.len().min(status.playing.len());
+    for idx in (0..count).rev() {
+        if !matches!(
+            project.session.layers[idx].kind,
+            LayerKind::Visualizer | LayerKind::Overlay
+        ) {
+            continue;
+        }
+        if let Some(id) = status.playing[idx]
+            && let Some(clip) = model.clip(id)
+        {
+            return Some((clip.id, clip.transform.sanitized()));
+        }
+    }
+    None
+}
+
+fn hit_test_stage_clip(
+    state: &EditorUi,
+    model: &EditorModel,
+    picture: Rect,
+    pos: Pos2,
+) -> Option<ClipId> {
+    let project = model.project();
+    let status = model.status();
+    let count = project.session.layers.len().min(status.playing.len());
+    let selected = model.selected();
+    let mut top_hit: Option<ClipId> = None;
+    let mut selected_hit: Option<ClipId> = None;
+
+    for idx in (0..count).rev() {
+        let layer = project.session.layers[idx];
+        if !matches!(layer.kind, LayerKind::Visualizer | LayerKind::Overlay) {
+            continue;
+        }
+        let gain = state.layer_mix.effective_gain(idx, state.master.crossfader);
+        if (layer.opacity * gain) <= 0.001 {
+            continue;
+        }
+        let Some(id) = status.playing[idx] else {
+            continue;
+        };
+        let Some(clip) = model.clip(id) else {
+            continue;
+        };
+        if !point_in_quad(picture, clip.transform, pos) {
+            continue;
+        }
+        if !clip.transform.is_identity()
+            || matches!(clip.visualizer.as_str(), "overlay" | "text")
+        {
+            return Some(id);
+        }
+        if top_hit.is_none() {
+            top_hit = Some(id);
+        }
+        if selected == Some(id) {
+            selected_hit = Some(id);
+        }
+    }
+    selected_hit.or(top_hit)
+}
+
+fn begin_transform_drag(
+    picture: Rect,
+    clip: ClipId,
+    start_transform: ClipTransform,
+    mode: PreviewDragMode,
+    start_pos: Pos2,
+) -> PreviewTransformDrag {
+    let center_screen = local_to_screen(picture, start_transform, 0.0, 0.0);
+    let start_metric = match mode {
+        PreviewDragMode::Move => 1.0,
+        PreviewDragMode::ScaleCorner(_) => start_pos.distance(center_screen).max(8.0),
+        PreviewDragMode::Rotate => {
+            let v = start_pos - center_screen;
+            v.y.atan2(v.x).to_degrees()
+        }
+    };
+    PreviewTransformDrag {
+        clip,
+        mode,
+        start_transform,
+        start_pos,
+        center_screen,
+        start_metric,
+    }
+}
+
+fn snap_axis(val: f32, shift: bool) -> f32 {
+    if shift {
+        for target in [0.0_f32, -0.25, 0.25, -0.5, 0.5] {
+            if (val - target).abs() < 0.03 {
+                return target;
+            }
+        }
+    } else if val.abs() < 0.015 {
+        return 0.0;
+    }
+    val
+}
+
+fn apply_transform_drag(
+    picture: Rect,
+    drag: PreviewTransformDrag,
+    cur_pos: Pos2,
+    shift: bool,
+) -> ClipTransform {
+    let mut next = drag.start_transform;
+    match drag.mode {
+        PreviewDragMode::Move => {
+            let dx = (cur_pos.x - drag.start_pos.x) / picture.width().max(1.0);
+            let dy = (cur_pos.y - drag.start_pos.y) / picture.height().max(1.0);
+            next.x = snap_axis(drag.start_transform.x + dx, shift);
+            next.y = snap_axis(drag.start_transform.y + dy, shift);
+        }
+        PreviewDragMode::ScaleCorner(_) => {
+            let cur_dist = cur_pos.distance(drag.center_screen).max(4.0);
+            let raw = (drag.start_transform.scale * (cur_dist / drag.start_metric)).clamp(0.05, 4.0);
+            next.scale = if shift {
+                (raw / 0.05).round() * 0.05
+            } else if (raw - 1.0).abs() < 0.02 {
+                1.0
+            } else {
+                raw
+            };
+        }
+        PreviewDragMode::Rotate => {
+            let v = cur_pos - drag.center_screen;
+            if v.length_sq() > 4.0 {
+                let cur_angle = v.y.atan2(v.x).to_degrees();
+                let mut delta = cur_angle - drag.start_metric;
+                if delta > 180.0 {
+                    delta -= 360.0;
+                } else if delta < -180.0 {
+                    delta += 360.0;
+                }
+                let raw = drag.start_transform.rotation + delta;
+                next.rotation = if shift {
+                    (raw / 15.0).round() * 15.0
+                } else {
+                    let wrapped = ClipTransform { rotation: raw, ..next }.sanitized().rotation;
+                    if wrapped.abs() < 2.0 { 0.0 } else { wrapped }
+                };
+            }
+        }
+    }
+    next.sanitized()
+}
+
+fn draw_transform_gizmo(
+    painter: &egui::Painter,
+    picture: Rect,
+    t: ClipTransform,
+    dragging: Option<PreviewDragMode>,
+    hovered: Option<PreviewDragMode>,
+) {
+    let corners = quad_corners(picture, t);
+    let top_mid = Pos2::new(
+        (corners[0].x + corners[1].x) * 0.5,
+        (corners[0].y + corners[1].y) * 0.5,
+    );
+    let rot_pos = rot_handle_pos(picture, t);
+    let stroke_color = if dragging.is_some() {
+        theme::ACCENT
+    } else {
+        theme::alpha(theme::ACCENT, 0.78)
+    };
+    let line_stroke = Stroke::new(if dragging.is_some() { 1.5 } else { 1.0 }, stroke_color);
+
+    if dragging == Some(PreviewDragMode::Move) {
+        let guide = Stroke::new(1.0, theme::alpha(theme::ACCENT, 0.45));
+        if t.x.abs() < 1e-4 {
+            painter.vline(picture.center().x, picture.y_range(), guide);
+        }
+        if t.y.abs() < 1e-4 {
+            painter.hline(picture.x_range(), picture.center().y, guide);
+        }
+    }
+
+    for i in 0..4 {
+        painter.line_segment([corners[i], corners[(i + 1) % 4]], line_stroke);
+    }
+    painter.line_segment([top_mid, rot_pos], line_stroke);
+
+    for (idx, corner) in corners.iter().enumerate() {
+        let active = dragging == Some(PreviewDragMode::ScaleCorner(idx))
+            || hovered == Some(PreviewDragMode::ScaleCorner(idx));
+        let r = if active { 4.0 } else { 3.0 };
+        let h_rect = Rect::from_center_size(*corner, Vec2::splat(r * 2.0));
+        painter.rect_filled(h_rect, 1.0, if active { theme::ACCENT } else { theme::PANEL });
+        painter.rect_stroke(
+            h_rect,
+            1.0,
+            Stroke::new(1.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+
+    let rot_active = dragging == Some(PreviewDragMode::Rotate)
+        || hovered == Some(PreviewDragMode::Rotate);
+    painter.circle_filled(
+        rot_pos,
+        if rot_active { 5.0 } else { 4.0 },
+        if rot_active { theme::ACCENT } else { theme::PANEL },
+    );
+    painter.circle_stroke(rot_pos, if rot_active { 5.0 } else { 4.0 }, Stroke::new(1.0, theme::ACCENT));
+}
+
+fn draw_transform_hud(
+    painter: &egui::Painter,
+    vp: Rect,
+    t: ClipTransform,
+    recording: bool,
+    virtual_out: bool,
+) {
+    let text = format!(
+        "X {:+.0}%  Y {:+.0}%  {:.0}%  {:.0} deg",
+        t.x * 100.0,
+        t.y * 100.0,
+        t.scale * 100.0,
+        t.rotation,
+    );
+    let galley_w = painter
+        .layout_no_wrap(text.clone(), theme::small(), theme::TEXT)
+        .size()
+        .x;
+    let left_pad = if recording { 94.0 } else { 8.0 };
+    let right_pad = if virtual_out { 80.0 } else { 8.0 };
+    let max_w = (vp.width() - left_pad - right_pad).max(60.0);
+    let pill_w = (galley_w + 14.0).min(max_w);
+    let center_x = ((vp.left() + left_pad + vp.right() - right_pad) * 0.5)
+        .clamp(vp.left() + left_pad + pill_w * 0.5, vp.right() - right_pad - pill_w * 0.5);
+    let pill = Rect::from_center_size(
+        Pos2::new(center_x, vp.bottom() - 16.0),
+        Vec2::new(pill_w, 20.0),
+    );
+    painter.rect_filled(pill, 4.0, theme::alpha(Color32::BLACK, 0.82));
+    clipped_text(
+        painter,
+        pill.shrink2(Vec2::new(4.0, 0.0)),
+        Align2::CENTER_CENTER,
+        &text,
+        theme::small(),
+        theme::TEXT,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_to_screen, point_in_quad, screen_to_local};
+    use egui::{Pos2, Rect, Vec2};
+    use mosh_core::ClipTransform;
+
+    #[test]
+    fn screen_and_local_transform_roundtrip_across_aspect() {
+        let picture = Rect::from_min_size(Pos2::new(100.0, 40.0), Vec2::new(320.0, 180.0));
+        let t = ClipTransform {
+            x: 0.22,
+            y: -0.14,
+            scale: 0.55,
+            rotation: 37.0,
+        };
+        for &(lx, ly) in &[(0.0, 0.0), (-0.5, -0.5), (0.5, -0.5), (0.3, 0.4)] {
+            let screen = local_to_screen(picture, t, lx, ly);
+            let recovered = screen_to_local(picture, t, screen);
+            assert!(
+                (recovered.x - lx).abs() < 1e-4 && (recovered.y - ly).abs() < 1e-4,
+                "expected ({lx}, {ly}), got ({}, {})",
+                recovered.x,
+                recovered.y
+            );
+        }
+    }
+
+    #[test]
+    fn point_in_quad_tracks_moved_scaled_rotated_clip() {
+        let picture = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0));
+        let t = ClipTransform {
+            x: 0.25,
+            y: 0.2,
+            scale: 0.4,
+            rotation: 45.0,
+        };
+        let inside = local_to_screen(picture, t, 0.1, -0.2);
+        let outside = local_to_screen(picture, t, 0.75, 0.0);
+        assert!(point_in_quad(picture, t, inside));
+        assert!(!point_in_quad(picture, t, outside));
+        assert!(!point_in_quad(picture, t, picture.min));
+    }
 }

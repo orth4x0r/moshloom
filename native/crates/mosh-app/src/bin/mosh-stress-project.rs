@@ -25,6 +25,7 @@ fn clip(id: u32, visualizer: &str, effects: Vec<EffectSlot>, video: Option<Strin
         follow_after_bars: 8,
         react_to_events: false,
         video,
+        transform: mosh_core::ClipTransform::default(),
     }
 }
 

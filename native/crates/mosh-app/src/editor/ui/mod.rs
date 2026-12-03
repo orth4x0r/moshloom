@@ -438,6 +438,27 @@ pub struct EditorUi {
     pub monitor_audio_open: bool,
     /// Transient UI-only status toast `(text, shown_at_s)`.
     pub(crate) ui_toast: Option<(String, f64)>,
+    /// Active 2D stage transform drag inside the Output Monitor preview viewport.
+    pub(crate) preview_drag: Option<PreviewTransformDrag>,
+}
+
+/// Which handle is being dragged inside the Stage Preview viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewDragMode {
+    Move,
+    ScaleCorner(usize),
+    Rotate,
+}
+
+/// In-flight direct manipulation state inside the Stage Preview viewport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewTransformDrag {
+    pub(crate) clip: mosh_core::ClipId,
+    pub(crate) mode: PreviewDragMode,
+    pub(crate) start_transform: mosh_core::ClipTransform,
+    pub(crate) start_pos: egui::Pos2,
+    pub(crate) center_screen: egui::Pos2,
+    pub(crate) start_metric: f32,
 }
 
 impl Default for EditorUi {
@@ -513,6 +534,7 @@ impl Default for EditorUi {
             browser_filters: std::array::from_fn(|_| String::new()),
             monitor_audio_open: false,
             ui_toast: None,
+            preview_drag: None,
         }
     }
 }
@@ -577,6 +599,54 @@ pub fn push_recent(recent: &mut Vec<String>, path: &str) {
     recent.truncate(RECENT_MAX);
 }
 
+/// The largest browser width, detail height and (normal) monitor width, in points: nothing in
+/// them reads better any larger. `Wide` and Perform give the preview more room than its ceiling.
+pub const PANEL_MAX: [f32; 3] = [360.0, 440.0, 560.0];
+/// The smallest browser width, detail height and monitor width.
+pub const PANEL_MIN: [f32; 3] = [160.0, 160.0, 220.0];
+
+/// The default panel sizes `[browser_w, detail_h, monitor_w]`.
+pub fn default_panels() -> [u32; 3] {
+    [browser::WIDTH as u32, detail::HEIGHT as u32, monitor::WIDTH as u32]
+}
+
+/// Panel sizes read from disk. Releases before this one let the panels grow by themselves and
+/// saved wherever they got to, so a size past its ceiling goes back to the default.
+pub fn restored_panels(saved: [u32; 3]) -> [u32; 3] {
+    let default = default_panels();
+    std::array::from_fn(|i| {
+        if saved[i] as f32 > PANEL_MAX[i] || (saved[i] as f32) < PANEL_MIN[i] {
+            default[i]
+        } else {
+            saved[i]
+        }
+    })
+}
+
+/// The panel sizes to remember after a frame: the *outer* sizes, which is what
+/// `Panel::default_size` takes. A hidden panel keeps what it had, and the monitor's temporary
+/// `Wide` / Perform width is never taken for the one the performer chose.
+pub fn panels_to_remember(state: &EditorUi) -> Option<[u32; 3]> {
+    if state.panel_rects.iter().all(Option::is_none) {
+        return state.saved_panels;
+    }
+    let mut next = state.saved_panels.unwrap_or_else(default_panels);
+    let [browser, detail, monitor] = state.panel_rects;
+    if let Some(rect) = browser {
+        next[0] = rect.width().round() as u32;
+    }
+    if let Some(rect) = detail {
+        next[1] = rect.height().round() as u32;
+    }
+    if let Some(rect) = monitor
+        && !state.preview_expanded
+        && !state.perform_mode
+    {
+        next[2] = rect.width().round() as u32;
+    }
+    Some(next)
+}
+
 /// The thumbnail slot of a clip (browser rows use their own ids, far above any clip id).
 pub(crate) fn clip_slot(clip: ClipId) -> u64 {
     u64::from(clip)
@@ -600,6 +670,28 @@ fn quantize_label(quantize: LaunchQuantize) -> &'static str {
     }
 }
 
+/// The least height left for the Session grid or the Arrangement when the detail panel is open.
+const CENTRAL_MIN: f32 = 190.0;
+
+/// The inside of a panel: exactly the panel's rectangle, whatever `add` draws.
+///
+/// A resizable egui panel takes the size its content reported as its next size, so content that
+/// is a pixel too large (a margin, a scroll bar, a wrapped label) makes the panel grow a pixel
+/// *every frame*. Here the content lives in a child of its own that reports nothing back: it is
+/// clipped to the panel, and only dragging the border changes the panel's size.
+fn panel_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let rect = ui.max_rect();
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("panel_body")
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body.shrink_clip_rect(rect.expand(1.0));
+    add(&mut body);
+    ui.allocate_rect(rect, Sense::hover());
+}
+
 /// Draw the whole control window and return what the performer asked for.
 ///
 /// One frame of widgets, one batch of commands: the caller applies them in order, so a frame
@@ -619,7 +711,6 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
 
     let screen = root.ctx().content_rect();
     let window_w = screen.width();
-    let window_h = screen.height();
 
     egui::Panel::top("menu_bar")
         .exact_size(theme::MENU_BAR)
@@ -627,7 +718,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .frame(
             egui::Frame::new()
                 .fill(theme::PANEL)
-                .inner_margin(egui::Margin::symmetric(8, 2)),
+                .inner_margin(egui::Margin::symmetric(8, 1)),
         )
         .show(root, |ui| menu_bar(ui, state, model, &mut out));
     egui::Panel::top("top_bar")
@@ -637,12 +728,12 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .show(root, |ui| topbar::draw(ui, state, model, &mut out));
     if state.show_quickstart {
         egui::Panel::top("quickstart_bar")
-            .exact_size(28.0)
+            .exact_size(theme::QUICKSTART)
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::ACCENT_DIM)
-                    .inner_margin(egui::Margin::symmetric(10, 2)),
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(root, |ui| quickstart_bar(ui, state));
     }
@@ -656,47 +747,51 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         None => [browser::WIDTH, detail::HEIGHT, monitor::WIDTH],
     };
     if model.panels().browser && !state.perform_mode {
-        let browser_max = (window_w * 0.40).clamp(160.0, 420.0);
+        let browser_max = (window_w * 0.40).clamp(PANEL_MIN[0], PANEL_MAX[0]);
         let resp = egui::Panel::left("browser")
-            .default_size(def_browser.clamp(160.0, browser_max))
-            .size_range(160.0..=browser_max)
+            .default_size(def_browser.clamp(PANEL_MIN[0], browser_max))
+            .size_range(PANEL_MIN[0]..=browser_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
-            .show(root, |ui| browser::draw(ui, state, model, &mut out));
+            .show(root, |ui| panel_body(ui, |ui| browser::draw(ui, state, model, &mut out)));
         state.panel_rects[0] = Some(resp.response.rect);
     }
     if model.panels().detail && !state.perform_mode {
-        let detail_max =
-            (window_h - theme::MENU_BAR - theme::TOP_BAR - theme::ROW - 140.0).clamp(160.0, 560.0);
+        // What is left above it always holds a layer header, a row of clips and the mixer footer.
+        let spare = root.available_rect_before_wrap().height() - CENTRAL_MIN;
+        let detail_max = spare.clamp(PANEL_MIN[1], PANEL_MAX[1]);
         let resp = egui::Panel::bottom("detail")
-            .default_size(def_detail.clamp(160.0, detail_max))
-            .size_range(160.0..=detail_max)
+            .default_size(def_detail.clamp(PANEL_MIN[1], detail_max))
+            .size_range(PANEL_MIN[1]..=detail_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
-            .show(root, |ui| detail::draw(ui, state, model, &mut out));
+            .show(root, |ui| panel_body(ui, |ui| detail::draw(ui, state, model, &mut out)));
         state.panel_rects[1] = Some(resp.response.rect);
     }
     let dock_w = monitor::dock_width(window_w, model.panels().monitor);
     if dock_w > 0.0 {
-        let monitor_max = (window_w * 0.62).clamp(240.0, 820.0);
-        let (panel_id, panel_def) = if state.preview_expanded || state.perform_mode {
-            ("monitor_expanded", (window_w * 0.40).clamp(320.0, monitor_max))
+        let wide_max = (window_w * 0.62).clamp(240.0, 820.0);
+        let (panel_id, panel_def, monitor_max) = if state.preview_expanded || state.perform_mode {
+            ("monitor_expanded", (window_w * 0.40).clamp(320.0, wide_max), wide_max)
         } else {
-            ("monitor", def_monitor.clamp(220.0, monitor_max))
+            let max = wide_max.min(PANEL_MAX[2]);
+            ("monitor", def_monitor.clamp(PANEL_MIN[2], max), max)
         };
         let resp = egui::Panel::right(panel_id)
             .default_size(panel_def)
-            .size_range(220.0..=monitor_max)
+            .size_range(PANEL_MIN[2]..=monitor_max)
             .resizable(true)
             .frame(egui::Frame::new().fill(theme::PANEL))
-            .show(root, |ui| monitor::draw(ui, state, model, &mut out));
+            .show(root, |ui| panel_body(ui, |ui| monitor::draw(ui, state, model, &mut out)));
         state.panel_rects[2] = Some(resp.response.rect);
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
-        .show(root, |ui| match model.view() {
-            View::Arrangement => arrangement::draw(ui, state, model, &mut out),
-            View::Session => session::draw(ui, state, model, &mut out),
+        .show(root, |ui| {
+            panel_body(ui, |ui| match model.view() {
+                View::Arrangement => arrangement::draw(ui, state, model, &mut out),
+                View::Session => session::draw(ui, state, model, &mut out),
+            });
         });
 
     let any_modal = any_modal_open(state, model);
@@ -744,7 +839,10 @@ fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
 
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        // Menu titles are words, not buttons, until the pointer is on one.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = theme::DIM;
         ui.menu_button("File", |ui| {
             ui.set_min_width(220.0);
             if ui.button("New Show                  Ctrl+N").clicked() {
@@ -1096,7 +1194,7 @@ fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         // Right side of Menu Bar: Calm Perform / Edit workspace toggle.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (ws_rect, _) =
-                ui.allocate_exact_size(egui::vec2(144.0, 22.0), Sense::hover());
+                ui.allocate_exact_size(egui::vec2(132.0, 20.0), Sense::hover());
             if let Some(idx) = widgets::segmented(
                 ui,
                 ws_rect,
@@ -1117,33 +1215,27 @@ fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 /// Dismissible 3-step Quick Start checklist bar for first-time orientation.
 fn quickstart_bar(ui: &mut egui::Ui, state: &mut EditorUi) {
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.label(
-            egui::RichText::new("Quick Start:")
-                .font(theme::small())
-                .strong()
-                .color(theme::ACCENT),
-        );
-        ui.label(
-            egui::RichText::new("1. Play music or click + Song")
-                .font(theme::small())
-                .color(theme::TEXT),
-        );
-        ui.label(
-            egui::RichText::new("2. Click any scene (or press 1–9)")
-                .font(theme::small())
-                .color(theme::TEXT),
-        );
-        ui.label(
-            egui::RichText::new("3. Click Output for fullscreen stage")
-                .font(theme::small())
-                .color(theme::TEXT),
-        );
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(egui::Label::new(
+            egui::RichText::new("Quick start").font(theme::small()).color(theme::TEXT),
+        ));
+        for (number, step) in [
+            ("1", "Play music, or add a song"),
+            ("2", "Click a scene, or press 1–9"),
+            ("3", "Choose an Output for the stage"),
+        ] {
+            ui.add_space(10.0);
+            for (text, color) in [(number, theme::ACCENT), (step, theme::FAINT)] {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).font(theme::small()).color(color))
+                        .truncate(),
+                );
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(
-                    egui::RichText::new("Got it ×").font(theme::small()),
-                ))
+            let (close, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), Sense::hover());
+            if widgets::ghost_button(ui, close, "quickstart_close", "×", theme::FAINT, false)
+                .on_hover_text("Hide this strip (Help menu brings it back)")
                 .clicked()
             {
                 state.show_quickstart = false;
@@ -1596,7 +1688,7 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     painter.text(
         egui::pos2(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "Supports mp3/wav/flac/ogg/m4a · als/asd · mp4/mov video · wgsl shaders · ron",
+        "Supports mp3/wav/flac/ogg/m4a · als/asd · mp4/mov/png/jpg/webp · wgsl · ron",
         theme::small(),
         theme::DIM,
     );
@@ -1616,16 +1708,18 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         )
     };
 
-    let browser = button(rect.left() + pad, 72.0);
-    if widgets::flat_button(
-        ui,
-        browser,
-        "toggle_browser",
-        "Browser",
-        panels.browser && !state.perform_mode,
-    )
-    .on_hover_text("toggle left Browser panel (B)")
-    .clicked()
+    let divider = |ui: &egui::Ui, x: f32| {
+        ui.painter().vline(
+            x.round() + 0.5,
+            (rect.top() + 8.0)..=(rect.bottom() - 7.0),
+            egui::Stroke::new(1.0, theme::SELECTED),
+        );
+    };
+
+    let browser = button(rect.left() + pad, 60.0);
+    if panel_toggle(ui, browser, "toggle_browser", "Browser", panels.browser && !state.perform_mode)
+        .on_hover_text("toggle left Browser panel (B)")
+        .clicked()
     {
         if state.perform_mode {
             state.perform_mode = false;
@@ -1637,121 +1731,70 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     let mut left_edge = browser.right() + pad;
     // One-click Undo / Redo / Save controls in the status strip for effortless discoverability.
     if rect.width() >= 960.0 {
-        let undo_r = button(left_edge, 44.0);
-        let can_undo = model.can_undo();
-        let undo_resp = ui
-            .interact(undo_r, ui.scope_id().with("status_undo"), Sense::click())
-            .on_hover_cursor(if can_undo {
-                egui::CursorIcon::PointingHand
-            } else {
-                egui::CursorIcon::Default
-            })
-            .on_hover_text("Undo last edit (Ctrl+Z)");
-        ui.painter().rect_filled(
-            undo_r,
-            theme::RADIUS,
-            if can_undo && undo_resp.hovered() {
-                theme::HOVER
-            } else {
-                theme::SLOT
-            },
-        );
-        ui.painter().text(
-            undo_r.center(),
-            Align2::CENTER_CENTER,
-            "Undo",
-            theme::small(),
-            if can_undo { theme::TEXT } else { theme::FAINT },
-        );
-        if can_undo && undo_resp.clicked() {
-            out.push(Command::Undo);
-        }
-
-        let redo_r = button(undo_r.right() + 3.0, 44.0);
-        let can_redo = model.can_redo();
-        let redo_resp = ui
-            .interact(redo_r, ui.scope_id().with("status_redo"), Sense::click())
-            .on_hover_cursor(if can_redo {
-                egui::CursorIcon::PointingHand
-            } else {
-                egui::CursorIcon::Default
-            })
-            .on_hover_text("Redo edit (Ctrl+Y)");
-        ui.painter().rect_filled(
-            redo_r,
-            theme::RADIUS,
-            if can_redo && redo_resp.hovered() {
-                theme::HOVER
-            } else {
-                theme::SLOT
-            },
-        );
-        ui.painter().text(
-            redo_r.center(),
-            Align2::CENTER_CENTER,
-            "Redo",
-            theme::small(),
-            if can_redo { theme::TEXT } else { theme::FAINT },
-        );
-        if can_redo && redo_resp.clicked() {
-            out.push(Command::Redo);
-        }
-
-        let save_r = button(redo_r.right() + 4.0, 48.0);
-        let modified = model.modified();
-        let save_resp = ui
-            .interact(save_r, ui.scope_id().with("status_save"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if modified {
-                "Unsaved changes — click or press Ctrl+S to save show"
-            } else {
-                "Save show (Ctrl+S)"
-            });
-        ui.painter().rect_filled(
-            save_r,
-            theme::RADIUS,
-            if modified {
-                if save_resp.hovered() {
-                    theme::AMBER
-                } else {
-                    theme::AMBER_DIM
+        divider(ui, left_edge);
+        left_edge += pad;
+        for (label, id, width, enabled, tip, command) in [
+            (
+                "Undo",
+                "status_undo",
+                42.0,
+                model.can_undo(),
+                "Undo last edit (Ctrl+Z)",
+                Command::Undo,
+            ),
+            (
+                "Redo",
+                "status_redo",
+                42.0,
+                model.can_redo(),
+                "Redo edit (Ctrl+Y)",
+                Command::Redo,
+            ),
+        ] {
+            let area = button(left_edge, width);
+            if enabled {
+                if widgets::ghost_button(ui, area, id, label, theme::DIM, false)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    out.push(command);
                 }
-            } else if save_resp.hovered() {
-                theme::HOVER
             } else {
-                theme::SLOT
-            },
-        );
-        if modified {
-            ui.painter().rect_stroke(
-                save_r,
-                theme::RADIUS,
-                egui::Stroke::new(1.0, theme::AMBER),
-                egui::StrokeKind::Inside,
-            );
+                ui.painter().text(
+                    area.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    theme::small(),
+                    theme::alpha(theme::FAINT, 0.55),
+                );
+            }
+            left_edge = area.right();
         }
-        ui.painter().text(
-            save_r.center(),
-            Align2::CENTER_CENTER,
+        let modified = model.modified();
+        let save = button(left_edge, 46.0);
+        if widgets::ghost_button(
+            ui,
+            save,
+            "status_save",
             if modified { "Save*" } else { "Save" },
-            theme::small(),
-            if modified && save_resp.hovered() {
-                theme::ON_ACCENT
-            } else if modified {
-                theme::AMBER
-            } else {
-                theme::DIM
-            },
-        );
-        if save_resp.clicked() {
+            if modified { theme::AMBER } else { theme::DIM },
+            false,
+        )
+        .on_hover_text(if modified {
+            "Unsaved changes — click or press Ctrl+S to save show"
+        } else {
+            "Save show (Ctrl+S)"
+        })
+        .clicked()
+        {
             if model.path().is_some() {
                 out.push(Command::Save);
             } else {
                 state.actions.push(UiAction::PickSaveProject);
             }
         }
-        let setup_r = button(save_r.right() + 4.0, 50.0);
-        if widgets::flat_button(ui, setup_r, "status_setup", "Setup", state.settings_open)
+        let setup = button(save.right(), 46.0);
+        if widgets::ghost_button(ui, setup, "status_setup", "Setup", theme::DIM, false)
             .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
             .clicked()
         {
@@ -1760,10 +1803,12 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                 state.actions.push(UiAction::RefreshDevices);
             }
         }
-        left_edge = setup_r.right() + pad;
+        left_edge = setup.right() + pad;
+        divider(ui, left_edge);
+        left_edge += pad;
     }
-    let detail = button(rect.right() - pad - 64.0, 64.0);
-    if widgets::flat_button(
+    let detail = button(rect.right() - pad - 52.0, 52.0);
+    if panel_toggle(
         ui,
         detail,
         "toggle_detail",
@@ -1780,19 +1825,23 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             out.push(Command::SetDetail(!panels.detail));
         }
     }
-    let mut right_edge = detail.left() - pad;
+    let mut right_edge = detail.left() - 2.0;
 
     if rect.width() >= monitor::MIN_WINDOW_WIDTH {
-        let monitor_btn = button(right_edge - 68.0, 68.0);
-        if widgets::flat_button(ui, monitor_btn, "toggle_monitor", "Monitor", panels.monitor)
+        let monitor_btn = button(right_edge - 60.0, 60.0);
+        if panel_toggle(ui, monitor_btn, "toggle_monitor", "Monitor", panels.monitor)
             .on_hover_text("attached Output Monitor dock")
             .clicked()
         {
             out.push(Command::SetMonitor(!panels.monitor));
         }
         right_edge = monitor_btn.left() - pad;
+    } else {
+        right_edge -= pad - 2.0;
     }
 
+    divider(ui, right_edge);
+    right_edge -= pad;
     // Launch quantize: a segmented control, because it is changed mid-rehearsal.
     let quantize = model.project().session.quantize;
     let kinds = [
@@ -1802,7 +1851,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         LaunchQuantize::Phrase,
     ];
     let labels: Vec<&str> = kinds.iter().map(|kind| quantize_label(*kind)).collect();
-    let segment = 4.0 * 48.0;
+    let segment = 4.0 * 46.0;
     let quantize_rect = button(right_edge - segment, segment);
     let wide = rect.width() >= 760.0;
     if wide {
@@ -1855,7 +1904,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             } else if midi_resp.hovered() {
                 theme::HOVER
             } else {
-                theme::RAISED
+                theme::BG
             },
         );
         ui.painter().text(
@@ -1866,7 +1915,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             if state.midi_learn_mode {
                 theme::ON_ACCENT
             } else {
-                theme::TEXT
+                theme::DIM
             },
         );
         if midi_resp.clicked() {
@@ -2031,23 +2080,16 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             is_local,
         } => {
             if message.width() > 40.0 {
-                let pill_bg = if warn {
-                    theme::AMBER_DIM
-                } else {
-                    theme::ACCENT_DIM
-                };
-                let pill_stroke = if warn { theme::AMBER } else { theme::ACCENT };
-                ui.painter().rect_filled(message, theme::RADIUS, pill_bg);
-                ui.painter().rect_stroke(
-                    message,
-                    theme::RADIUS,
-                    egui::Stroke::new(1.0, pill_stroke),
-                    egui::StrokeKind::Inside,
+                ui.painter().rect_filled(message, theme::RADIUS, theme::PANEL);
+                ui.painter().circle_filled(
+                    egui::pos2(message.left() + 10.0, message.center().y),
+                    3.0,
+                    if warn { theme::AMBER } else { theme::ACCENT },
                 );
                 let dismiss_w = 20.0;
                 let text_rect = Rect::from_min_max(
-                    egui::pos2(message.left() + 8.0, message.top()),
-                    egui::pos2((message.right() - dismiss_w - 2.0).max(message.left() + 8.0), message.bottom()),
+                    egui::pos2(message.left() + 20.0, message.top()),
+                    egui::pos2((message.right() - dismiss_w - 2.0).max(message.left() + 20.0), message.bottom()),
                 );
                 widgets::clipped_text(
                     ui.painter(),
@@ -2096,10 +2138,19 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                 Align2::LEFT_CENTER,
                 hint,
                 theme::small(),
-                theme::DIM,
+                theme::FAINT,
             );
         }
     }
+}
+
+/// A panel's switch in the status bar: lighter while its panel is open.
+fn panel_toggle(ui: &mut egui::Ui, rect: Rect, id: &str, label: &str, on: bool) -> egui::Response {
+    if on {
+        ui.painter().rect_filled(rect, theme::RADIUS, theme::RAISED);
+    }
+    let ink = if on { theme::TEXT } else { theme::FAINT };
+    widgets::ghost_button(ui, rect, id, label, ink, false)
 }
 
 /// Subtle visual grip pills along resizable panel edges so users immediately notice panels can be
@@ -2122,7 +2173,7 @@ fn draw_resize_grips(ui: &mut egui::Ui, rects: [Option<Rect>; 3]) {
         let color = if hot {
             theme::ACCENT
         } else {
-            theme::alpha(theme::DIM, 0.35)
+            theme::alpha(theme::DIM, 0.22)
         };
         let size = if vertical {
             egui::vec2(2.5, 28.0)

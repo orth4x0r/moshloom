@@ -323,7 +323,13 @@ fn copy_rows(
         // SAFETY: `scanline0` points to visual row 0 and each subsequent row sits at `y * pitch`
         // bytes (negative when bottom-up in memory), with at least `row` readable bytes per row.
         let src_row = unsafe { std::slice::from_raw_parts(scanline0.offset(y as isize * pitch), row) };
-        dst[y * row..(y + 1) * row].copy_from_slice(src_row);
+        let dst_row = &mut dst[y * row..(y + 1) * row];
+        dst_row.copy_from_slice(src_row);
+        // Media Foundation's `MFVideoFormat_RGB32` delivers BGRX where byte 3 may be 0; force
+        // opaque alpha so `overlay_video.wgsl` can preserve real alpha on PNG/WebP images.
+        for px in dst_row.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
     }
 }
 

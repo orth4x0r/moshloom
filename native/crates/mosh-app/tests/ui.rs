@@ -1291,11 +1291,15 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 13] = [
+    let shots: [Shot; 16] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-reactive", (1280.0, 800.0), View::Session, true, true, false),
+        // A 2560x1600 laptop at 175%, as a first-time user has it: strip, songs, a tunnel clip.
+        ("session-1474-first-songs", (1474.0, 872.0), View::Session, true, true, false),
+        ("session-1280-fx-low", (1280.0, 560.0), View::Session, true, true, false),
         ("session-1280-songs", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-big-preview", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
@@ -1326,6 +1330,16 @@ fn screenshots() {
         }
         if name.ends_with("-layer") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Layer;
+        }
+        harness.state.show_reactive_ranges = name.ends_with("-reactive");
+        if name.contains("-fx-") {
+            harness.state.browser_tab = mosh_app::editor::ui::BrowserTab::Fx;
+        }
+        if name.contains("-first-") {
+            harness.state.show_quickstart = true;
+            let clip = model.project().session.scenes[0].cells[0];
+            model.apply(Command::SelectClip(clip)).expect("the tunnel clip");
+            model.apply(Command::SelectScene(0)).expect("its scene");
         }
         if name.ends_with("-big-preview") {
             harness.state.preview_expanded = true;
@@ -2010,5 +2024,193 @@ fn all_15_fx_chips_and_inspector_modes_build_cleanly() {
     }
 }
 
+#[test]
+fn stage_preview_drag_moves_and_resets_clip_transform() {
+    let mut model = demo_project();
+    let clip_id = model.selected().expect("selected clip");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.idle(&model);
 
+    let mon = harness.state.panel_rects[2].expect("monitor rect");
+    let inner_w = mon.width() - 20.0;
+    let vp_h = (inner_w * 9.0 / 16.0).round();
+    let vp = Rect::from_min_size(
+        Pos2::new(mon.left() + 10.0, mon.top() + 32.0),
+        Vec2::new(inner_w, vp_h),
+    );
+    let center = vp.center();
 
+    // Hovering inside preview stays quiet.
+    let hover = harness.pointer(&model, center, None);
+    assert!(hover.commands.is_empty(), "hovering preview must emit no commands");
+
+    // Drag center right +42px and down +24px -> updates ClipTransform x/y.
+    let down = harness.pointer(&model, center, Some(true));
+    model.apply_all(down.commands);
+    let moved = harness.pointer(&model, Pos2::new(center.x + 42.0, center.y + 24.0), None);
+    assert!(
+        moved
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::SetClipTransform { clip, .. } if *clip == clip_id)),
+        "dragging in Stage Preview must emit SetClipTransform: {:?}",
+        moved.commands
+    );
+    model.apply_all(moved.commands);
+    let up = harness.pointer(&model, Pos2::new(center.x + 42.0, center.y + 24.0), Some(false));
+    model.apply_all(up.commands);
+
+    let xf = model.clip(clip_id).expect("clip").transform;
+    assert!(xf.x > 0.1 && xf.y > 0.1, "expected positive move, got {xf:?}");
+
+    // Render with the non-identity transform (shows Reset pill), then click Reset pill.
+    harness.idle(&model);
+    let reset_center = Pos2::new(vp.left() + 26.0, vp.bottom() - 16.0);
+    let p_down = harness.pointer(&model, reset_center, Some(true));
+    model.apply_all(p_down.commands);
+    let p_up = harness.pointer(&model, reset_center, Some(false));
+    model.apply_all(p_up.commands);
+    assert!(
+        model.clip(clip_id).expect("clip").transform.is_identity(),
+        "clicking Reset pill must restore identity transform"
+    );
+}
+
+/// The panels used to grow by themselves: content a few pixels larger than its panel became the
+/// panel's next size, every frame, until it hit the ceiling, and that was then saved. Whatever is
+/// open in them, a panel is the size it was given until someone drags its border.
+#[test]
+fn panels_never_resize_themselves() {
+    use mosh_app::editor::ui::{BrowserTab, DetailPage, DetailTab, panels_to_remember};
+
+    let mut model = demo_project();
+    let fluid = model.selected().expect("a clip with eight parameters");
+    let tunnel = model.project().session.scenes[0].cells[0].expect("a four-parameter clip");
+    let song = |frame: usize| mosh_app::song::SongState {
+        current: Some("balas como lineas v1 mix, a title too long for the card".to_string()),
+        playing: true,
+        position_s: 13.0 + frame as f64 / 60.0,
+        duration_s: 255.0,
+        asd_bpm: Some(123.0),
+        queue: (0..12).map(|i| format!("Queued song {i} with quite a long name")).collect(),
+        ..Default::default()
+    };
+    let sizes = |h: &Harness| -> [f32; 3] {
+        let [browser, detail, monitor] = h.state.panel_rects;
+        [
+            browser.expect("browser").width(),
+            detail.expect("detail").height(),
+            monitor.map_or(0.0, |rect| rect.width()),
+        ]
+    };
+    let mut cases = 0;
+    for size in [(833.0, 827.0), (1280.0, 800.0), (1474.0, 872.0), (1920.0, 1080.0)] {
+        for view in [View::Session, View::Arrangement] {
+            model.apply(Command::SelectView(view)).expect("view");
+            let mut harness = Harness::new(size);
+            harness.idle(&model);
+            let start = sizes(&harness);
+            let mut check = |harness: &mut Harness, what: &str, frames: usize, model: &mut EditorModel| {
+                cases += 1;
+                for frame in 0..frames {
+                    model.set_status(busy_status(model, 16.0 + frame as f64 * 0.04));
+                    harness.state.song = song(frame);
+                    harness.idle(model);
+                    harness.deliver_thumbs();
+                    harness.state.saved_panels = panels_to_remember(&harness.state);
+                }
+                let now = sizes(harness);
+                for i in 0..3 {
+                    assert!(
+                        (now[i] - start[i]).abs() <= 0.5,
+                        "{size:?} {view:?} {what}: panel {i} went from {} to {}",
+                        start[i],
+                        now[i]
+                    );
+                }
+            };
+            for tab in [
+                BrowserTab::Songs,
+                BrowserTab::Visuals,
+                BrowserTab::Fx,
+                BrowserTab::Presets,
+                BrowserTab::Show,
+            ] {
+                harness.state.browser_tab = tab;
+                check(&mut harness, &format!("{tab:?}"), 40, &mut model);
+            }
+            harness.state.browser_tab = BrowserTab::Songs;
+            for clip in [fluid, tunnel] {
+                model.apply(Command::SelectClip(Some(clip))).expect("select");
+                for (tab, reactive) in [
+                    (DetailTab::Clip, false),
+                    (DetailTab::Clip, true),
+                    (DetailTab::Layer, false),
+                    (DetailTab::Master, false),
+                ] {
+                    for page in [DetailPage::Parameters, DetailPage::Effects] {
+                        harness.state.detail_tab = tab;
+                        harness.state.detail_page = page;
+                        harness.state.show_reactive_ranges = reactive;
+                        check(
+                            &mut harness,
+                            &format!("{tab:?} {page:?} reactive={reactive}"),
+                            30,
+                            &mut model,
+                        );
+                    }
+                }
+            }
+            harness.state.monitor_audio_open = true;
+            check(&mut harness, "audio spectrum open", 40, &mut model);
+
+            // The wide preview and Perform mode are temporary: back out of them and the dock is
+            // the width it was, and that is the width which was remembered.
+            for _ in 0..10 {
+                harness.state.preview_expanded = true;
+                harness.idle(&model);
+                harness.state.saved_panels = panels_to_remember(&harness.state);
+                harness.state.preview_expanded = false;
+                harness.state.perform_mode = true;
+                harness.idle(&model);
+                harness.state.saved_panels = panels_to_remember(&harness.state);
+                harness.state.perform_mode = false;
+            }
+            check(&mut harness, "after Wide and Perform", 10, &mut model);
+
+            // A restart: the remembered sizes open the same panels.
+            let saved = harness.state.saved_panels;
+            for _ in 0..5 {
+                harness = Harness::new(size);
+                harness.state.saved_panels = saved.map(ui::restored_panels);
+                check(&mut harness, "after a restart", 6, &mut model);
+                assert_eq!(harness.state.saved_panels, saved, "{size:?} {view:?}");
+            }
+        }
+    }
+    println!("{cases} panel cases, no drift over 0.5 px");
+
+    // However low the window and tall the detail panel, the Session keeps a header, a row of
+    // clips and its footer above it: the two never share a pixel.
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    for height in (470..=1100).step_by(30) {
+        for quickstart in [false, true] {
+            let mut harness = Harness::new((1280.0, height as f32));
+            harness.state.saved_panels = Some([212, 440, 268]);
+            harness.state.show_quickstart = quickstart;
+            harness.idle(&model);
+            harness.idle(&model);
+            let strip = if quickstart { theme::QUICKSTART } else { 0.0 };
+            let top = theme::MENU_BAR + theme::TOP_BAR + strip;
+            let detail = harness.state.panel_rects[1].expect("detail");
+            let left = detail.top() - top;
+            assert!(left >= 180.0, "{height}: {left} px left for the Session");
+            assert!((detail.bottom() - (height as f32 - theme::ROW)).abs() <= 1.0, "{detail:?}");
+        }
+    }
+
+    // What the runaway panels left in `windows.txt` is not restored.
+    assert_eq!(ui::restored_panels([420, 560, 781]), ui::default_panels());
+    assert_eq!(ui::restored_panels([300, 293, 360]), [300, 293, 360]);
+}

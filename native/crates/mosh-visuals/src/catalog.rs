@@ -21,7 +21,7 @@ const LAYER_VISUALIZERS: [(&str, &str, [&str; 8]); 4] = [
     ("particles", "Particles", NONE),
     ("camera", "Camera", NONE),
     ("text", "Text", NONE),
-    ("overlay", "Video", NONE),
+    ("overlay", "Video / Image", NONE),
 ];
 
 /// The browser group for web scenes whose look is retro or literal (a synthwave grid, terminal

@@ -21,11 +21,13 @@
 //
 // with `src = vec4(texel.rgb, texel.a) * opacity * mask_luma`.
 //
-// Uniform layout (`MASKED_UNIFORM_SIZE` = 272 bytes in compositor.rs):
-//   0:  count (u32), 4: flags (u32, see below), 8: pad, 12: pad
-//   16: eight `vec4<f32>` per layer: (opacity, mode, luma threshold, flip V flag)
-//       mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
-//  144: eight `vec4<f32>` per layer: (mask input slot, -1 when the layer has no mask)
+// Uniform layout (`MASKED_UNIFORM_SIZE` = 528 bytes in compositor.rs):
+//   0:   count (u32), 4: flags (u32, see below), 8: aspect (f32), 12: pad
+//   16:  eight `vec4<f32>` per layer: (opacity, mode, luma threshold, flip V flag)
+//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
+//  144:  eight `vec4<f32>` per layer: (mask input slot, -1 when the layer has no mask)
+//  272:  eight `vec4<f32>` per layer: (x, y, scale, rotation_rad)
+//  400:  eight `vec4<f32>` per mask:  (x, y, scale, rotation_rad)
 //
 // `flags` bit 0 = a base image is bound; bit 1 = sample at `1 - uv.y`, which a pass that writes an
 // intermediate sets: the crate's `fullscreen.vert` uv is V-mirrored relative to
@@ -44,10 +46,12 @@
 struct Stack {
     count: u32,
     flags: u32,
-    pad0: u32,
+    aspect: f32,
     pad1: u32,
     layers: array<vec4<f32>, 8>,
     masks: array<vec4<f32>, 8>,
+    xforms: array<vec4<f32>, 8>,
+    mask_xforms: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> stack: Stack;
@@ -127,6 +131,27 @@ fn luma(texel: vec4<f32>) -> f32 {
     return dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+fn transform_uv(uv: vec2<f32>, aspect: f32, xf: vec4<f32>) -> vec3<f32> {
+    if (abs(xf.x) < 1e-5 && abs(xf.y) < 1e-5 && abs(xf.z - 1.0) < 1e-5 && abs(xf.w) < 1e-5) {
+        return vec3<f32>(uv, 1.0);
+    }
+    let scale = max(xf.z, 0.05);
+    let safe_aspect = max(aspect, 0.01);
+    let dx = (uv.x - 0.5) - xf.x;
+    let dy = (0.5 - uv.y) - xf.y;
+    let ax = dx * safe_aspect;
+    let ay = dy;
+    let c = cos(xf.w);
+    let s = sin(xf.w);
+    let ux = ax * c + ay * s;
+    let uy = -ax * s + ay * c;
+    let px = (ux / safe_aspect) / scale;
+    let py = uy / scale;
+    let src_uv = vec2<f32>(px + 0.5, 0.5 - py);
+    let in_b = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
+    return vec3<f32>(clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)), select(0.0, 1.0, in_b));
+}
+
 @fragment
 fn fs_main(@location(0) uv_in: vec2<f32>) -> @location(0) vec4<f32> {
     var uv = uv_in;
@@ -140,65 +165,81 @@ fn fs_main(@location(0) uv_in: vec2<f32>) -> @location(0) vec4<f32> {
     if (stack.count > 0u) {
         var mask = 1.0;
         if (stack.masks[0].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask0, mask_sampler0, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[0]);
+            mask = luma(textureSampleLevel(mask0, mask_sampler0, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer0, sampler0, flip(uv, stack.layers[0]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[0]), stack.aspect, stack.xforms[0]);
+        acc = take(acc, textureSampleLevel(layer0, sampler0, tl.xy, 0.0) * tl.z,
                    stack.layers[0], mask);
     }
     if (stack.count > 1u) {
         var mask = 1.0;
         if (stack.masks[1].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask1, mask_sampler1, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[1]);
+            mask = luma(textureSampleLevel(mask1, mask_sampler1, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer1, sampler1, flip(uv, stack.layers[1]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[1]), stack.aspect, stack.xforms[1]);
+        acc = take(acc, textureSampleLevel(layer1, sampler1, tl.xy, 0.0) * tl.z,
                    stack.layers[1], mask);
     }
     if (stack.count > 2u) {
         var mask = 1.0;
         if (stack.masks[2].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask2, mask_sampler2, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[2]);
+            mask = luma(textureSampleLevel(mask2, mask_sampler2, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer2, sampler2, flip(uv, stack.layers[2]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[2]), stack.aspect, stack.xforms[2]);
+        acc = take(acc, textureSampleLevel(layer2, sampler2, tl.xy, 0.0) * tl.z,
                    stack.layers[2], mask);
     }
     if (stack.count > 3u) {
         var mask = 1.0;
         if (stack.masks[3].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask3, mask_sampler3, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[3]);
+            mask = luma(textureSampleLevel(mask3, mask_sampler3, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer3, sampler3, flip(uv, stack.layers[3]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[3]), stack.aspect, stack.xforms[3]);
+        acc = take(acc, textureSampleLevel(layer3, sampler3, tl.xy, 0.0) * tl.z,
                    stack.layers[3], mask);
     }
     if (stack.count > 4u) {
         var mask = 1.0;
         if (stack.masks[4].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask4, mask_sampler4, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[4]);
+            mask = luma(textureSampleLevel(mask4, mask_sampler4, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer4, sampler4, flip(uv, stack.layers[4]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[4]), stack.aspect, stack.xforms[4]);
+        acc = take(acc, textureSampleLevel(layer4, sampler4, tl.xy, 0.0) * tl.z,
                    stack.layers[4], mask);
     }
     if (stack.count > 5u) {
         var mask = 1.0;
         if (stack.masks[5].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask5, mask_sampler5, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[5]);
+            mask = luma(textureSampleLevel(mask5, mask_sampler5, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer5, sampler5, flip(uv, stack.layers[5]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[5]), stack.aspect, stack.xforms[5]);
+        acc = take(acc, textureSampleLevel(layer5, sampler5, tl.xy, 0.0) * tl.z,
                    stack.layers[5], mask);
     }
     if (stack.count > 6u) {
         var mask = 1.0;
         if (stack.masks[6].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask6, mask_sampler6, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[6]);
+            mask = luma(textureSampleLevel(mask6, mask_sampler6, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer6, sampler6, flip(uv, stack.layers[6]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[6]), stack.aspect, stack.xforms[6]);
+        acc = take(acc, textureSampleLevel(layer6, sampler6, tl.xy, 0.0) * tl.z,
                    stack.layers[6], mask);
     }
     if (stack.count > 7u) {
         var mask = 1.0;
         if (stack.masks[7].x >= 0.0) {
-            mask = luma(textureSampleLevel(mask7, mask_sampler7, uv, 0.0));
+            let tm = transform_uv(uv, stack.aspect, stack.mask_xforms[7]);
+            mask = luma(textureSampleLevel(mask7, mask_sampler7, tm.xy, 0.0) * tm.z);
         }
-        acc = take(acc, textureSampleLevel(layer7, sampler7, flip(uv, stack.layers[7]), 0.0),
+        let tl = transform_uv(flip(uv, stack.layers[7]), stack.aspect, stack.xforms[7]);
+        acc = take(acc, textureSampleLevel(layer7, sampler7, tl.xy, 0.0) * tl.z,
                    stack.layers[7], mask);
     }
     return acc;

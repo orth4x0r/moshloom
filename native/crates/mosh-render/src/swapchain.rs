@@ -11,7 +11,6 @@
 //! `PresentResult { surface_lost }` and the app moves or hides the window.
 
 use ash::vk;
-use mosh_core::show::BlendMode;
 use raw_window_handle::RawWindowHandle;
 
 use crate::compositor::Compositor;
@@ -452,7 +451,7 @@ impl Stage {
         preview_source: Option<&LayerTarget>,
     ) -> PresentResult {
         let gpu = recorder.gpu();
-        let layers: Vec<(&LayerTarget, BlendMode, f32)> = recorder.layers().to_vec();
+        let layers = recorder.stack_inputs();
         let ticket = recorder.submit();
         self.timings = gpu.wait_frame(ticket);
 
@@ -721,7 +720,7 @@ impl Stage {
     fn present_image(
         &mut self,
         image_index: u32,
-        layers: &[(&LayerTarget, BlendMode, f32)],
+        layers: &[crate::compositor::StackInput<'_>],
         capture: Option<(&LayerTarget, u64)>,
         preview_source: Option<&LayerTarget>,
     ) -> Result<(), RenderError> {
@@ -768,7 +767,7 @@ impl Stage {
         // The composite pass writes the swapchain image directly, cleared to black first.
         let composited = match self.compositor.as_ref() {
             Some(compositor) => compositor
-                .record_into(self.cmd, layers, view, extent)
+                .record_stack_into(self.cmd, layers, view, extent)
                 .inspect_err(|error| self.last_error = Some(error.to_string()))
                 .is_ok(),
             None => false,

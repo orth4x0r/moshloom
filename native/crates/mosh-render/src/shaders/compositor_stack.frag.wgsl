@@ -19,10 +19,11 @@
 //
 // `src` is the layer's texel times its opacity, exactly what the old fragment shader returned.
 //
-// Uniform layout (`COMPOSITOR_STACK_UNIFORM_SIZE` = 144 bytes):
-//   0:  count (u32), 4: pad, 8: pad, 12: pad
-//   16: eight `vec4<f32>`: (opacity, mode, luma threshold, flip V flag)
-//       mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
+// Uniform layout (`COMPOSITOR_STACK_UNIFORM_SIZE` = 272 bytes):
+//   0:   count (u32), 4: aspect (f32), 8: pad, 12: pad
+//   16:  eight `vec4<f32>` layers: (opacity, mode, luma threshold, flip V flag)
+//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
+//   144: eight `vec4<f32>` xforms: (x, y, scale, rotation_rad)
 //
 // Bindings follow `mosh-render`'s fixed fullscreen layout: uniform at 0, then (image, sampler)
 // pairs. Eight inputs is the show's ceiling (three visualizer layers plus an overlay); the
@@ -30,10 +31,11 @@
 
 struct Stack {
     count: u32,
-    pad0: u32,
+    aspect: f32,
     pad1: u32,
     pad2: u32,
     layers: array<vec4<f32>, 8>,
+    xforms: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> stack: Stack;
@@ -91,32 +93,61 @@ fn flip(uv: vec2<f32>, params: vec4<f32>) -> vec2<f32> {
     return uv;
 }
 
+fn transform_uv(uv: vec2<f32>, aspect: f32, xf: vec4<f32>) -> vec3<f32> {
+    if (abs(xf.x) < 1e-5 && abs(xf.y) < 1e-5 && abs(xf.z - 1.0) < 1e-5 && abs(xf.w) < 1e-5) {
+        return vec3<f32>(uv, 1.0);
+    }
+    let scale = max(xf.z, 0.05);
+    let safe_aspect = max(aspect, 0.01);
+    let dx = (uv.x - 0.5) - xf.x;
+    let dy = (0.5 - uv.y) - xf.y;
+    let ax = dx * safe_aspect;
+    let ay = dy;
+    let c = cos(xf.w);
+    let s = sin(xf.w);
+    let ux = ax * c + ay * s;
+    let uy = -ax * s + ay * c;
+    let px = (ux / safe_aspect) / scale;
+    let py = uy / scale;
+    let src_uv = vec2<f32>(px + 0.5, 0.5 - py);
+    let in_b = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
+    return vec3<f32>(clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)), select(0.0, 1.0, in_b));
+}
+
 @fragment
 fn fs_main(@location(0) uv_in: vec2<f32>) -> @location(0) vec4<f32> {
     var acc = vec4<f32>(0.0);
     if (stack.count > 0u) {
-        acc = take(acc, textureSampleLevel(layer0, sampler0, flip(uv_in, stack.layers[0]), 0.0), stack.layers[0]);
+        let t0 = transform_uv(flip(uv_in, stack.layers[0]), stack.aspect, stack.xforms[0]);
+        acc = take(acc, textureSampleLevel(layer0, sampler0, t0.xy, 0.0) * t0.z, stack.layers[0]);
     }
     if (stack.count > 1u) {
-        acc = take(acc, textureSampleLevel(layer1, sampler1, flip(uv_in, stack.layers[1]), 0.0), stack.layers[1]);
+        let t1 = transform_uv(flip(uv_in, stack.layers[1]), stack.aspect, stack.xforms[1]);
+        acc = take(acc, textureSampleLevel(layer1, sampler1, t1.xy, 0.0) * t1.z, stack.layers[1]);
     }
     if (stack.count > 2u) {
-        acc = take(acc, textureSampleLevel(layer2, sampler2, flip(uv_in, stack.layers[2]), 0.0), stack.layers[2]);
+        let t2 = transform_uv(flip(uv_in, stack.layers[2]), stack.aspect, stack.xforms[2]);
+        acc = take(acc, textureSampleLevel(layer2, sampler2, t2.xy, 0.0) * t2.z, stack.layers[2]);
     }
     if (stack.count > 3u) {
-        acc = take(acc, textureSampleLevel(layer3, sampler3, flip(uv_in, stack.layers[3]), 0.0), stack.layers[3]);
+        let t3 = transform_uv(flip(uv_in, stack.layers[3]), stack.aspect, stack.xforms[3]);
+        acc = take(acc, textureSampleLevel(layer3, sampler3, t3.xy, 0.0) * t3.z, stack.layers[3]);
     }
     if (stack.count > 4u) {
-        acc = take(acc, textureSampleLevel(layer4, sampler4, flip(uv_in, stack.layers[4]), 0.0), stack.layers[4]);
+        let t4 = transform_uv(flip(uv_in, stack.layers[4]), stack.aspect, stack.xforms[4]);
+        acc = take(acc, textureSampleLevel(layer4, sampler4, t4.xy, 0.0) * t4.z, stack.layers[4]);
     }
     if (stack.count > 5u) {
-        acc = take(acc, textureSampleLevel(layer5, sampler5, flip(uv_in, stack.layers[5]), 0.0), stack.layers[5]);
+        let t5 = transform_uv(flip(uv_in, stack.layers[5]), stack.aspect, stack.xforms[5]);
+        acc = take(acc, textureSampleLevel(layer5, sampler5, t5.xy, 0.0) * t5.z, stack.layers[5]);
     }
     if (stack.count > 6u) {
-        acc = take(acc, textureSampleLevel(layer6, sampler6, flip(uv_in, stack.layers[6]), 0.0), stack.layers[6]);
+        let t6 = transform_uv(flip(uv_in, stack.layers[6]), stack.aspect, stack.xforms[6]);
+        acc = take(acc, textureSampleLevel(layer6, sampler6, t6.xy, 0.0) * t6.z, stack.layers[6]);
     }
     if (stack.count > 7u) {
-        acc = take(acc, textureSampleLevel(layer7, sampler7, flip(uv_in, stack.layers[7]), 0.0), stack.layers[7]);
+        let t7 = transform_uv(flip(uv_in, stack.layers[7]), stack.aspect, stack.xforms[7]);
+        acc = take(acc, textureSampleLevel(layer7, sampler7, t7.xy, 0.0) * t7.z, stack.layers[7]);
     }
     return acc;
 }
