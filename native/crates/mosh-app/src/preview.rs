@@ -34,8 +34,8 @@ pub const PREVIEW_WIDTH: u32 = 640;
 /// Compact preview width used when the Output Monitor dock is narrow (<= 400 px): 384x216 stays
 /// sharp on high-DPI displays while cutting readback & OpenGL upload bandwidth by ~2.8x.
 pub const PREVIEW_WIDTH_COMPACT: u32 = 384;
-/// The preview's refresh rate: matches the control window's 30 fps ceiling.
-pub const PREVIEW_FPS: u32 = 30;
+/// The preview's refresh rate: matches a standard 60 Hz control window without blocking stage present.
+pub const PREVIEW_FPS: u32 = 60;
 /// A thumbnail's size: 16:9, as large as the detail panel draws it on a high-DPI display.
 pub const THUMB_SIZE: (u32, u32) = (128, 72);
 /// Stage frames after the renderer is built in which no thumbnail is drawn: the first frames
@@ -292,9 +292,9 @@ mod tests {
         assert_eq!(preview_size((8, 8), PREVIEW_WIDTH), (16, 16));
         // A portrait stage does not make a tower: at most twice as tall as wide.
         assert_eq!(preview_size((1080, 3840), PREVIEW_WIDTH), (640, 1280));
-        // 640 x 360 RGBA at 30 fps.
+        // 640 x 360 RGBA at 60 fps.
         let (width, height) = preview_size((1920, 1080), PREVIEW_WIDTH);
-        assert_eq!(width * height * 4 * PREVIEW_FPS, 27_648_000);
+        assert_eq!(width * height * 4 * PREVIEW_FPS, 55_296_000);
     }
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
                 taken += 1;
             }
         }
-        assert!((58..=61).contains(&taken), "{taken} previews in 2 s");
+        assert!((118..=120).contains(&taken), "{taken} previews in 2 s");
     }
 
     #[test]

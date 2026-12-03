@@ -1057,4 +1057,58 @@ fn param_mod_move_effect_midi_bindings_and_import_media() {
     assert_eq!(imported.video.as_deref(), Some("C:/media/loop.mp4"));
 }
 
+#[test]
+fn set_transform_react_sanitizes_coalesces_undo_and_saves_in_presets() {
+    use mosh_core::{AudioModSource, TransformMotionMode, TransformReact};
+
+    let mut model = EditorModel::new(default_project());
+    let clip_id = model.selected().expect("selected clip");
+    assert!(model.clip(clip_id).unwrap().transform_react.is_inactive());
+
+    model
+        .apply(Command::SetTransformReact {
+            clip: clip_id,
+            react: TransformReact {
+                source: AudioModSource::Beat,
+                mode: TransformMotionMode::Wiggle,
+                move_x: 3.0,
+                move_y: f32::NAN,
+                scale: -2.0,
+                rotation: 0.75,
+                variability: 4.0,
+                smooth: -1.0,
+            },
+        })
+        .expect("react 1");
+    let react = TransformReact {
+        source: AudioModSource::Low,
+        mode: TransformMotionMode::Wiggle,
+        move_x: 0.4,
+        move_y: -0.25,
+        scale: 0.3,
+        rotation: 0.5,
+        variability: 0.85,
+        smooth: 0.6,
+    };
+    model
+        .apply(Command::SetTransformReact {
+            clip: clip_id,
+            react,
+        })
+        .expect("react 2");
+    assert_eq!(model.clip(clip_id).unwrap().transform_react, react);
+
+    model
+        .apply(Command::SavePreset {
+            name: "wiggle look".to_string(),
+        })
+        .expect("save preset");
+    let preset_idx = model.project().presets.len() - 1;
+    assert_eq!(model.project().presets[preset_idx].transform_react, react);
+
+    model.apply(Command::Undo).expect("undo preset");
+    model.apply(Command::Undo).expect("undo coalesced react");
+    assert!(model.clip(clip_id).unwrap().transform_react.is_inactive());
+}
+
 

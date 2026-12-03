@@ -1618,6 +1618,7 @@ pub fn default_project() -> Project {
                 react_to_events: true,
                 video: None,
                 transform: mosh_core::ClipTransform::default(),
+                transform_react: mosh_core::TransformReact::default(),
             });
             cells.push(Some(id));
         }
@@ -1721,6 +1722,7 @@ pub fn simple_clip(id: u32, visualizer: &str) -> Clip {
         react_to_events: false,
         video: None,
         transform: mosh_core::ClipTransform::default(),
+        transform_react: mosh_core::TransformReact::default(),
     }
 }
 

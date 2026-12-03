@@ -1,7 +1,11 @@
 //! The bottom inspector: context-tabbed across `Clip`, `Layer`, and `Master`.
 //!
+//! The Clip tab has two faces, switched in the strip beside the tabs: **Look** (what the clip
+//! draws: controls, device chain, how it comes in) and **Motion** (where it sits on the stage and
+//! how the beat moves it). A window wide enough for both shows both and has no switch.
+//!
 //! ```text
-//! [ Clip | Layer 1 | Master ]                               level [1][2][3][4]  beat pulse ====
+//! [ Clip | Layer 1 | Master ] [ Look | Motion ]             level [1][2][3][4]  beat pulse ====
 //! +-------------------+-----------------------------+--------------------+--------------------+
 //! | CLIP              | PARAMETERS (range brackets) | DEVICE CHAIN (FX)  | TRANSITION / FOLLOW|
 //! | picture, name     | speed    [==|===]  lo  hi   | + chips            | kind, beats        |
@@ -16,6 +20,7 @@
 
 mod layer;
 mod master;
+mod motion;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::{
@@ -37,12 +42,14 @@ pub const HEIGHT: f32 = 268.0;
 const CLIP_COLUMN: f32 = 220.0;
 const EFFECT_COLUMN: f32 = 256.0;
 const LAST_COLUMN: f32 = 220.0;
+/// Position and beat motion in two columns beside the Look columns, on the widest windows.
+const MOTION_INLINE: f32 = 484.0;
 /// The parameters column never gets narrower than this; the panel scrolls sideways instead.
 const PARAMS_MIN: f32 = 320.0;
 /// A row of controls in this panel.
-const ROW: f32 = 22.0;
+pub(super) const ROW: f32 = 22.0;
 /// The gap between columns.
-const GAP: f32 = 12.0;
+pub(super) const GAP: f32 = 12.0;
 /// Height of the top context strip (`Clip | Layer | Master` + intensity level controls).
 const STRIP_H: f32 = 22.0;
 
@@ -55,6 +62,8 @@ pub enum DetailPage {
     Parameters,
     /// Effects, transition and follow action.
     Effects,
+    /// Where the clip sits on the stage, and how the beat moves it.
+    Motion,
 }
 
 /// How the detail panel divides a given width.
@@ -67,18 +76,38 @@ pub struct DetailPlan {
     pub params: f32,
     pub effects: f32,
     pub last: f32,
+    /// Room for the Motion controls beside everything else (the widest windows), or 0: then
+    /// Motion is a page of its own.
+    pub motion: f32,
 }
 
 impl DetailPlan {
     /// The width the columns that are shown together add up to, gaps included.
     pub fn used(&self, page: DetailPage) -> f32 {
-        if !self.paged {
-            return self.clip + self.params + self.effects + self.last + GAP * 3.0;
+        let look = self.clip + self.params + self.effects + self.last + GAP * 3.0;
+        if self.motion > 0.0 {
+            return look + GAP + self.motion;
         }
-        match page {
-            DetailPage::Parameters => self.clip + GAP + self.params,
-            DetailPage::Effects => self.clip + GAP + self.effects + GAP + self.last,
+        match (self.paged, page) {
+            // Look is all four columns; the Motion page takes the same room beside the clip column.
+            (false, _) => look,
+            (true, DetailPage::Parameters | DetailPage::Motion) => self.clip + GAP + self.params,
+            (true, DetailPage::Effects) => self.clip + GAP + self.effects + GAP + self.last,
         }
+    }
+
+    /// The width beside the clip column that the Motion page lays its controls out in.
+    pub fn motion_page(&self) -> f32 {
+        if self.paged {
+            self.params
+        } else {
+            self.params + self.effects + self.last + GAP * 2.0
+        }
+    }
+
+    /// Look and Motion are both on screen: there is nothing to switch between.
+    pub fn motion_inline(&self) -> bool {
+        self.motion > 0.0
     }
 }
 
@@ -90,12 +119,19 @@ impl DetailPlan {
 pub fn detail_plan(width: f32) -> DetailPlan {
     let all = CLIP_COLUMN + PARAMS_MIN + EFFECT_COLUMN + LAST_COLUMN + GAP * 3.0;
     if width >= all {
+        let motion = if width >= all + GAP + MOTION_INLINE {
+            MOTION_INLINE
+        } else {
+            0.0
+        };
+        let spare = width - all - if motion > 0.0 { GAP + motion } else { 0.0 };
         return DetailPlan {
             paged: false,
             clip: CLIP_COLUMN,
-            params: PARAMS_MIN + (width - all),
+            params: PARAMS_MIN + spare,
             effects: EFFECT_COLUMN,
             last: LAST_COLUMN,
+            motion,
         };
     }
     let clip = 180.0;
@@ -107,6 +143,7 @@ pub fn detail_plan(width: f32) -> DetailPlan {
         params: right,
         effects: (right - GAP - last).max(176.0),
         last,
+        motion: 0.0,
     }
 }
 
@@ -136,8 +173,9 @@ pub(super) const LAYER_KINDS: [(LayerKind, &str); 4] = [
     (LayerKind::Mask, "Mask"),
 ];
 
-pub(super) const LAYER_BLENDS: [(BlendMode, &str); 5] = [
+pub(super) const LAYER_BLENDS: [(BlendMode, &str); 6] = [
     (BlendMode::Normal, "Normal"),
+    (BlendMode::Replace, "Replace"),
     (BlendMode::Add, "Add"),
     (BlendMode::Screen, "Screen"),
     (BlendMode::Multiply, "Multiply"),
@@ -181,9 +219,8 @@ fn context_strip(
     );
 
     // Left: context tabs.
-    let compact = width < 640.0;
     let layer_label = format!("Layer {}", state.selected_layer + 1);
-    let tabs_w = (if compact { 184.0_f32 } else { 216.0 }).min(width);
+    let tabs_w = strip_layout(width).tabs_w;
     let tabs_rect = Rect::from_min_size(strip_rect.min, Vec2::new(tabs_w, STRIP_H));
     let tabs = [DetailTab::Clip, DetailTab::Layer, DetailTab::Master];
     if let Some(index) = widgets::segmented(
@@ -201,16 +238,64 @@ fn context_strip(
         state.detail_tab = tabs[index];
     }
 
-    // Middle/Right: Ranges & Modulation visibility toggle + level/pulse controls.
-    let gap = if compact { 8.0 } else { 10.0 };
-    let reactive_w = if compact { 124.0 } else { 136.0 };
-    let spare = width - tabs_w - gap;
+    // Beside the tabs: which face of the clip (Look / Motion), then the Ranges & Mod switch and
+    // the level and pulse controls that go with it.
+    let strip = strip_layout(width);
+    let gap = strip.gap;
+    let mut left = tabs_rect.right() + gap;
+    if state.detail_tab == DetailTab::Clip && clip.is_some() && strip.pages_w > 0.0 {
+        let pages_rect = Rect::from_min_size(
+            Pos2::new(left, strip_rect.top()),
+            Vec2::new(strip.pages_w, STRIP_H),
+        );
+        left = pages_rect.right() + gap;
+        if strip.plan.paged {
+            let pages = [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion];
+            if let Some(index) = widgets::segmented(
+                ui,
+                pages_rect,
+                "detail_page",
+                &["Controls", "Effects", "Motion"],
+                pages.iter().position(|page| *page == state.detail_page),
+                &[
+                    "the clip's controls and the range each moves in",
+                    "effect device chain, transition in, and follow action",
+                    "where the clip sits on the stage, and how the beat moves it",
+                ],
+            ) {
+                state.detail_page = pages[index];
+            }
+        } else {
+            let on_motion = state.detail_page == DetailPage::Motion;
+            if let Some(index) = widgets::segmented(
+                ui,
+                pages_rect,
+                "detail_page",
+                &["Look", "Motion"],
+                Some(usize::from(on_motion)),
+                &[
+                    "what the clip draws: controls, effect device chain, transition and follow action",
+                    "where the clip sits on the stage, and how the beat moves it",
+                ],
+            ) {
+                state.detail_page = if index == 1 {
+                    DetailPage::Motion
+                } else {
+                    DetailPage::Parameters
+                };
+            }
+        }
+    }
+    let on_motion_page =
+        state.detail_page == DetailPage::Motion && !strip.plan.motion_inline();
+    let reactive_w = strip.reactive_w;
     if state.detail_tab == DetailTab::Clip
         && let Some(clip) = clip
-        && spare >= reactive_w
+        && strip.reactive_w > 0.0
+        && !on_motion_page
     {
         let reactive_rect = Rect::from_min_size(
-            Pos2::new(tabs_rect.right() + gap, strip_rect.top()),
+            Pos2::new(left, strip_rect.top()),
             Vec2::new(reactive_w, STRIP_H),
         );
         if toggle_button(
@@ -230,8 +315,8 @@ fn context_strip(
             state.show_reactive_ranges = !state.show_reactive_ranges;
         }
 
-        let right_spare = strip_rect.right() - reactive_rect.right() - gap;
-        if state.show_reactive_ranges && right_spare >= 192.0 {
+        let right_spare = strip.right_spare;
+        if state.show_reactive_ranges && strip.levels_fit() {
             let live = model.status().level.clamp(1, 4);
             let level = state.level_tab.unwrap_or(live).clamp(1, 4);
             let slot = usize::from(level - 1);
@@ -343,9 +428,9 @@ fn context_strip(
     } else if state.detail_tab == DetailTab::Clip
         && let Some(clip) = clip
     {
-        // Narrow fallback: just show the selected clip's visualizer badge on the right.
+        // No controls on the right: name the clip the panel is about instead.
         let badge = Rect::from_min_max(
-            Pos2::new(tabs_rect.right() + 8.0, strip_rect.top()),
+            Pos2::new((left + 4.0).min(strip_rect.right()), strip_rect.top()),
             strip_rect.max,
         );
         clipped_text(
@@ -356,6 +441,54 @@ fn context_strip(
             theme::small(),
             theme::DIM,
         );
+    }
+}
+
+/// How the context strip divides its width, so the strip and the columns under it agree on
+/// whether the level and pulse controls are up there or in the controls column.
+struct StripLayout {
+    plan: DetailPlan,
+    gap: f32,
+    tabs_w: f32,
+    /// The Look / Motion switch, or 0 when both are on screen.
+    pages_w: f32,
+    /// The Ranges & Mod switch, or 0 when there is no room for it.
+    reactive_w: f32,
+    /// What is left to the right of the Ranges & Mod switch.
+    right_spare: f32,
+}
+
+impl StripLayout {
+    fn levels_fit(&self) -> bool {
+        self.reactive_w > 0.0 && self.right_spare >= 192.0
+    }
+}
+
+fn strip_layout(width: f32) -> StripLayout {
+    let plan = detail_plan(width);
+    let compact = width < 640.0;
+    let gap = if compact { 8.0 } else { 10.0 };
+    let tabs_w = (if compact { 184.0_f32 } else { 216.0 }).min(width);
+    let mut spare = width - tabs_w - gap;
+    let pages_want = match (plan.motion_inline(), plan.paged, compact) {
+        (true, _, _) => 0.0,
+        (false, false, _) => 128.0,
+        (false, true, false) => 204.0,
+        (false, true, true) => 186.0,
+    };
+    let pages_w = if spare >= pages_want { pages_want } else { 0.0 };
+    if pages_w > 0.0 {
+        spare -= pages_w + gap;
+    }
+    let reactive_want = if compact { 124.0 } else { 136.0 };
+    let reactive_w = if spare >= reactive_want { reactive_want } else { 0.0 };
+    StripLayout {
+        plan,
+        gap,
+        tabs_w,
+        pages_w,
+        reactive_w,
+        right_spare: spare - reactive_w - gap,
     }
 }
 
@@ -383,8 +516,7 @@ fn draw_clip_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let strip_w = ui.available_width();
-            let compact = strip_w < 640.0;
-            let strip_has_ranges = strip_w >= if compact { 516.0 } else { 564.0 };
+            let strip_has_ranges = strip_layout(strip_w).levels_fit();
             let height = ui.available_height();
             let plan = detail_plan(strip_w);
             let page = state.detail_page;
@@ -393,6 +525,10 @@ fn draw_clip_tab(
                 column(ui, plan.clip, height, |ui| {
                     clip_column(ui, state, clip, plan, out);
                 });
+                if page == DetailPage::Motion && !plan.motion_inline() {
+                    motion::draw(ui, model, clip, plan.motion_page(), height, out);
+                    return;
+                }
                 if !plan.paged || page == DetailPage::Parameters {
                     column_area(ui, plan.params, height, |ui| {
                         params_column(ui, state, model, clip, !strip_has_ranges, out);
@@ -405,6 +541,9 @@ fn draw_clip_tab(
                     column(ui, plan.last, height, |ui| {
                         last_column(ui, model, clip, plan.last, out);
                     });
+                }
+                if plan.motion_inline() {
+                    motion::draw(ui, model, clip, plan.motion, height, out);
                 }
             });
         });
@@ -444,7 +583,7 @@ pub(super) fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnc
 }
 
 /// A small text button at the right end of a heading row: "Reset".
-fn heading_action(
+pub(super) fn heading_action(
     ui: &mut egui::Ui,
     row: Rect,
     id: &str,
@@ -483,26 +622,7 @@ fn clip_column(
     ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
     let is_media = MediaKind::of(&clip.visualizer) != MediaKind::None;
     let id = clip.id;
-    // Too narrow for everything at once: this switch says which half is beside this column.
-    if plan.paged {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, ROW), Sense::hover());
-        let pages = [DetailPage::Parameters, DetailPage::Effects];
-        if let Some(index) = widgets::segmented(
-            ui,
-            rect,
-            "detail_page",
-            &["Controls", "Effects"],
-            pages.iter().position(|page| *page == state.detail_page),
-            &[
-                "the parameters and the range each moves in",
-                "effect device chain, transition in, and follow action",
-            ],
-        ) {
-            state.detail_page = pages[index];
-        }
-    } else {
-        heading(ui, "CLIP");
-    }
+    heading(ui, "CLIP");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let pic_w = if plan.paged { 72.0 } else { 80.0 };
@@ -748,7 +868,18 @@ fn clip_column(
 
     media_source(ui, state, clip, field_w, out);
 
-    stage_transform(ui, clip, inner_w, out);
+    // Where it sits and how it moves, in a line: the controls are one click away on Motion.
+    if !plan.motion_inline() {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(inner_w, ROW), Sense::hover());
+        let on = state.detail_page == DetailPage::Motion;
+        if motion::summary_button(ui, row, clip, on) {
+            state.detail_page = if on {
+                DetailPage::Parameters
+            } else {
+                DetailPage::Motion
+            };
+        }
+    }
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -769,80 +900,6 @@ fn clip_column(
             state.preset_name.clear();
         }
     });
-}
-
-/// Where the clip sits on the stage: the same transform the Stage Preview's handles edit.
-fn stage_transform(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
-    let id = clip.id;
-    ui.add_space(1.0);
-    let title = heading(ui, "STAGE POSITION");
-    if !clip.transform.is_identity()
-        && heading_action(
-            ui,
-            Rect::from_min_size(title.min, Vec2::new(width, title.height())),
-            "transform_reset",
-            "Reset",
-            theme::DIM,
-            "Back to the centre, full size, no rotation",
-        )
-    {
-        out.push(Command::SetClipTransform {
-            clip: id,
-            transform: mosh_core::ClipTransform::IDENTITY,
-        });
-    }
-    let mut xf = clip.transform.sanitized();
-    let mut values = [xf.x * 100.0, xf.y * 100.0, xf.scale * 100.0, xf.rotation];
-    let cells = [
-        ("X", "%", -200.0..=200.0, 0.23, "left / right of centre"),
-        ("Y", "%", -200.0..=200.0, 0.23, "above / below centre"),
-        ("Size", "%", 5.0..=400.0, 0.31, "size"),
-        ("Rot", "", -180.0..=180.0, 0.23, "rotation, clockwise degrees"),
-    ];
-    let mut changed = false;
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
-    let gap = 3.0;
-    let mut x = row.left();
-    for ((name, unit, range, share, tip), value) in cells.into_iter().zip(&mut values) {
-        let cell = Rect::from_min_size(
-            Pos2::new(x, row.top()),
-            Vec2::new((width - gap * 3.0) * share, row.height()),
-        );
-        x = cell.right() + gap;
-        ui.painter().rect_filled(cell, theme::RADIUS, theme::SLOT);
-        ui.painter().text(
-            Pos2::new(cell.center().x, cell.top() + 8.0),
-            Align2::CENTER_CENTER,
-            name,
-            theme::tiny(),
-            theme::FAINT,
-        );
-        let field = Rect::from_min_max(Pos2::new(cell.left(), cell.top() + 14.0), cell.max);
-        let mut field_ui = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(field));
-        field_ui.spacing_mut().button_padding = Vec2::ZERO;
-        field_ui.spacing_mut().interact_size = field.size();
-        field_ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
-        field_ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        changed |= field_ui
-            .put(
-                field,
-                egui::DragValue::new(value)
-                    .speed(1.0)
-                    .range(range)
-                    .fixed_decimals(0)
-                    .suffix(unit),
-            )
-            .on_hover_text(format!("{tip}\nDrag here, or use the handles in the Stage Preview"))
-            .changed();
-    }
-    if changed {
-        [xf.x, xf.y, xf.scale, xf.rotation] =
-            [values[0] / 100.0, values[1] / 100.0, values[2] / 100.0, values[3]];
-        out.push(Command::SetClipTransform {
-            clip: id,
-            transform: xf.sanitized(),
-        });
-    }
 }
 
 /// The clip's media source, for the visualizers that have one: a video file, a camera, words.
@@ -1303,7 +1360,7 @@ fn params_column(
     }
 }
 
-fn status_mod_signal(status: &crate::core::Status, source: AudioModSource) -> f32 {
+pub(super) fn status_mod_signal(status: &crate::core::Status, source: AudioModSource) -> f32 {
     let raw = match source {
         AudioModSource::None => 0,
         AudioModSource::Low => status.mod_levels[0],
@@ -1800,7 +1857,6 @@ fn last_column(
         out.push(Command::SetReactToEvents { clip: id, on: react });
     }
 }
-
 
 /// Horizontal studio value bar with label on the left and percentage readout on the right.
 #[allow(clippy::too_many_arguments)]

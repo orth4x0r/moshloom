@@ -24,7 +24,7 @@
 // Uniform layout (`MASKED_UNIFORM_SIZE` = 528 bytes in compositor.rs):
 //   0:   count (u32), 4: flags (u32, see below), 8: aspect (f32), 12: pad
 //   16:  eight `vec4<f32>` per layer: (opacity, mode, luma threshold, flip V flag)
-//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
+//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key, 5 replace
 //  144:  eight `vec4<f32>` per layer: (mask input slot, -1 when the layer has no mask)
 //  272:  eight `vec4<f32>` per layer: (x, y, scale, rotation_rad)
 //  400:  eight `vec4<f32>` per mask:  (x, y, scale, rotation_rad)
@@ -95,10 +95,14 @@ const ADD: f32 = 1.0;
 const SCREEN: f32 = 2.0;
 const MULTIPLY: f32 = 3.0;
 const LUMAKEY: f32 = 4.0;
+const REPLACE: f32 = 5.0;
 
 fn take(acc: vec4<f32>, texel: vec4<f32>, params: vec4<f32>, mask: f32) -> vec4<f32> {
     let opacity = params.x * mask;
     let mode = params.y;
+    if (mode == REPLACE) {
+        return vec4<f32>(texel.rgb * opacity, opacity);
+    }
     if (mode == LUMAKEY) {
         let luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         if (luma < params.z) {

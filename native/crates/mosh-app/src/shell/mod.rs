@@ -38,7 +38,7 @@ use render_thread::{Command, RenderHandle, RenderThread, UserEvent, render_main}
 use scene::Scene;
 
 const MONITOR_CHECK: Duration = Duration::from_secs(2);
-const STATUS_PAINT: Duration = Duration::from_millis(100);
+const STATUS_PAINT: Duration = Duration::from_millis(16);
 const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
 /// The window thread's state.
 struct Shell {
@@ -318,9 +318,10 @@ impl Shell {
         match built {
             Ok(Ok(editor)) => {
                 self.log(format!(
-                    "control window: {}x{} on OpenGL, at most 30 fps, painted on change",
+                    "control window: {}x{} on OpenGL, up to {} Hz, painted on change",
                     editor.window().inner_size().width,
-                    editor.window().inner_size().height
+                    editor.window().inner_size().height,
+                    editor.refresh_hz(),
                 ));
                 let measured = editor.chrome();
                 if measured != self.chrome && measured.height > 0 {

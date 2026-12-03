@@ -4,7 +4,7 @@
 // Uniform layout (`COMPOSITOR_UNIFORM_SIZE` = 32 bytes, std140):
 //   0: opacity (f32)
 //   4: luma_threshold (f32)
-//   8: flags (u32)  bit 0 = luma key enabled, bit 1 = flip V
+//   8: flags (u32)  bit 0 = luma key enabled, bit 1 = flip V, bit 2 = replace (no blend)
 //  12: aspect (f32) output width / height
 //  16: xform (vec4<f32>) (x, y, scale, rotation_rad)
 
@@ -49,7 +49,11 @@ fn fs_main(@location(0) uv_in: vec2<f32>) -> @location(0) vec4<f32> {
     }
     let t = transform_uv(uv, params.aspect, params.xform);
     let texel = textureSampleLevel(source, source_sampler, t.xy, 0.0);
+    let replace = (params.flags & 4u) != 0u;
     if (t.z < 0.5) {
+        if (replace) {
+            return vec4<f32>(0.0, 0.0, 0.0, params.opacity);
+        }
         discard;
     }
     if ((params.flags & 1u) != 0u) {
@@ -57,6 +61,9 @@ fn fs_main(@location(0) uv_in: vec2<f32>) -> @location(0) vec4<f32> {
         if (luma < params.luma_threshold) {
             discard;
         }
+    }
+    if (replace) {
+        return vec4<f32>(texel.rgb * params.opacity, params.opacity);
     }
     return vec4<f32>(texel.rgb * params.opacity, texel.a * params.opacity);
 }

@@ -67,8 +67,9 @@ pub fn header_height(column: f32) -> f32 {
 }
 
 /// Blend modes: the name, and the short one a narrow header shows.
-const BLENDS: [(BlendMode, &str, &str); 5] = [
+const BLENDS: [(BlendMode, &str, &str); 6] = [
     (BlendMode::Normal, "Normal", "Normal"),
+    (BlendMode::Replace, "Replace", "Repl"),
     (BlendMode::Add, "Add", "Add"),
     (BlendMode::Screen, "Screen", "Screen"),
     (BlendMode::Multiply, "Multiply", "Mult"),
@@ -360,6 +361,16 @@ pub(super) fn layer_header(
         .find(|(mode, _, _)| *mode == layer.blend)
         .copied()
         .unwrap_or(BLENDS[0]);
+    let blend_tip = match layer.blend {
+        BlendMode::Normal => {
+            "Normal (Photoshop): opaque pixels cover layers below; respects alpha and opacity"
+        }
+        BlendMode::Replace => "Replace: just this layer with no blending (hides layers below)",
+        BlendMode::Add => "Add: additive glow over layers below",
+        BlendMode::Screen => "Screen: soft lightened blend over layers below",
+        BlendMode::Multiply => "Multiply: darkens against layers below",
+        BlendMode::LumaKey => "Luma key: dark pixels become transparent",
+    };
     let blend_rect = picker(
         ui,
         rects.blend,
@@ -369,7 +380,7 @@ pub(super) fn layer_header(
         } else {
             blend_short
         },
-        format!("blend: {blend_name}\nhow this layer is mixed onto the ones below"),
+        format!("blend: {blend_name}\n{blend_tip}"),
         &mut |ui| {
             for (mode, name, _) in BLENDS {
                 if ui.selectable_label(layer.blend == mode, name).clicked() {

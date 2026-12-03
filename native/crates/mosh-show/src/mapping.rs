@@ -3,7 +3,7 @@
 //! The design's rule is `p[i] = lerp(range.lo, range.hi, base + pulse_depth[level] * beat_pulse)`:
 //! the level picks the range, and the beat moves the value inside it.
 
-use mosh_core::{AnalysisFrame, AudioModSource, Clip};
+use mosh_core::{AnalysisFrame, AudioModSource, Clip, ClipTransform, TransformMotionMode};
 
 /// The web app's beat pulse (`fPulse` in `engine.c`): `exp(-4 * beat_phase)`, 1 on the beat and
 /// down to `exp(-4) = 0.018` just before the next one.
@@ -83,6 +83,87 @@ pub fn resolve_params_modulated(
     out
 }
 
+/// Deterministic SplitMix64 hash in `[-1.0, 1.0]` keyed by `(seed, beat, channel)`.
+fn beat_hash_signed(seed: u64, beat: i64, channel: u64) -> f32 {
+    let mut x = seed
+        ^ (beat as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ channel.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let unit = ((x >> 40) as f32) / ((1u32 << 24) as f32 - 1.0);
+    (unit * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+fn sample_wiggle(seed: u64, beat: i64, channel: u64, variability: f32) -> f32 {
+    let raw = beat_hash_signed(seed, beat, channel);
+    let sign = if raw < 0.0 { -1.0 } else { 1.0 };
+    let mag = (1.0 - variability) + variability * raw.abs();
+    sign * mag
+}
+
+/// Effective stage 2D transform for `clip` at `frame`: static placement plus any beat/audio
+/// `TransformReact` motion (`Unipolar`, `Bipolar`, or `Wiggle` with `variability` & `smooth`).
+pub fn resolve_clip_transform(clip: &Clip, frame: &AnalysisFrame) -> ClipTransform {
+    let base = clip.transform.sanitized();
+    let r = clip.transform_react.sanitized();
+    if r.is_inactive() {
+        return base;
+    }
+
+    let bp = frame.beat_phase.clamp(0.0, 1.0);
+    let beat = frame.beat_index;
+    let seed = clip
+        .params
+        .seed
+        ^ u64::from(clip.id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    let sig = if r.source == AudioModSource::Beat {
+        (-(6.0 - 4.5 * r.smooth) * bp).exp()
+    } else {
+        sample_mod_source(r.source, frame, beat_pulse(bp))
+    };
+
+    let factor_for = |ch: u64| -> f32 {
+        match r.mode {
+            TransformMotionMode::Unipolar => sig,
+            TransformMotionMode::Bipolar => {
+                let sign = if beat.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+                if r.source == AudioModSource::Beat {
+                    let osc = sign * (bp * std::f32::consts::PI).cos();
+                    sign * sig * (1.0 - r.smooth) + osc * r.smooth
+                } else {
+                    sign * sig
+                }
+            }
+            TransformMotionMode::Wiggle => {
+                let curr = sample_wiggle(seed, beat, ch, r.variability);
+                let prev = sample_wiggle(seed, beat - 1, ch, r.variability);
+                let u = bp * bp * (3.0 - 2.0 * bp);
+                let kick = curr * sig;
+                let env = if r.source == AudioModSource::Beat { 1.0 } else { sig };
+                let drift = (prev + (curr - prev) * u) * env;
+                kick * (1.0 - r.smooth) + drift * r.smooth
+            }
+        }
+    };
+
+    let dx = r.move_x * 0.25 * factor_for(0);
+    let dy = r.move_y * 0.25 * factor_for(1);
+    let ds = r.scale * 0.40 * factor_for(2);
+    let dr = r.rotation * 45.0 * factor_for(3);
+
+    ClipTransform {
+        x: base.x + dx,
+        y: base.y + dy,
+        scale: base.scale + ds,
+        rotation: base.rotation + dr,
+    }
+    .sanitized()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,11 +218,93 @@ mod tests {
             react_to_events: false,
             video: None,
             transform: mosh_core::ClipTransform::default(),
+            transform_react: mosh_core::TransformReact::default(),
         };
         let base = [0.5f32; 8];
         let flat = resolve_params(&clip, 4, 0.0, &base);
         assert!((flat[0] - 15.0).abs() < 1e-6);
         let pulsed = resolve_params(&clip, 4, 1.0, &base);
         assert!((pulsed[0] - 17.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transform_react_supports_unipolar_bipolar_and_wiggle() {
+        let mut clip = Clip {
+            id: 7,
+            name: "motion".to_string(),
+            visualizer: "tunnel".to_string(),
+            params: ClipParams { p: [0.5; 8], palette: 0, seed: 42 },
+            ranges: [[ParamRange::default(); 8]; 4],
+            pulse_depth: [0.0; 4],
+            param_mods: [mosh_core::ParamMod::default(); 8],
+            effects: Vec::new(),
+            transition_in: mosh_core::Transition::default(),
+            custom_transition: false,
+            follow: mosh_core::FollowAction::None,
+            follow_after_bars: 1,
+            react_to_events: false,
+            video: None,
+            transform: ClipTransform { x: 0.1, y: -0.1, scale: 1.0, rotation: 5.0 },
+            transform_react: mosh_core::TransformReact::default(),
+        };
+        let beat0 = AnalysisFrame { beat_index: 0, beat_phase: 0.0, ..AnalysisFrame::default() };
+        assert_eq!(resolve_clip_transform(&clip, &beat0), clip.transform);
+
+        // Unipolar punches outward on beat and decays toward base near beat end.
+        clip.transform_react = mosh_core::TransformReact {
+            source: AudioModSource::Beat,
+            mode: TransformMotionMode::Unipolar,
+            move_x: 1.0,
+            rotation: 1.0,
+            ..Default::default()
+        };
+        let hit = resolve_clip_transform(&clip, &beat0);
+        assert!((hit.x - 0.35).abs() < 1e-4, "got x={}", hit.x);
+        assert!((hit.rotation - 50.0).abs() < 1e-3, "got rot={}", hit.rotation);
+        let tail = resolve_clip_transform(
+            &clip,
+            &AnalysisFrame { beat_index: 0, beat_phase: 0.99, ..AnalysisFrame::default() },
+        );
+        assert!((tail.x - clip.transform.x).abs() < (hit.x - clip.transform.x).abs());
+
+        // Bipolar alternates sides between even and odd beats, and centers on silence for Low band.
+        clip.transform_react.mode = TransformMotionMode::Bipolar;
+        let beat1 = AnalysisFrame { beat_index: 1, beat_phase: 0.0, ..AnalysisFrame::default() };
+        let b0 = resolve_clip_transform(&clip, &beat0);
+        let b1 = resolve_clip_transform(&clip, &beat1);
+        assert!(b0.x > clip.transform.x);
+        assert!(b1.x < clip.transform.x);
+
+        clip.transform_react.source = AudioModSource::Low;
+        let silent = resolve_clip_transform(&clip, &beat1);
+        assert!((silent.x - clip.transform.x).abs() < 1e-5);
+
+        // Wiggle is deterministic for a beat, varies smoothly with smooth=1, and respects variability=0.
+        clip.transform_react = mosh_core::TransformReact {
+            source: AudioModSource::Beat,
+            mode: TransformMotionMode::Wiggle,
+            move_x: 1.0,
+            move_y: 1.0,
+            scale: 0.5,
+            rotation: 1.0,
+            variability: 0.0,
+            smooth: 0.0,
+        };
+        let w0_a = resolve_clip_transform(&clip, &beat0);
+        let w0_b = resolve_clip_transform(&clip, &beat0);
+        assert_eq!(w0_a, w0_b);
+        assert!(((w0_a.x - clip.transform.x).abs() - 0.25).abs() < 1e-4);
+
+        clip.transform_react.variability = 1.0;
+        clip.transform_react.smooth = 1.0;
+        let end_b0 = resolve_clip_transform(
+            &clip,
+            &AnalysisFrame { beat_index: 0, beat_phase: 0.9999, ..AnalysisFrame::default() },
+        );
+        let start_b1 = resolve_clip_transform(
+            &clip,
+            &AnalysisFrame { beat_index: 1, beat_phase: 0.0, ..AnalysisFrame::default() },
+        );
+        assert!((end_b0.x - start_b1.x).abs() < 1e-3, "glide continuous across beats");
     }
 }

@@ -217,7 +217,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 
     // Show mode: what drives the stage.
-    let area = group(&mut x, plan.mode(), "PLAYBACK");
+    let area = group(&mut x, plan.mode(), "STAGE FOLLOWS");
     let labels: [&str; 3] = if plan.compact {
         ["Time", "Man", "Auto"]
     } else {

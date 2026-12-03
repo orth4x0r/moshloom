@@ -26,6 +26,7 @@ fn clip(id: u32, visualizer: &str, effects: Vec<EffectSlot>, video: Option<Strin
         react_to_events: false,
         video,
         transform: mosh_core::ClipTransform::default(),
+        transform_react: mosh_core::TransformReact::default(),
     }
 }
 

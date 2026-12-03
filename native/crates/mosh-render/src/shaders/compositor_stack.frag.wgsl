@@ -22,7 +22,7 @@
 // Uniform layout (`COMPOSITOR_STACK_UNIFORM_SIZE` = 272 bytes):
 //   0:   count (u32), 4: aspect (f32), 8: pad, 12: pad
 //   16:  eight `vec4<f32>` layers: (opacity, mode, luma threshold, flip V flag)
-//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key
+//        mode: 0 normal, 1 add, 2 screen, 3 multiply, 4 luma key, 5 replace
 //   144: eight `vec4<f32>` xforms: (x, y, scale, rotation_rad)
 //
 // Bindings follow `mosh-render`'s fixed fullscreen layout: uniform at 0, then (image, sampler)
@@ -61,10 +61,14 @@ const ADD: f32 = 1.0;
 const SCREEN: f32 = 2.0;
 const MULTIPLY: f32 = 3.0;
 const LUMAKEY: f32 = 4.0;
+const REPLACE: f32 = 5.0;
 
 fn take(acc: vec4<f32>, texel: vec4<f32>, params: vec4<f32>) -> vec4<f32> {
     let opacity = params.x;
     let mode = params.y;
+    if (mode == REPLACE) {
+        return vec4<f32>(texel.rgb * opacity, opacity);
+    }
     if (mode == LUMAKEY) {
         let luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         if (luma < params.z) {

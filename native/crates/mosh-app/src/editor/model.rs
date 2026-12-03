@@ -196,6 +196,11 @@ pub enum Command {
         clip: ClipId,
         transform: mosh_core::ClipTransform,
     },
+    /// Beat/audio-reactive 2D stage motion layered on top of `Clip::transform`.
+    SetTransformReact {
+        clip: ClipId,
+        react: mosh_core::TransformReact,
+    },
     /// The value range a parameter moves in at intensity level 1..=4.
     SetRange {
         clip: ClipId,
@@ -941,6 +946,10 @@ impl EditorModel {
                 self.clip_mut(clip)?.transform = transform.sanitized();
                 Ok(EditorOutcome::changed())
             }
+            Command::SetTransformReact { clip, react } => {
+                self.clip_mut(clip)?.transform_react = react.sanitized();
+                Ok(EditorOutcome::changed())
+            }
             Command::SetRange {
                 clip,
                 level,
@@ -1566,7 +1575,15 @@ impl EditorModel {
                 Ok(EditorOutcome::changed())
             }
             Command::SetLayerKind { layer, kind } => {
-                self.layer_mut(layer)?.kind = kind;
+                let cur = self.layer_mut(layer)?;
+                cur.kind = kind;
+                if kind == LayerKind::Overlay
+                    && cur.blend == BlendMode::Add
+                    && (cur.opacity - 0.6).abs() < 0.02
+                {
+                    cur.blend = BlendMode::Normal;
+                    cur.opacity = 1.0;
+                }
                 Ok(EditorOutcome::changed())
             }
             Command::SetLayerScale { layer, scale } => {
@@ -1590,6 +1607,7 @@ impl EditorModel {
                     param_mods: clip.param_mods,
                     video: clip.video.clone(),
                     transform: clip.transform.sanitized(),
+                    transform_react: clip.transform_react.sanitized(),
                 };
                 self.project.presets.push(preset);
                 Ok(EditorOutcome::changed())
@@ -1629,6 +1647,9 @@ impl EditorModel {
                 }
                 if preset.ranges.is_some() || !preset.transform.is_identity() {
                     clip.transform = preset.transform.sanitized();
+                }
+                if preset.ranges.is_some() || !preset.transform_react.is_inactive() {
+                    clip.transform_react = preset.transform_react.sanitized();
                 }
                 Ok(EditorOutcome::changed())
             }
@@ -1886,6 +1907,8 @@ impl EditorModel {
                 if preset.video.is_some() {
                     clip.video = preset.video;
                 }
+                clip.transform = preset.transform.sanitized();
+                clip.transform_react = preset.transform_react.sanitized();
                 self.project.clips.push(clip);
                 Ok(id)
             }
@@ -2070,6 +2093,7 @@ fn undo_key(command: &Command) -> Option<UndoKey> {
         Command::SetDefaultTransition { kind, .. } => (13, *kind as u32, 0),
         Command::SetParamMod { clip, index, .. } => (14, *clip, *index as u32),
         Command::SetClipTransform { clip, .. } => (15, *clip, 0),
+        Command::SetTransformReact { clip, .. } => (16, *clip, 0),
         _ => return None,
     })
 }
@@ -2142,6 +2166,7 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
         react_to_events: true,
         video: default_media(visualizer),
         transform: mosh_core::ClipTransform::default(),
+        transform_react: mosh_core::TransformReact::default(),
     }
 }
 

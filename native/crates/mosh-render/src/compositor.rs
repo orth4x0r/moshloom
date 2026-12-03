@@ -239,13 +239,14 @@ impl Compositor {
     /// writes the presented image directly and no offscreen copy of the frame is needed.
     pub fn new_for_format(gpu: &Gpu, format: vk::Format) -> Result<Compositor, RenderError> {
         let layouts = Arc::new(DescriptorLayouts::new(gpu, COMPOSITOR_UNIFORM_SIZE, 1)?);
-        let mut pipelines = Vec::with_capacity(5);
+        let mut pipelines = Vec::with_capacity(6);
         for mode in [
             BlendMode::Normal,
             BlendMode::Add,
             BlendMode::Screen,
             BlendMode::Multiply,
             BlendMode::LumaKey,
+            BlendMode::Replace,
         ] {
             let pipeline = Pipeline::with_layouts(
                 gpu,
@@ -259,6 +260,7 @@ impl Compositor {
                     BlendMode::Screen => "composite.screen",
                     BlendMode::Multiply => "composite.multiply",
                     BlendMode::LumaKey => "composite.lumakey",
+                    BlendMode::Replace => "composite.replace",
                 },
             )?;
             pipelines.push(pipeline);
@@ -651,10 +653,10 @@ impl Compositor {
             let mut block = [0u8; COMPOSITOR_UNIFORM_SIZE];
             block[0..4].copy_from_slice(&layer.opacity.clamp(0.0, 1.0).to_le_bytes());
             block[4..8].copy_from_slice(&LUMA_KEY_THRESHOLD.to_le_bytes());
-            let flags: u32 = if layer.blend == BlendMode::LumaKey {
-                1
-            } else {
-                0
+            let flags: u32 = match layer.blend {
+                BlendMode::LumaKey => 1,
+                BlendMode::Replace => 4,
+                _ => 0,
             };
             block[8..12].copy_from_slice(&flags.to_le_bytes());
             block[12..16].copy_from_slice(&aspect.to_le_bytes());
@@ -1050,11 +1052,12 @@ fn blend_slot(mode: BlendMode) -> usize {
         BlendMode::Screen => 2,
         BlendMode::Multiply => 3,
         BlendMode::LumaKey => 4,
+        BlendMode::Replace => 5,
     }
 }
 
 /// The blend mode as `compositor_stack.frag.wgsl` names it: `NORMAL`, `ADD`, `SCREEN`,
-/// `MULTIPLY`, `LUMAKEY` (0..4).
+/// `MULTIPLY`, `LUMAKEY`, `REPLACE` (0..5).
 fn blend_mode_value(mode: BlendMode) -> f32 {
     blend_slot(mode) as f32
 }

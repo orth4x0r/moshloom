@@ -72,6 +72,7 @@ mod tests {
             react_to_events: false,
             video: None,
             transform: mosh_core::ClipTransform::default(),
+            transform_react: mosh_core::TransformReact::default(),
         }
     }
 

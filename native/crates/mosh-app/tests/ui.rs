@@ -836,13 +836,13 @@ fn the_detail_panel_pages_instead_of_cutting_its_effects_off() {
     // The panel's inner width in the laptop's control window, browser open: 833 - 212 - 16.
     let laptop = detail_plan(605.0);
     assert!(laptop.paged);
-    for page in [DetailPage::Parameters, DetailPage::Effects] {
+    for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
         assert!(laptop.used(page) <= 605.0, "{page:?}: {} of 605", laptop.used(page));
     }
     // From the smallest window (800 wide, browser open: 572) up, whatever is shown fits.
     for width in (572..=2000).step_by(4) {
         let plan = detail_plan(width as f32);
-        for page in [DetailPage::Parameters, DetailPage::Effects] {
+        for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
             assert!(
                 plan.used(page) <= width as f32 + 0.01,
                 "{width}: {page:?} needs {}",
@@ -852,8 +852,8 @@ fn the_detail_panel_pages_instead_of_cutting_its_effects_off() {
         assert_eq!(plan.paged, width < 1052, "{width}");
     }
 
-    // Both pages build at the laptop's size, the switch is in the clip column, and a click on
-    // "Effects" turns the page (it is widget state: no command, nothing lands on the show).
+    // Every page builds at the laptop's size, the switch is in the strip beside the tabs, and
+    // turning the page is widget state: no command, nothing lands on the show.
     let model = demo_project();
     let mut harness = Harness::new((833.0, 827.0));
     harness.idle(&model);
@@ -863,6 +863,10 @@ fn the_detail_panel_pages_instead_of_cutting_its_effects_off() {
     let out = harness.idle(&model);
     assert!(out.commands.is_empty());
     assert!(!out.primitives.is_empty() && out.primitives.len() != before);
+    harness.state.detail_page = DetailPage::Motion;
+    let out = harness.idle(&model);
+    assert!(out.commands.is_empty());
+    assert!(!out.primitives.is_empty());
 }
 
 /// Eight groups and some forty scenes: a group folds away on a click on its heading, and a
@@ -1291,12 +1295,15 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 16] = [
+    let shots: [Shot; 19] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-reactive", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-motion", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-833-motion", (833.0, 827.0), View::Session, true, true, false),
+        ("session-1474-motion", (1474.0, 872.0), View::Session, true, true, false),
         // A 2560x1600 laptop at 175%, as a first-time user has it: strip, songs, a tunnel clip.
         ("session-1474-first-songs", (1474.0, 872.0), View::Session, true, true, false),
         ("session-1280-fx-low", (1280.0, 560.0), View::Session, true, true, false),
@@ -1324,6 +1331,33 @@ fn screenshots() {
         let mut harness = Harness::new(size);
         if name.ends_with("-effects") {
             harness.state.detail_page = mosh_app::editor::ui::DetailPage::Effects;
+        }
+        if name.ends_with("-motion") {
+            harness.state.detail_page = mosh_app::editor::ui::DetailPage::Motion;
+            let clip = model.selected().expect("a selected clip");
+            model
+                .apply(Command::SetClipTransform {
+                    clip,
+                    transform: mosh_core::ClipTransform {
+                        x: 0.18,
+                        y: -0.1,
+                        scale: 0.7,
+                        rotation: 12.0,
+                    },
+                })
+                .expect("a stage position");
+            model
+                .apply(Command::SetTransformReact {
+                    clip,
+                    react: mosh_core::TransformReact {
+                        mode: mosh_core::TransformMotionMode::Wiggle,
+                        move_x: 0.4,
+                        scale: -0.25,
+                        rotation: 0.6,
+                        ..Default::default()
+                    },
+                })
+                .expect("a beat motion");
         }
         if name.ends_with("-master") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
@@ -1992,7 +2026,7 @@ fn all_15_fx_chips_and_inspector_modes_build_cleanly() {
                 .expect("select clip");
             for tab in [DetailTab::Clip, DetailTab::Layer, DetailTab::Master] {
                 harness.state.detail_tab = tab;
-                for page in [DetailPage::Parameters, DetailPage::Effects] {
+                for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
                     harness.state.detail_page = page;
                     for reactive in [false, true] {
                         harness.state.show_reactive_ranges = reactive;
@@ -2149,7 +2183,7 @@ fn panels_never_resize_themselves() {
                     (DetailTab::Layer, false),
                     (DetailTab::Master, false),
                 ] {
-                    for page in [DetailPage::Parameters, DetailPage::Effects] {
+                    for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
                         harness.state.detail_tab = tab;
                         harness.state.detail_page = page;
                         harness.state.show_reactive_ranges = reactive;
@@ -2213,4 +2247,65 @@ fn panels_never_resize_themselves() {
     // What the runaway panels left in `windows.txt` is not restored.
     assert_eq!(ui::restored_panels([420, 560, 781]), ui::default_panels());
     assert_eq!(ui::restored_panels([300, 293, 360]), [300, 293, 360]);
+}
+
+/// The Motion face of the Clip tab is where Stage Position and Beat Motion are edited: a click on
+/// a source chip, a shape, a depth fader and a position fader each land as one command.
+#[test]
+fn the_motion_page_edits_stage_position_and_beat_motion() {
+    use mosh_app::editor::ui::{DetailPage, detail_plan};
+    use mosh_core::{AudioModSource, TransformMotionMode};
+
+    let mut model = demo_project();
+    let clip_id = model.selected().expect("selected clip");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.detail_page = DetailPage::Motion;
+    harness.idle(&model);
+    harness.idle(&model);
+
+    // Three equal columns beside the clip column: position, drive, depth.
+    let detail = harness.state.panel_rects[1].expect("detail rect");
+    let inner = detail.shrink(8.0);
+    let plan = detail_plan(inner.width());
+    assert!(!plan.paged && !plan.motion_inline(), "1280 wide: Motion is a page");
+    let region = plan.motion_page();
+    let side = ((region - 24.0) / 3.0).floor();
+    let left = inner.left() + plan.clip + 12.0;
+    let columns = [left, left + side + 12.0, left + (side + 12.0) * 2.0];
+
+    // Click a grid of points in `column`, applying what each click emits.
+    let sweep = |model: &mut EditorModel, harness: &mut Harness, column: f32, fx: &[f32]| {
+        for y_off in (48..=200).step_by(6) {
+            for share in fx {
+                let p = Pos2::new(column + side * share, detail.top() + y_off as f32);
+                let down = harness.pointer(model, p, Some(true));
+                model.apply_all(down.commands);
+                let up = harness.pointer(model, p, Some(false));
+                model.apply_all(up.commands);
+            }
+        }
+    };
+
+    // Drive column, right-hand side: the "Mid" and "Onset" chips, then "Wiggle".
+    sweep(&mut model, &mut harness, columns[1], &[0.85]);
+    let motion = model.clip(clip_id).expect("clip").transform_react;
+    assert_eq!(motion.mode, TransformMotionMode::Wiggle, "{motion:?}");
+    assert_eq!(motion.source, AudioModSource::Onset, "{motion:?}");
+
+    // Depth column: every fader clicked three quarters of the way along is a positive depth,
+    // and Variability and Smooth follow the hand.
+    sweep(&mut model, &mut harness, columns[2], &[0.75]);
+    let motion = model.clip(clip_id).expect("clip").transform_react;
+    for depth in [motion.move_x, motion.move_y, motion.scale, motion.rotation] {
+        assert!((depth - 0.5).abs() < 0.08, "{motion:?}");
+    }
+    assert!((motion.variability - 0.75).abs() < 0.05, "{motion:?}");
+    assert!((motion.smooth - 0.75).abs() < 0.05, "{motion:?}");
+    assert!(!motion.is_inactive());
+
+    // Position column: a click left of centre on each fader moves the clip up and left, shrinks
+    // it and turns it anticlockwise.
+    sweep(&mut model, &mut harness, columns[0], &[0.2]);
+    let xf = model.clip(clip_id).expect("clip").transform;
+    assert!(xf.x < -0.1 && xf.y < -0.1 && xf.scale < 0.9 && xf.rotation < -10.0, "{xf:?}");
 }

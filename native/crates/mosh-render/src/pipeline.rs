@@ -149,12 +149,20 @@ impl Blend {
         src_alpha: vk::BlendFactor::ONE,
         dst_alpha: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
     };
+    /// Overwrites the destination with just this layer (`src`, zero blend with `dst`).
+    pub(crate) const REPLACE: Blend = Blend {
+        src_color: vk::BlendFactor::ONE,
+        dst_color: vk::BlendFactor::ZERO,
+        src_alpha: vk::BlendFactor::ONE,
+        dst_alpha: vk::BlendFactor::ZERO,
+    };
     pub(crate) fn of(mode: BlendMode) -> Blend {
         match mode {
             BlendMode::Normal | BlendMode::LumaKey => Blend::NORMAL,
             BlendMode::Add => Blend::ADD,
             BlendMode::Screen => Blend::SCREEN,
             BlendMode::Multiply => Blend::MULTIPLY,
+            BlendMode::Replace => Blend::REPLACE,
         }
     }
 }

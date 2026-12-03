@@ -540,7 +540,7 @@ pub(super) fn render_frame(
                 {
                     continue;
                 }
-                let xform = clip_transform(project, state.clip);
+                let xform = clip_transform(project, state.clip, analysis);
                 recorder.layer_transformed(scene.slots[index].output(), state.blend, opacity, xform);
                 presented_meta.push((Some(index), state.blend, opacity, xform));
             }
@@ -618,7 +618,7 @@ pub(super) fn render_frame(
                         eff_opacities[index],
                         state,
                     )
-                    .with_transform(clip_transform(project, state.clip))
+                    .with_transform(clip_transform(project, state.clip, analysis))
                 })
                 .collect();
             let composed = Instant::now();
@@ -668,7 +668,7 @@ pub(super) fn render_frame(
             PreviewSrc::Audition => audition,
         }
     }
-    let selected_xform = clip_transform(project, selected_clip);
+    let selected_xform = clip_transform(project, selected_clip, analysis);
     let wants_xformed_preview = pictures.preview
         && !pictures.export
         && master.monitor_source == MonitorSource::SelectedClip
@@ -987,10 +987,16 @@ pub(super) fn compute_layer_visibility(
     (eff_opacities, visible, stacked)
 }
 
-fn clip_transform(project: &Project, clip_id: Option<ClipId>) -> ClipTransform {
+fn clip_transform(
+    project: &Project,
+    clip_id: Option<ClipId>,
+    analysis: &AnalysisFrame,
+) -> ClipTransform {
     clip_id
         .and_then(|id| project.clips.iter().find(|c| c.id == id))
-        .map_or(ClipTransform::IDENTITY, |c| c.transform.sanitized())
+        .map_or(ClipTransform::IDENTITY, |clip| {
+            mosh_show::mapping::resolve_clip_transform(clip, analysis)
+        })
 }
 
 fn transform_preview_target(

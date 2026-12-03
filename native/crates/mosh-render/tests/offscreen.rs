@@ -345,12 +345,78 @@ fn composite_add_and_normal() {
     let keyed = gpu.read_back_output(&out);
     assert_all_pixels(&keyed, [255, 0, 0, 255], 1, "black luma-keyed away");
 
+    // Photoshop-Normal at 1.0 with an opaque top layer must completely cover the layer below;
+    // with premultiplied 0-alpha it leaves the layer below untouched; with 50% premultiplied blue
+    // it alpha-composites over red.
+    let transparent = LayerTarget::new(&gpu, 8, 8);
+    let half_blue = LayerTarget::new(&gpu, 8, 8);
+    let mut recorder = FrameRecorder::new(&gpu);
+    recorder
+        .draw(&solid, &transparent, &color_uniform([0.0, 0.0, 0.0, 0.0]), &[])
+        .expect("draw premultiplied transparent");
+    recorder
+        .draw(&solid, &half_blue, &color_uniform([0.0, 0.0, 0.5, 0.5]), &[])
+        .expect("draw premultiplied 50% blue");
+    gpu.wait_frame(recorder.submit());
+
+    compositor
+        .composite(
+            &[(&red, BlendMode::Normal, 1.0), (&green, BlendMode::Normal, 1.0)],
+            &out,
+        )
+        .expect("composite opaque normal");
+    let normal_opaque = gpu.read_back_output(&out);
+    assert_all_pixels(&normal_opaque, [0, 255, 0, 255], 1, "opaque normal covers bottom");
+
+    compositor
+        .composite(
+            &[(&red, BlendMode::Normal, 1.0), (&transparent, BlendMode::Normal, 1.0)],
+            &out,
+        )
+        .expect("composite transparent normal");
+    let normal_clear = gpu.read_back_output(&out);
+    assert_all_pixels(&normal_clear, [255, 0, 0, 255], 1, "alpha-0 normal reveals bottom");
+
+    // Replace mode outputs ONLY the top layer * opacity with zero bleed from layers below.
+    compositor
+        .composite(
+            &[(&red, BlendMode::Normal, 1.0), (&green, BlendMode::Replace, 1.0)],
+            &out,
+        )
+        .expect("composite replace 1.0");
+    let replace_full = gpu.read_back_output(&out);
+    assert_all_pixels(&replace_full, [0, 255, 0, 255], 1, "replace 1.0");
+
+    compositor
+        .composite(
+            &[(&red, BlendMode::Normal, 1.0), (&half_blue, BlendMode::Replace, 1.0)],
+            &out,
+        )
+        .expect("composite replace half_blue 1.0");
+    let replace_half = gpu.read_back_output(&out);
+    assert_all_pixels(
+        &replace_half,
+        [0, 0, 128, 255],
+        2,
+        "replace 1.0 ignores bottom even when top has partial alpha",
+    );
+
+    compositor
+        .composite(
+            &[(&red, BlendMode::Normal, 1.0), (&green, BlendMode::Replace, 0.5)],
+            &out,
+        )
+        .expect("composite replace 0.5");
+    let replace_dim = gpu.read_back_output(&out);
+    assert_all_pixels(&replace_dim, [0, 128, 0, 128], 2, "replace 0.5 scales top without bottom bleed");
+
     println!(
-        "composite: one {:?} normal {:?} add {:?} lumakey {:?}",
+        "composite: one {:?} normal {:?} add {:?} lumakey {:?} replace {:?}",
         first_pixel(&one),
         first_pixel(&normal),
         first_pixel(&add),
-        first_pixel(&keyed)
+        first_pixel(&keyed),
+        first_pixel(&replace_half)
     );
     assert_no_validation_messages(&gpu);
 }

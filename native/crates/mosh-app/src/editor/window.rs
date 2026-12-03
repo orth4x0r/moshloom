@@ -6,9 +6,9 @@
 //! late, which is the one thing the design forbids ("the control window must cost nothing on
 //! stage"). `egui_glow` paints the control window through the desktop OpenGL driver (WGL on
 //! Windows) on a context that the Vulkan device cannot see, from the window thread, and only when
-//! this module decides a frame is due (at most 30 a second, and nothing at all while the performer
-//! is not touching it). The alternative in the brief — an ash renderer on its own device and
-//! queue — costs a second Vulkan device and a second set of pipelines for the same result.
+//! this module decides a frame is due (up to the monitor's refresh rate, and nothing at all while
+//! the performer is not touching it). The alternative in the brief — an ash renderer on its own
+//! device and queue — costs a second Vulkan device and a second set of pipelines for the same result.
 //!
 //! Swap interval is `DontWait`: this window is painted on the same thread that runs the winit
 //! event loop, so waiting for vsync here would hold up the stage window's events. The frame limit
@@ -38,8 +38,18 @@ use crate::editor::theme;
 use crate::editor::ui::{self, EditorUi};
 use crate::monitor::{Chrome, SavedWindow};
 
-/// The control window never paints more often than this, however loudly egui asks.
-pub const MAX_PERIOD: Duration = Duration::from_millis(33);
+/// Fallback control-window frame interval when the display refresh rate is unavailable (60 Hz).
+pub const MAX_PERIOD: Duration = Duration::from_millis(16);
+
+/// Detect the current monitor's frame interval (clamped to 30..=240 Hz, defaulting to 60 Hz).
+fn monitor_frame_period(window: &Window) -> Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .unwrap_or(60_000)
+        .clamp(30_000, 240_000);
+    Duration::from_secs_f64(1_000.0 / f64::from(mhz))
+}
 
 /// A repaint delay this long means "nothing is pending": the window goes idle instead of waking
 /// up a minute later for a frame nothing asked for.
@@ -56,6 +66,8 @@ pub struct EditorWindow {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     painter: egui_glow::Painter,
+    /// Minimum interval between repaints matched to the active monitor's refresh rate.
+    frame_period: Duration,
     /// When the next frame is wanted; `None` while nothing asks for one.
     next_paint: Option<Instant>,
     last_paint: Option<Instant>,
@@ -138,6 +150,7 @@ impl EditorWindow {
             Some(painter.max_texture_side()),
         );
 
+        let frame_period = monitor_frame_period(&window);
         Ok(EditorWindow {
             window,
             egui,
@@ -145,6 +158,7 @@ impl EditorWindow {
             surface,
             context,
             painter,
+            frame_period,
             next_paint: Some(Instant::now()),
             last_paint: None,
             error: None,
@@ -153,6 +167,17 @@ impl EditorWindow {
 
     pub fn window(&self) -> &Window {
         &self.window
+    }
+
+    /// Frame interval matching the current monitor's refresh rate.
+    pub fn frame_period(&self) -> Duration {
+        self.frame_period
+    }
+
+    /// Detected refresh rate of the monitor hosting the control window, in Hz.
+    pub fn refresh_hz(&self) -> u32 {
+        let secs = self.frame_period.as_secs_f64().max(1.0 / 240.0);
+        (1.0 / secs).round().clamp(30.0, 240.0) as u32
     }
 
     /// The egui context, for the shell to hand pictures to (thumbnails, the stage preview).
@@ -212,8 +237,8 @@ impl EditorWindow {
         self.next_paint = Some(now);
     }
 
-    /// Whether a frame should be painted now: something asked for one, the 30 fps limit since the
-    /// last one has passed, and the window is on screen.
+    /// Whether a frame should be painted now: something asked for one, the monitor refresh limit
+    /// since the last one has passed, and the window is on screen.
     ///
     /// A minimised control window paints nothing at all (the design's "can be hidden during a
     /// set"): every event is still handled, so restoring it paints the current state.
@@ -221,14 +246,15 @@ impl EditorWindow {
         !self.hidden() && self.next_paint_at().is_some_and(|at| now >= at)
     }
 
-    /// When the window next wants a frame, including the 30 fps floor, if anything is pending.
+    /// When the window next wants a frame, including the monitor refresh floor, if anything is
+    /// pending.
     pub fn next_paint_at(&self) -> Option<Instant> {
         if self.hidden() {
             return None;
         }
         let asked = self.next_paint?;
         Some(match self.last_paint {
-            Some(at) => asked.max(at + MAX_PERIOD),
+            Some(at) => asked.max(at + self.frame_period),
             None => asked,
         })
     }
@@ -240,6 +266,14 @@ impl EditorWindow {
     /// Forward one window event to egui. Returns whether egui used it (so the shell does not also
     /// treat a typed `1` as a mode key).
     pub fn on_window_event(&mut self, event: &WindowEvent) -> bool {
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.frame_period = monitor_frame_period(&self.window);
+        }
         if let WindowEvent::Resized(size) = event
             && size.width > 0
             && size.height > 0
@@ -302,14 +336,14 @@ impl EditorWindow {
         let now = Instant::now();
         self.last_paint = Some(now);
         // egui asks for another frame when it is animating or a text cursor is blinking; the
-        // 30 fps floor keeps a busy editor from spinning the event loop.
+        // monitor refresh floor keeps a busy editor from spinning faster than the display.
         let delay = viewport_output
             .get(&ViewportId::ROOT)
-            .map_or(MAX_PERIOD, |viewport| viewport.repaint_delay);
+            .map_or(self.frame_period, |viewport| viewport.repaint_delay);
         self.next_paint = if delay >= IDLE_AFTER {
             None
         } else {
-            now.checked_add(delay.max(MAX_PERIOD))
+            now.checked_add(delay.max(self.frame_period))
         };
     }
 

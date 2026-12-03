@@ -237,6 +237,103 @@ impl Default for ClipTransform {
     }
 }
 
+/// How beat/audio motion drives stage 2D transform parameters (`x`, `y`, `scale`, `rotation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TransformMotionMode {
+    /// One-way pulse outward on the beat / signal (`0..1`).
+    #[default]
+    Unipolar,
+    /// Alternates direction on even/odd beats (`-1..+1`, returns to center when silent).
+    Bipolar,
+    /// Deterministic beat-seeded random direction and amplitude per beat (`-1..+1`).
+    Wiggle,
+}
+
+fn default_transform_react_source() -> AudioModSource {
+    AudioModSource::Beat
+}
+
+fn default_transform_variability() -> f32 {
+    0.5
+}
+
+fn default_transform_smooth() -> f32 {
+    0.35
+}
+
+/// Beat/audio-reactive 2D stage motion added on top of [`ClipTransform`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransformReact {
+    /// Driving analysis signal (`Beat` by default, or `Low`/`Mid`/`High`/`Loudness`/`Brightness`/`Onset`/`None`).
+    #[serde(default = "default_transform_react_source")]
+    pub source: AudioModSource,
+    /// Waveform shape (`Unipolar`, `Bipolar`, or `Wiggle`).
+    #[serde(default)]
+    pub mode: TransformMotionMode,
+    /// Horizontal beat motion depth in `-1.0..=1.0` (±25% of stage width at ±1.0).
+    #[serde(default)]
+    pub move_x: f32,
+    /// Vertical beat motion depth in `-1.0..=1.0` (±25% of stage height at ±1.0).
+    #[serde(default)]
+    pub move_y: f32,
+    /// Scale / zoom beat punch depth in `-1.0..=1.0` (±40% scale delta at ±1.0).
+    #[serde(default)]
+    pub scale: f32,
+    /// Rotation beat motion depth in `-1.0..=1.0` (±45 deg at ±1.0).
+    #[serde(default)]
+    pub rotation: f32,
+    /// Random amplitude spread in `0.0..=1.0` (used by `Wiggle` mode).
+    #[serde(default = "default_transform_variability")]
+    pub variability: f32,
+    /// Envelope response in `0.0..=1.0`: `0.0` = snappy beat punch/recoil, `1.0` = smooth beat-to-beat glide/sway.
+    #[serde(default = "default_transform_smooth")]
+    pub smooth: f32,
+}
+
+impl Default for TransformReact {
+    fn default() -> Self {
+        Self {
+            source: AudioModSource::Beat,
+            mode: TransformMotionMode::Unipolar,
+            move_x: 0.0,
+            move_y: 0.0,
+            scale: 0.0,
+            rotation: 0.0,
+            variability: default_transform_variability(),
+            smooth: default_transform_smooth(),
+        }
+    }
+}
+
+impl TransformReact {
+    /// True when no axis has non-zero motion or the driving source is `Off`.
+    pub fn is_inactive(self) -> bool {
+        self.source == AudioModSource::None
+            || (self.move_x.abs() < 1e-5
+                && self.move_y.abs() < 1e-5
+                && self.scale.abs() < 1e-5
+                && self.rotation.abs() < 1e-5)
+    }
+
+    /// Replace non-finite values with safe defaults and clamp normalized bounds.
+    pub fn sanitized(self) -> Self {
+        let clamp_signed = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        let clamp_unit = |v: f32, fallback: f32| {
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+        };
+        Self {
+            source: self.source,
+            mode: self.mode,
+            move_x: clamp_signed(self.move_x),
+            move_y: clamp_signed(self.move_y),
+            scale: clamp_signed(self.scale),
+            rotation: clamp_signed(self.rotation),
+            variability: clamp_unit(self.variability, default_transform_variability()),
+            smooth: clamp_unit(self.smooth, default_transform_smooth()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -266,6 +363,9 @@ pub struct Clip {
     /// Stage 2D placement (`x`, `y`, `scale`, `rotation`), identity by default.
     #[serde(default)]
     pub transform: ClipTransform,
+    /// Beat/audio-reactive 2D stage motion layered on top of `transform`.
+    #[serde(default)]
+    pub transform_react: TransformReact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -276,6 +376,8 @@ pub enum BlendMode {
     Screen,
     Multiply,
     LumaKey,
+    /// Overwrites lower layers with just this layer's image and opacity (no blending).
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -375,6 +477,8 @@ pub struct Preset {
     pub video: Option<String>,
     #[serde(default)]
     pub transform: ClipTransform,
+    #[serde(default)]
+    pub transform_react: TransformReact,
 }
 
 /// Crossfader bus assignment persisted in project files.
