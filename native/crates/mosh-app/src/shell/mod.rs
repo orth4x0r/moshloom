@@ -20,7 +20,7 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::core::{default_project, window_title};
-use crate::editor::model::Command as EditorCommand;
+use crate::editor::model::{Command as EditorCommand, EditorError, EditorOutcome};
 use crate::editor::ui::{AlsSummary, BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
@@ -117,8 +117,11 @@ impl Shell {
             ..EditorUi::default()
         };
         editor_ui.song.volume = settings.song_volume;
+        editor_ui.master.mosh_disabled = settings.mosh_disabled;
         if let Some(path) = path.as_deref() {
             editor_ui.project_path = path.to_string();
+        } else {
+            editor_ui.show_quickstart = true;
         }
         if let Some(summary) = als_summary {
             editor_ui.als_path = summary.path.clone();
@@ -386,23 +389,17 @@ impl Shell {
         }
     }
 
-    fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) {
+    fn run_editor_commands(&mut self, commands: Vec<EditorCommand>) -> bool {
         let mut applied = false;
+        let mut all_ok = true;
         let mut live_events = Vec::new();
         let mut mix_shifted = false;
+        let auto_path = crate::settings::autosave_path();
         for command in commands {
             let is_save = matches!(
                 command,
                 EditorCommand::Save | EditorCommand::SaveProject { .. }
             );
-            let is_open = matches!(command, EditorCommand::OpenProject { .. });
-            if is_save {
-                let layer_count = self.model.project().session.layers.len();
-                self.model.sync_project_metadata(
-                    self.custom_shader_paths.clone(),
-                    self.editor_ui.layer_mix.to_saved(layer_count),
-                );
-            }
             let file = match &command {
                 EditorCommand::OpenProject { path } | EditorCommand::SaveProject { path } => {
                     Some(path.clone())
@@ -410,28 +407,28 @@ impl Shell {
                 EditorCommand::Save => self.model.path().map(str::to_string),
                 _ => None,
             };
-            let removed_layer = match &command {
-                EditorCommand::RemoveLayer(layer) => Some(*layer),
-                _ => None,
-            };
+            let is_autosave_file = file
+                .as_deref()
+                .zip(auto_path.as_deref())
+                .is_some_and(|(p, auto)| paths_match(Path::new(p), auto));
             applied = true;
-            let Ok(outcome) = self.model.apply(command) else {
+            let Ok(outcome_res) = apply_with_mix_sync(
+                &mut self.model,
+                &mut self.editor_ui.layer_mix,
+                &mut self.custom_shader_paths,
+                command,
+            ) else {
+                all_ok = false;
                 continue;
             };
-            if is_save {
-                if let Some(auto) = crate::settings::autosave_path() {
-                    let _ = std::fs::remove_file(auto);
-                }
-                self.editor_ui.autosave_available = false;
-            }
-            if is_open {
-                let proj = self.model.project();
-                let restored_mix =
-                    LayerMix::from_saved(&proj.layer_mix, proj.session.layers.len());
-                self.editor_ui.layer_mix = restored_mix;
+            if outcome_res.mix_shifted {
                 mix_shifted = true;
-                let shader_paths = proj.custom_shaders.clone();
-                self.custom_shader_paths = shader_paths.clone();
+            }
+            if outcome_res.reset_ui {
+                self.editor_ui.project_path = "show.ron".to_string();
+                self.editor_ui.selected_layer = 0;
+            }
+            if let Some(shader_paths) = outcome_res.opened_shaders {
                 for sp in shader_paths {
                     let p = PathBuf::from(&sp);
                     if p.is_file() {
@@ -439,28 +436,32 @@ impl Shell {
                     }
                 }
             }
-            if let Some(layer) = removed_layer {
-                self.editor_ui.layer_mix.remove_layer(layer);
-                mix_shifted = true;
+            if is_save {
+                if let Some(auto) = auto_path.as_deref() {
+                    if should_remove_autosave(self.model.path().map(Path::new), auto) {
+                        let _ = std::fs::remove_file(auto);
+                        self.editor_ui.autosave_available = false;
+                    }
+                } else {
+                    self.editor_ui.autosave_available = false;
+                }
             }
-            if let Some(mode) = outcome.set_mode {
+            if let Some(mode) = outcome_res.outcome.set_mode {
                 self.send(Command::SetMode(mode));
             }
-            if let Some(event) = outcome.launch {
+            if let Some(event) = outcome_res.outcome.launch {
                 self.send(Command::Control(event));
             }
-            live_events.extend(outcome.live);
-            if let Some(path) = file {
+            live_events.extend(outcome_res.outcome.live);
+            if let Some(path) = file
+                && !is_autosave_file
+            {
                 self.editor_ui.note_recent(&path);
                 self.editor_ui.project_path = path;
                 write_recent(&self.editor_ui.recent);
             }
         }
-        let before_mix = self.editor_ui.layer_mix;
-        self.editor_ui
-            .layer_mix
-            .clamp_layers(self.model.project().session.layers.len());
-        if mix_shifted || self.editor_ui.layer_mix != before_mix {
+        if mix_shifted {
             self.send(Command::SetLayerMix(self.editor_ui.layer_mix));
         }
         if let Some(project) = self.model.handoff() {
@@ -478,6 +479,7 @@ impl Shell {
                 editor.request_paint(Instant::now());
             }
         }
+        all_ok
     }
 
     fn run_ui_requests(&mut self) {
@@ -517,7 +519,9 @@ impl Shell {
                 UiAction::ScrubArrangement(ppq) => self.send(Command::ScrubArrangement(ppq)),
                 UiAction::UpdateSettings(next) => {
                     next.save();
+                    self.editor_ui.master.mosh_disabled = next.mosh_disabled;
                     self.editor_ui.settings = next.clone();
+                    self.send(Command::SetMasterMix(self.editor_ui.master));
                     self.send(Command::UpdateSettings(next));
                 }
                 UiAction::RefreshDevices => {
@@ -554,9 +558,19 @@ impl Shell {
                         && auto.is_file()
                     {
                         let s = auto.to_string_lossy().to_string();
-                        self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]);
-                        self.editor_ui.autosave_available = false;
-                        self.model.note("recovered autosave snapshot — use Save As to pick a project file");
+                        if self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]) {
+                            self.model.clear_path();
+                            if paths_match(Path::new(&self.editor_ui.project_path), &auto) {
+                                self.editor_ui.project_path = "show.ron".to_string();
+                            }
+                            self.editor_ui.autosave_available = false;
+                            self.model
+                                .note("recovered autosave snapshot — use Save As to pick a project file");
+                            self.update_title();
+                            if let Some(editor) = self.editor.as_mut() {
+                                editor.request_paint(Instant::now());
+                            }
+                        }
                     }
                 }
                 UiAction::DismissAutosave => {
@@ -567,21 +581,23 @@ impl Shell {
                 }
                 UiAction::ConfirmQuitSave => {
                     if self.model.path().is_some() {
-                        self.run_editor_commands(vec![EditorCommand::Save]);
-                        self.pending_exit = true;
+                        if self.run_editor_commands(vec![EditorCommand::Save]) {
+                            self.pending_exit = true;
+                        }
                     } else {
                         self.pending_quit_after_save = true;
                         let proxy = self.proxy.clone();
                         let default_name = self.editor_ui.project_path.clone();
-                        let _ = std::thread::Builder::new()
+                        if std::thread::Builder::new()
                             .name("mosh-project-save-quit".into())
                             .spawn(move || {
-                                if let Some(path) =
-                                    crate::win::save_project_file_dialog(&default_name)
-                                {
-                                    let _ = proxy.send_event(UserEvent::PickedSaveProject(path));
-                                }
-                            });
+                                let picked = crate::win::save_project_file_dialog(&default_name);
+                                let _ = proxy.send_event(UserEvent::PickedSaveProject(picked));
+                            })
+                            .is_err()
+                        {
+                            self.pending_quit_after_save = false;
+                        }
                     }
                 }
                 UiAction::ConfirmQuitDiscard => {
@@ -622,6 +638,7 @@ impl Shell {
                         });
                 }
                 UiAction::PickSaveProject => {
+                    self.pending_quit_after_save = false;
                     let proxy = self.proxy.clone();
                     let default_name = self
                         .model
@@ -631,9 +648,8 @@ impl Shell {
                     let _ = std::thread::Builder::new()
                         .name("mosh-project-save".into())
                         .spawn(move || {
-                            if let Some(path) = crate::win::save_project_file_dialog(&default_name) {
-                                let _ = proxy.send_event(UserEvent::PickedSaveProject(path));
-                            }
+                            let picked = crate::win::save_project_file_dialog(&default_name);
+                            let _ = proxy.send_event(UserEvent::PickedSaveProject(picked));
                         });
                 }
                 UiAction::PickVideoFile(clip_id) => {
@@ -955,6 +971,7 @@ impl Shell {
         match ext.as_str() {
             "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => {
                 self.editor_ui.browser_tab = BrowserTab::Songs;
+                self.editor_ui.perform_mode = false;
                 if !self.model.panels().browser {
                     self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
                 }
@@ -1009,7 +1026,7 @@ impl Shell {
             }
             _ => {
                 self.model.note(format!(
-                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a · als/asd · mp4/mov · wgsl · ron)"
+                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · als/asd · mp4/mov · wgsl · ron)"
                 ));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
@@ -1025,6 +1042,7 @@ impl Shell {
             Ok(info) => {
                 self.editor_ui.als_summary = Some(als_summary_from(&path, &info));
                 self.editor_ui.browser_tab = BrowserTab::Songs;
+                self.editor_ui.perform_mode = false;
                 if !self.model.panels().browser {
                     self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
                 }
@@ -1042,6 +1060,7 @@ impl Shell {
 
     fn import_asd_path(&mut self, path: PathBuf) {
         self.editor_ui.browser_tab = BrowserTab::Songs;
+        self.editor_ui.perform_mode = false;
         if !self.model.panels().browser {
             self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
         }
@@ -1097,6 +1116,147 @@ impl Shell {
             let _ = thread.join();
         }
     }
+}
+
+struct AppliedCommand {
+    outcome: EditorOutcome,
+    mix_shifted: bool,
+    reset_ui: bool,
+    opened_shaders: Option<Vec<String>>,
+}
+
+/// Apply one `EditorCommand` while keeping `layer_mix` and `custom_shader_paths` synchronized
+/// across `OpenProject`, `NewProject`, `AddLayer`, `RemoveLayer`, `Undo`, `Redo`, and `Save`.
+fn apply_with_mix_sync(
+    model: &mut EditorModel,
+    layer_mix: &mut LayerMix,
+    custom_shader_paths: &mut Vec<String>,
+    command: EditorCommand,
+) -> Result<AppliedCommand, EditorError> {
+    let is_save = matches!(
+        command,
+        EditorCommand::Save | EditorCommand::SaveProject { .. }
+    );
+    let is_open = matches!(command, EditorCommand::OpenProject { .. });
+    let is_new = matches!(command, EditorCommand::NewProject);
+    let is_undo = matches!(command, EditorCommand::Undo);
+    let is_redo = matches!(command, EditorCommand::Redo);
+    let is_layer_struct = matches!(
+        command,
+        EditorCommand::AddLayer | EditorCommand::RemoveLayer(_)
+    );
+    let removed_layer = match &command {
+        EditorCommand::RemoveLayer(layer) => Some(*layer),
+        _ => None,
+    };
+    let before_layers = model.project().session.layers.len();
+    if is_save || is_layer_struct || is_undo || is_redo {
+        model.sync_project_metadata(
+            custom_shader_paths.clone(),
+            layer_mix.to_saved(before_layers),
+        );
+    }
+    let outcome = model.apply(command)?;
+    let mut mix_shifted = false;
+    let mut reset_ui = false;
+    let mut opened_shaders = None;
+    if is_open {
+        let proj = model.project();
+        *layer_mix = LayerMix::from_saved(&proj.layer_mix, proj.session.layers.len());
+        mix_shifted = true;
+        let shader_paths = proj.custom_shaders.clone();
+        *custom_shader_paths = shader_paths.clone();
+        opened_shaders = Some(shader_paths);
+    }
+    if is_new {
+        *layer_mix = LayerMix::default();
+        mix_shifted = true;
+        custom_shader_paths.clear();
+        reset_ui = true;
+    }
+    if let Some(layer) = removed_layer {
+        layer_mix.remove_layer(layer);
+        mix_shifted = true;
+    }
+    if is_layer_struct {
+        let after_layers = model.project().session.layers.len();
+        model.sync_project_metadata(
+            custom_shader_paths.clone(),
+            layer_mix.to_saved(after_layers),
+        );
+    }
+    if is_undo || is_redo {
+        let after_layers = model.project().session.layers.len();
+        if after_layers != before_layers {
+            let proj = model.project();
+            if proj.layer_mix.len() == after_layers.min(8) {
+                *layer_mix = LayerMix::from_saved(&proj.layer_mix, after_layers);
+                mix_shifted = true;
+            }
+        }
+    }
+    let before_clamp = *layer_mix;
+    layer_mix.clamp_layers(model.project().session.layers.len());
+    if *layer_mix != before_clamp {
+        mix_shifted = true;
+    }
+    Ok(AppliedCommand {
+        outcome,
+        mix_shifted,
+        reset_ui,
+        opened_shaders,
+    })
+}
+
+fn normalize_lexical(path: &Path) -> String {
+    use std::path::Component;
+    let mut parts: Vec<String> = Vec::new();
+    let mut prefix_or_root = String::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_or_root.push_str(&p.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => {
+                prefix_or_root.push(std::path::MAIN_SEPARATOR);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = parts.pop();
+            }
+            Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = prefix_or_root;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 && !out.ends_with(std::path::MAIN_SEPARATOR) {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let na = normalize_lexical(a);
+    let nb = normalize_lexical(b);
+    #[cfg(windows)]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+fn should_remove_autosave(saved_path: Option<&Path>, autosave: &Path) -> bool {
+    saved_path.is_some_and(|saved| !paths_match(saved, autosave))
 }
 
 /// Where the stage is, for the log.
@@ -1403,6 +1563,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             UserEvent::PickedSongs(paths) => {
                 self.editor_ui.browser_tab = BrowserTab::Songs;
+                self.editor_ui.perform_mode = false;
                 if !self.model.panels().browser {
                     self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
                 }
@@ -1437,14 +1598,20 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.editor_ui.project_path = s.clone();
                 self.run_editor_commands(vec![EditorCommand::OpenProject { path: s }]);
             }
-            UserEvent::PickedSaveProject(path) => {
+            UserEvent::PickedSaveProject(Some(path)) => {
                 let s = path.to_string_lossy().to_string();
-                self.editor_ui.project_path = s.clone();
-                self.run_editor_commands(vec![EditorCommand::SaveProject { path: s }]);
-                if self.pending_quit_after_save {
-                    self.pending_quit_after_save = false;
+                let saved =
+                    self.run_editor_commands(vec![EditorCommand::SaveProject { path: s.clone() }]);
+                if saved {
+                    self.editor_ui.project_path = s;
+                }
+                let quit_after = std::mem::take(&mut self.pending_quit_after_save);
+                if quit_after && saved {
                     self.pending_exit = true;
                 }
+            }
+            UserEvent::PickedSaveProject(None) => {
+                self.pending_quit_after_save = false;
             }
             UserEvent::PickedVideoFile(clip, path) => {
                 let s = path.to_string_lossy().to_string();
@@ -1788,5 +1955,127 @@ mod tests {
             "after rebuilding the slots the first mosh frame was not an I-frame \
              ({rebuilt:.2}/255 from the scene): the buffer that survived held black"
         );
+    }
+
+    #[test]
+    fn autosave_guard_refuses_deleting_saved_destination_and_recovery_clears_path() {
+        use std::path::{Path, PathBuf};
+        use super::should_remove_autosave;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ilana_autosave_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let auto = dir.join("autosave.ron");
+        let show = dir.join("my_show.ron");
+        let proj = crate::core::default_project();
+        mosh_show::io::save(&proj, &auto).expect("write autosave");
+
+        assert!(!should_remove_autosave(None, &auto));
+        assert!(!should_remove_autosave(Some(&auto), &auto));
+        let alt_auto = PathBuf::from(auto.to_string_lossy().replace('\\', "/").to_uppercase());
+        assert!(!should_remove_autosave(Some(&alt_auto), &auto));
+        assert!(should_remove_autosave(Some(&show), &auto));
+
+        let mut model = super::EditorModel::new(crate::core::default_project());
+        let mut mix = super::LayerMix::default();
+        let mut shaders = Vec::new();
+        super::apply_with_mix_sync(
+            &mut model,
+            &mut mix,
+            &mut shaders,
+            super::EditorCommand::OpenProject {
+                path: auto.to_string_lossy().to_string(),
+            },
+        )
+        .expect("open autosave");
+        model.clear_path();
+        assert_eq!(model.path(), None);
+        assert!(model.modified());
+        assert_eq!(
+            model.apply(super::EditorCommand::Save),
+            Err(super::EditorError::NoPath)
+        );
+
+        super::apply_with_mix_sync(
+            &mut model,
+            &mut mix,
+            &mut shaders,
+            super::EditorCommand::SaveProject {
+                path: show.to_string_lossy().to_string(),
+            },
+        )
+        .expect("save real project");
+        assert!(should_remove_autosave(model.path().map(Path::new), &auto));
+        std::fs::remove_file(&auto).expect("remove autosave");
+        assert!(!auto.exists());
+        assert!(show.is_file());
+
+        let _ = std::fs::remove_file(&show);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn remove_layer_undo_and_redo_preserve_layer_mix_alignment() {
+        use crate::monitor::CrossfaderBus;
+
+        let mut model = super::EditorModel::new(crate::core::default_project());
+        let mut mix = super::LayerMix::default();
+        let mut shaders = vec!["custom.wgsl".to_string()];
+
+        // Default project has 2 layers; add a 3rd so we can delete middle layer (index 1).
+        super::apply_with_mix_sync(
+            &mut model,
+            &mut mix,
+            &mut shaders,
+            super::EditorCommand::AddLayer,
+        )
+        .expect("add layer 3");
+        assert_eq!(model.project().session.layers.len(), 3);
+
+        mix.bypass[2] = true;
+        mix.bus[1] = CrossfaderBus::A;
+        mix.bus[2] = CrossfaderBus::B;
+
+        // Remove layer 1 -> layer 2 shifts onto index 1.
+        super::apply_with_mix_sync(
+            &mut model,
+            &mut mix,
+            &mut shaders,
+            super::EditorCommand::RemoveLayer(1),
+        )
+        .expect("remove layer 1");
+        assert_eq!(model.project().session.layers.len(), 2);
+        assert!(!mix.bypass[2]);
+        assert!(mix.bypass[1]);
+        assert_eq!(mix.bus[1], CrossfaderBus::B);
+
+        // Undo restores 3 layers and original LayerMix alignment.
+        super::apply_with_mix_sync(&mut model, &mut mix, &mut shaders, super::EditorCommand::Undo)
+            .expect("undo remove layer");
+        assert_eq!(model.project().session.layers.len(), 3);
+        assert!(!mix.bypass[1]);
+        assert!(mix.bypass[2]);
+        assert_eq!(mix.bus[1], CrossfaderBus::A);
+        assert_eq!(mix.bus[2], CrossfaderBus::B);
+
+        // Redo re-applies removal and shifted LayerMix.
+        super::apply_with_mix_sync(&mut model, &mut mix, &mut shaders, super::EditorCommand::Redo)
+            .expect("redo remove layer");
+        assert_eq!(model.project().session.layers.len(), 2);
+        assert!(mix.bypass[1]);
+        assert_eq!(mix.bus[1], CrossfaderBus::B);
+
+        // NewProject resets LayerMix and custom_shader_paths cleanly.
+        super::apply_with_mix_sync(
+            &mut model,
+            &mut mix,
+            &mut shaders,
+            super::EditorCommand::NewProject,
+        )
+        .expect("new project");
+        assert_eq!(mix, super::LayerMix::default());
+        assert!(shaders.is_empty());
     }
 }

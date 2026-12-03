@@ -112,12 +112,21 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let offset = vec2<i32>(i32(-shift.x + round(flow.x)), i32(-shift.y + round(flow.y)));
     let at = vec2<i32>(mirror(pixel.x + offset.x, res.x), mirror(pixel.y + offset.y, res.y));
 
-    var c = textureLoad(bufT, at, 0).rgb;
+    let buf = textureLoad(bufT, at, 0);
+    var c = buf.rgb;
+    var a = buf.a;
     if (f.skipres < 0.5) {
-        let fresh = textureLoad(srcT, pixel, 0).rgb;
-        let previous = textureLoad(prvT, pixel, 0).rgb;
-        c = c + fresh - previous;
-        c = mix(c, fresh, clamp(f.leak, 0.0, 1.0));
+        let fresh = textureLoad(srcT, pixel, 0);
+        let previous = textureLoad(prvT, pixel, 0);
+        let leak = clamp(f.leak, 0.0, 1.0);
+        c = c + fresh.rgb - previous.rgb;
+        c = mix(c, fresh.rgb, leak);
+        a = clamp(a + fresh.a - previous.a, 0.0, 1.0);
+        a = mix(a, fresh.a, leak);
     }
-    return vec4<f32>(clamp(c, vec3<f32>(-0.15), vec3<f32>(1.15)), 1.0);
+    let a_out = clamp(a, 0.0, 1.0);
+    return vec4<f32>(
+        clamp(c, vec3<f32>(-0.15 * a_out), vec3<f32>(1.15 * a_out)),
+        a_out,
+    );
 }

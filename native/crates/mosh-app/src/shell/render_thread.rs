@@ -30,6 +30,8 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 const ERROR_REPEAT: Duration = Duration::from_secs(10);
 const IDLE_TICK: Duration = Duration::from_millis(16);
+/// Maximum width of UI preview frames forwarded while full-res export (`MP4` / `Spout2`) runs.
+const EXPORT_UI_PREVIEW_MAX_WIDTH: u32 = 480;
 /// Commands from the window thread to the render thread.
 pub(super) enum Command {
     Resize(u32, u32),
@@ -156,8 +158,8 @@ pub enum UserEvent {
     PickedAls(PathBuf),
     /// A `.ron` show project selected in the background Open File dialog.
     PickedOpenProject(PathBuf),
-    /// A `.ron` destination chosen in the background Save As dialog.
-    PickedSaveProject(PathBuf),
+    /// A `.ron` destination chosen in the background Save As dialog (`None` when canceled).
+    PickedSaveProject(Option<PathBuf>),
     /// A video file selected for an overlay clip in the background Open File dialog.
     PickedVideoFile(ClipId, PathBuf),
 }
@@ -212,6 +214,9 @@ pub(super) struct RenderThread {
     recorder: Option<VideoRecorder>,
     /// Active Spout2 + Windows shared-memory virtual output, if enabled.
     virtual_out: Option<VirtualOutput>,
+    /// Reusable RGBA resize scratch buffers for recorder / virtual output dimension mismatches.
+    rec_resize_buf: Vec<u8>,
+    vout_resize_buf: Vec<u8>,
     /// Live user preferences (Audio input, MIDI port, Recording config, GPU choice).
     settings: AppSettings,
     /// Last reported tempo BPM (used by ÷2 / ×2 nudge).
@@ -262,7 +267,10 @@ impl RenderThread {
             handle,
             monitor,
             size,
-            master: MasterMix::default(),
+            master: MasterMix {
+                mosh_disabled: settings.mosh_disabled,
+                ..MasterMix::default()
+            },
             layer_mix,
             selected_clip: None,
             rx,
@@ -285,6 +293,8 @@ impl RenderThread {
             last_sent_song: SongState::default(),
             recorder: None,
             virtual_out: None,
+            rec_resize_buf: Vec::new(),
+            vout_resize_buf: Vec::new(),
             settings,
             last_tempo_bpm: 120.0,
             last_midi_port: None,
@@ -448,6 +458,13 @@ impl RenderThread {
             }
             Command::UpdateSettings(next) => {
                 let gpu_changed = next.gpu_choice != self.settings.gpu_choice;
+                if self.master.mosh_disabled != next.mosh_disabled {
+                    self.master.mosh_disabled = next.mosh_disabled;
+                    self.hold_dirty = true;
+                    if self.master.hold {
+                        self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
+                    }
+                }
                 self.core.set_audio_config(AudioCaptureConfig {
                     kind: next.audio_mode.capture_kind(),
                     device: next.audio_device.clone(),
@@ -770,15 +787,44 @@ impl RenderThread {
                         }
                         if let Some(picture) = outcome.preview {
                             if let Some(rec) = self.recorder.as_mut() {
-                                rec.push_rgba(picture.width, picture.height, &picture.rgba);
+                                let (rw, rh) = rec.size();
+                                if (picture.width, picture.height) == (rw, rh) {
+                                    rec.push_rgba(picture.width, picture.height, &picture.rgba);
+                                } else if resize_rgba_into(
+                                    picture.width,
+                                    picture.height,
+                                    &picture.rgba,
+                                    rw,
+                                    rh,
+                                    &mut self.rec_resize_buf,
+                                ) {
+                                    rec.push_rgba(rw, rh, &self.rec_resize_buf);
+                                }
                             }
                             if let Some(vout) = self.virtual_out.as_mut() {
-                                vout.publish_rgba(picture.width, picture.height, &picture.rgba);
+                                let (vw, vh) = vout.size();
+                                if (picture.width, picture.height) == (vw, vh) {
+                                    vout.publish_rgba(picture.width, picture.height, &picture.rgba);
+                                } else if resize_rgba_into(
+                                    picture.width,
+                                    picture.height,
+                                    &picture.rgba,
+                                    vw,
+                                    vh,
+                                    &mut self.vout_resize_buf,
+                                ) {
+                                    vout.publish_rgba(vw, vh, &self.vout_resize_buf);
+                                }
                             }
                             let send_ui = self.preview_on
                                 && (!export_active || self.preview_send_clock.due(frame_start));
                             if send_ui {
-                                let _ = self.proxy.send_event(UserEvent::Preview(picture));
+                                let ui_picture = if export_active {
+                                    downscale_preview_picture(picture, self.preview_width)
+                                } else {
+                                    picture
+                                };
+                                let _ = self.proxy.send_event(UserEvent::Preview(ui_picture));
                             }
                         }
                         for (key, picture) in outcome.thumbs {
@@ -1135,6 +1181,182 @@ pub(super) fn render_main(mut thread: RenderThread) {
             thread.retry_at = Some(Instant::now() + RETRY_AFTER);
             std::thread::sleep(RETRY_AFTER);
         }
+    }
+}
+
+/// Fixed-point bilinear RGBA8 resize into a reusable destination buffer.
+/// Returns `false` if any dimension is zero, overflows, or `src` is too short.
+fn resize_rgba_into(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut Vec<u8>,
+) -> bool {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let Some(src_bytes) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(dst_bytes) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if src.len() < src_bytes {
+        return false;
+    }
+    dst.resize(dst_bytes, 0);
+    if (src_w, src_h) == (dst_w, dst_h) {
+        dst.copy_from_slice(&src[..src_bytes]);
+        return true;
+    }
+
+    let sw_f = src_w as f32;
+    let dw_f = dst_w as f32;
+    let max_sx = (src_w - 1) as f32;
+    let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|dx| {
+            let sx = ((dx as f32 + 0.5) * sw_f / dw_f - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = ((sx - x0 as f32) * 256.0).round() as u32;
+            ((x0 as usize) * 4, (x1 as usize) * 4, fx)
+        })
+        .collect();
+
+    let sh_f = src_h as f32;
+    let dh_f = dst_h as f32;
+    let max_sy = (src_h - 1) as f32;
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+
+    for dy in 0..dst_h as usize {
+        let sy = ((dy as f32 + 0.5) * sh_f / dh_f - 0.5).clamp(0.0, max_sy);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = ((sy - y0 as f32) * 256.0).round() as u32;
+        let iy = 256 - fy;
+
+        let row0 = &src[(y0 as usize) * src_stride..(y0 as usize + 1) * src_stride];
+        let row1 = &src[(y1 as usize) * src_stride..(y1 as usize + 1) * src_stride];
+        let out_row = &mut dst[dy * dst_stride..(dy + 1) * dst_stride];
+
+        for (dx, &(x0, x1, fx)) in x_lut.iter().enumerate() {
+            let ix = 256 - fx;
+            let w00 = ix * iy;
+            let w10 = fx * iy;
+            let w01 = ix * fy;
+            let w11 = fx * fy;
+            let dst_px = dx * 4;
+            for c in 0..4 {
+                let p00 = u32::from(row0[x0 + c]);
+                let p10 = u32::from(row0[x1 + c]);
+                let p01 = u32::from(row1[x0 + c]);
+                let p11 = u32::from(row1[x1 + c]);
+                let acc = p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11 + 32_768;
+                out_row[dst_px + c] = (acc >> 16) as u8;
+            }
+        }
+    }
+    true
+}
+
+/// Downscale a full-resolution export picture to UI preview size before crossing to the OpenGL thread.
+fn downscale_preview_picture(picture: Picture, preview_width: u32) -> Picture {
+    let max_w = preview_width.clamp(16, EXPORT_UI_PREVIEW_MAX_WIDTH);
+    let (tw, th) = crate::preview::preview_size((picture.width, picture.height), max_w);
+    if picture.width <= tw && picture.height <= th {
+        return picture;
+    }
+    let mut rgba = Vec::new();
+    if resize_rgba_into(picture.width, picture.height, &picture.rgba, tw, th, &mut rgba) {
+        Picture {
+            width: tw,
+            height: th,
+            rgba,
+        }
+    } else {
+        picture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_rgba_handles_downscale_and_upscale_for_virtual_out_mismatch() {
+        // 1920x1080 -> 1280x720 with solid color preserves every pixel.
+        let mut src_1080 = vec![0u8; 1920 * 1080 * 4];
+        for px in src_1080.as_chunks_mut::<4>().0 {
+            *px = [20, 140, 220, 255];
+        }
+        let mut dst_720 = Vec::new();
+        assert!(resize_rgba_into(1920, 1080, &src_1080, 1280, 720, &mut dst_720));
+        assert_eq!(dst_720.len(), 1280 * 720 * 4);
+        assert_eq!(&dst_720[0..4], &[20, 140, 220, 255]);
+        assert_eq!(
+            &dst_720[dst_720.len() - 4..],
+            &[20, 140, 220, 255]
+        );
+
+        // Publish the resized mismatched frame to a test VirtualOutput.
+        let name = format!("Local\\ilanaVisual_MismatchTest_{}", std::process::id());
+        let mut vout = VirtualOutput::open(&name, 1280, 720).expect("open shm");
+        vout.publish_rgba(1280, 720, &dst_720);
+        assert_eq!(vout.frames_published(), 1);
+
+        // 1280x720 -> 1920x1080 upscale preserves quadrant colors.
+        let mut src_720 = vec![0u8; 1280 * 720 * 4];
+        for y in 0..720usize {
+            for x in 0..1280usize {
+                let off = (y * 1280 + x) * 4;
+                if x < 640 && y < 360 {
+                    src_720[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    src_720[off..off + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let mut dst_1080 = Vec::new();
+        assert!(resize_rgba_into(1280, 720, &src_720, 1920, 1080, &mut dst_1080));
+        assert_eq!(dst_1080.len(), 1920 * 1080 * 4);
+        assert_eq!(&dst_1080[0..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            &dst_1080[dst_1080.len() - 4..],
+            &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn downscale_preview_picture_caps_1080p_export_for_ui() {
+        let full = Picture {
+            width: 1920,
+            height: 1080,
+            rgba: vec![99u8; 1920 * 1080 * 4],
+        };
+        let expanded = downscale_preview_picture(full.clone(), PREVIEW_WIDTH);
+        assert_eq!((expanded.width, expanded.height), (480, 270));
+        assert_eq!(expanded.rgba.len(), 480 * 270 * 4);
+
+        let compact = downscale_preview_picture(full, PREVIEW_WIDTH_COMPACT);
+        assert_eq!((compact.width, compact.height), (384, 216));
+        assert_eq!(compact.rgba.len(), 384 * 216 * 4);
+
+        let small = Picture {
+            width: 384,
+            height: 216,
+            rgba: vec![77u8; 384 * 216 * 4],
+        };
+        let untouched = downscale_preview_picture(small.clone(), PREVIEW_WIDTH);
+        assert_eq!(untouched, small);
     }
 }
 

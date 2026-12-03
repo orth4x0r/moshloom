@@ -18,24 +18,15 @@ use crate::core::SourceKind;
 use crate::editor::model::{ClipSource, Command, EditorModel, View, catalog, new_clip};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
-use crate::editor::ui::{BrowserTab, DragPayload, EditorUi, UiAction, thumb_params};
+use crate::editor::ui::{
+    BrowserTab, DragPayload, EditorUi, PendingDestructive, UiAction, request_destructive,
+    thumb_params,
+};
 
 pub const WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
 /// Thumbnail slots of browser rows live far above any clip id.
 const SLOT_BASE: u64 = 1 << 40;
-
-const FX_CATALOG: [(EffectKind, &str, &str); 9] = [
-    (EffectKind::Mosh, "Mosh", "P-frame datamosh + bloom"),
-    (EffectKind::Echo, "Echo", "Temporal feedback trail"),
-    (EffectKind::Mirror, "Mirror", "Kaleidoscopic symmetry"),
-    (EffectKind::Fold, "Fold", "Recursive UV folding"),
-    (EffectKind::Streak, "Streak", "Directional pixel smear"),
-    (EffectKind::Crush, "Crush", "Bit-depth & posterize"),
-    (EffectKind::Zoom, "Zoom", "Radial tunnel feedback"),
-    (EffectKind::Spin, "Spin", "Angular vortex rotation"),
-    (EffectKind::Negative, "Negative", "Chromatic invert & flash"),
-];
 
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -65,6 +56,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.browser_tab = tabs[index];
     }
 
+    let tab_idx = match state.browser_tab {
+        BrowserTab::Visuals => 0,
+        BrowserTab::Fx => 1,
+        BrowserTab::Songs => 2,
+        BrowserTab::Presets => 3,
+        BrowserTab::Show => 4,
+    };
+
     if !matches!(state.browser_tab, BrowserTab::Songs | BrowserTab::Show) {
         let hint_text = match state.browser_tab {
             BrowserTab::Visuals => "filter visualizers & packs",
@@ -72,40 +71,143 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             BrowserTab::Presets => "filter presets",
             BrowserTab::Songs | BrowserTab::Show => "",
         };
+        let active_filter = if state.browser_tab == BrowserTab::Visuals {
+            &mut state.filter
+        } else {
+            &mut state.browser_filters[tab_idx]
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            let clear_w = if state.filter.is_empty() { 0.0 } else { 22.0 };
+            let clear_w = if active_filter.is_empty() { 0.0 } else { 24.0 };
             let edit_w = (ui.available_width() - clear_w).max(60.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.filter)
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(active_filter)
+                    .id_salt(("browser_search", tab_idx))
                     .hint_text(hint_text)
                     .desired_width(edit_w),
             );
-            if !state.filter.is_empty()
+            if state.focus_search {
+                search_resp.request_focus();
+                state.focus_search = false;
+            }
+            if !active_filter.is_empty()
                 && ui
-                    .add_sized(Vec2::new(19.0, 20.0), egui::Button::new("×"))
+                    .add_sized(Vec2::new(22.0, 24.0), egui::Button::new("×"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Clear search filter")
                     .clicked()
             {
-                state.filter.clear();
+                active_filter.clear();
             }
         });
+        if state.browser_tab == BrowserTab::Visuals {
+            state.browser_filters[0].clone_from(&state.filter);
+        }
     }
     ui.spacing_mut().item_spacing.y = 2.0;
-    let filter = state.filter.trim().to_lowercase();
-    let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
+    let filter = if state.browser_tab == BrowserTab::Visuals {
+        state.filter.trim().to_lowercase()
+    } else {
+        state.browser_filters[tab_idx].trim().to_lowercase()
+    };
 
     egui::ScrollArea::vertical()
         .id_salt("browser_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| match state.browser_tab {
-            BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, &matches, out),
-            BrowserTab::Fx => draw_fx(ui, model, &matches, out),
+            BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, out),
+            BrowserTab::Fx => draw_fx(ui, state, model, &filter, out),
             BrowserTab::Songs => draw_songs(ui, state, model, out),
-            BrowserTab::Presets => draw_presets(ui, state, model, &matches, out),
+            BrowserTab::Presets => draw_presets(ui, state, model, &filter, out),
             BrowserTab::Show => show_file(ui, state, model, out),
         });
+}
+
+fn empty_filter_state(ui: &mut egui::Ui, filter: &mut String) {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, theme::HOVER);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "No matches — Clear",
+        theme::small(),
+        if resp.hovered() {
+            theme::ACCENT
+        } else {
+            theme::DIM
+        },
+    );
+    if resp.clicked() {
+        filter.clear();
+    }
+}
+
+fn add_visualizer_clip(
+    state: &mut EditorUi,
+    model: &EditorModel,
+    vis_id: String,
+    out: &mut Vec<Command>,
+) {
+    let grid = &model.project().session;
+    let layers = grid.layers.len();
+    let scenes = grid.scenes.len();
+    let is_empty = |l: usize, s: usize| {
+        grid.scenes
+            .get(s)
+            .and_then(|row| row.cells.get(l))
+            .copied()
+            .flatten()
+            .is_none()
+    };
+    if let Some((l, s)) = state.selected_empty_cell.take()
+        && l < layers
+        && s < scenes
+        && is_empty(l, s)
+    {
+        out.push(Command::SetCell {
+            layer: l,
+            scene: s,
+            source: ClipSource::Visualizer(vis_id),
+        });
+        return;
+    }
+    if layers > 0 && scenes > 0 {
+        let active_l = state.selected_layer.min(layers - 1);
+        let active_s = model.selected_scene().unwrap_or(0).min(scenes - 1);
+        let found = is_empty(active_l, active_s)
+            .then_some((active_l, active_s))
+            .or_else(|| (0..layers).find(|&l| is_empty(l, active_s)).map(|l| (l, active_s)))
+            .or_else(|| (0..scenes).find(|&s| is_empty(active_l, s)).map(|s| (active_l, s)))
+            .or_else(|| {
+                (0..scenes).find_map(|s| (0..layers).find(|&l| is_empty(l, s)).map(|l| (l, s)))
+            });
+        if let Some((l, s)) = found {
+            out.push(Command::SetCell {
+                layer: l,
+                scene: s,
+                source: ClipSource::Visualizer(vis_id),
+            });
+            return;
+        }
+    }
+    if layers == 0 {
+        out.push(Command::AddLayer);
+    }
+    let target_layer = if layers == 0 {
+        0
+    } else {
+        state.selected_layer.min(layers - 1)
+    };
+    out.push(Command::AddScene);
+    out.push(Command::SetCell {
+        layer: target_layer,
+        scene: scenes,
+        source: ClipSource::Visualizer(vis_id),
+    });
 }
 
 fn draw_visuals(
@@ -113,9 +215,11 @@ fn draw_visuals(
     state: &mut EditorUi,
     model: &EditorModel,
     filter: &str,
-    matches: &impl Fn(&str) -> bool,
     out: &mut Vec<Command>,
 ) {
+    let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(filter);
+    let mut matched = 0usize;
+
     if !state.custom_shaders.is_empty() {
         let matching_custom: Vec<String> = state
             .custom_shaders
@@ -124,6 +228,7 @@ fn draw_visuals(
             .cloned()
             .collect();
         if !matching_custom.is_empty() {
+            matched += matching_custom.len();
             let group = "Custom WGSL";
             let folded = filter.is_empty() && state.folded.iter().any(|n| n == group);
             if group_heading(ui, group, matching_custom.len(), !folded) {
@@ -139,23 +244,28 @@ fn draw_visuals(
                     let used = model
                         .selected_clip()
                         .is_some_and(|clip| clip.visualizer == vis_id);
-                    let response = row(ui, &vis_id, name, Some("WGSL"), None, used);
+                    let (response, plus_clicked) =
+                        row_with_add(ui, &vis_id, name, Some("WGSL"), None, used);
                     if response.drag_started() {
                         response.dnd_set_drag_payload(DragPayload::Source(
                             ClipSource::Visualizer(vis_id.clone()),
                             name.clone(),
                         ));
                     }
-                    if response.double_clicked()
-                        && let Some(clip) = model.selected()
-                    {
-                        out.push(Command::SetVisualizer {
-                            clip,
-                            visualizer: vis_id,
-                        });
+                    if plus_clicked {
+                        add_visualizer_clip(state, model, vis_id.clone(), out);
+                    } else if response.double_clicked() {
+                        if let Some(clip) = model.selected() {
+                            out.push(Command::SetVisualizer {
+                                clip,
+                                visualizer: vis_id,
+                            });
+                        } else {
+                            add_visualizer_clip(state, model, vis_id, out);
+                        }
                     }
                     response.on_hover_text(
-                        "custom WGSL shader (hot-reloads automatically on save)\ndrag to a slot or double-click to assign",
+                        "Custom WGSL shader (hot-reloads automatically on save)\nClick + to add clip · Double-click to apply to selected · Drag to slot or lane",
                     );
                 }
             }
@@ -167,6 +277,7 @@ fn draw_visuals(
         if !matches(entry.name) && !matches(entry.group) {
             continue;
         }
+        matched += 1;
         if entry.group != group {
             group = entry.group;
             let count = catalog()
@@ -196,31 +307,43 @@ fn draw_visuals(
         let used = model
             .selected_clip()
             .is_some_and(|clip| clip.visualizer == entry.id);
-        let response = row(ui, entry.id, entry.name, None, texture, used);
+        let (response, plus_clicked) = row_with_add(ui, entry.id, entry.name, None, texture, used);
         if response.drag_started() {
             response.dnd_set_drag_payload(DragPayload::Source(
                 ClipSource::Visualizer(entry.id.to_string()),
                 entry.name.to_string(),
             ));
         }
-        if response.double_clicked()
-            && let Some(clip) = model.selected()
-        {
-            out.push(Command::SetVisualizer {
-                clip,
-                visualizer: entry.id.to_string(),
-            });
+        if plus_clicked {
+            add_visualizer_clip(state, model, entry.id.to_string(), out);
+        } else if response.double_clicked() {
+            if let Some(clip) = model.selected() {
+                out.push(Command::SetVisualizer {
+                    clip,
+                    visualizer: entry.id.to_string(),
+                });
+            } else {
+                add_visualizer_clip(state, model, entry.id.to_string(), out);
+            }
         }
         response.on_hover_text(
-            "drag to a slot or a lane to make a clip\ndouble-click: use it for the selected clip",
+            "Click + to add clip to Live Deck · Double-click to swap selected clip's visual\nDrag to any slot or timeline lane to place manually",
         );
+    }
+
+    if !filter.is_empty() && matched == 0 {
+        empty_filter_state(ui, &mut state.filter);
+        if state.filter.is_empty() {
+            state.browser_filters[0].clear();
+        }
     }
 }
 
 fn draw_fx(
     ui: &mut egui::Ui,
+    state: &mut EditorUi,
     model: &EditorModel,
-    matches: &impl Fn(&str) -> bool,
+    filter: &str,
     out: &mut Vec<Command>,
 ) {
     let selected = model.selected_clip();
@@ -231,10 +354,16 @@ fn draw_fx(
         hint(ui, "Click to toggle on selected clip · Drag onto any Session slot:");
         ui.add_space(4.0);
     }
-    for (kind, name, desc) in FX_CATALOG {
-        if !matches(name) && !matches(desc) {
+    let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(filter);
+    let mut matched = 0usize;
+    for &kind in widgets::ALL_EFFECTS {
+        let name = widgets::fx_name(kind);
+        let desc = widgets::fx_description(kind);
+        let short = widgets::fx_short_label(kind);
+        if !matches(name) && !matches(desc) && !matches(short) {
             continue;
         }
+        matched += 1;
         let active_idx = selected.and_then(|clip| clip.effects.iter().position(|s| s.kind == kind));
         let active = active_idx.is_some();
         let (rect, response) = ui.allocate_exact_size(
@@ -311,6 +440,9 @@ fn draw_fx(
             }
         }
     }
+    if !filter.is_empty() && matched == 0 {
+        empty_filter_state(ui, &mut state.browser_filters[1]);
+    }
 }
 
 fn format_mm_ss(seconds: f64) -> String {
@@ -354,7 +486,7 @@ fn draw_songs(
     ui.painter().text(
         add_rect.center(),
         Align2::CENTER_CENTER,
-        "+ Add Song (mp3/wav/flac/ogg/m4a)",
+        "+ Add Song (.mp3 / .wav…)",
         theme::small(),
         if add_resp.hovered() {
             theme::ON_ACCENT
@@ -372,7 +504,7 @@ fn draw_songs(
     let als_resp = als_resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(
-            "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n• .als imports song markers, time signatures, BPM, scenes & audio clips\n• .asd loads companion audio & locks exact Ableton warp-marker beat grid",
+            "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n- .als imports song markers, time signatures, BPM, scenes & audio clips\n- .asd loads companion audio & locks exact Ableton warp-marker beat grid",
         );
     ui.painter().rect_filled(
         als_rect,
@@ -429,7 +561,7 @@ fn draw_songs(
             0.0
         };
 
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 126.0), Sense::hover());
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 144.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
         ui.painter().rect_stroke(
             card,
@@ -444,32 +576,40 @@ fn draw_songs(
         );
 
         let inner = card.shrink2(Vec2::new(9.0, 6.0));
-        let status_lbl = if state.song.streaming {
-            if playing { "STREAMING" } else { "PAUSED (STRM)" }
-        } else if playing {
-            "NOW PLAYING"
+        // Eject button top-right.
+        let eject_w = 42.0;
+        let eject_rect = Rect::from_min_size(
+            Pos2::new(inner.right() - eject_w, inner.top() - 1.0),
+            Vec2::new(eject_w, 18.0),
+        );
+        let warp_inline = inner.width() >= 165.0;
+        let badge_w = 54.0;
+        let status_right = if state.song.asd_bpm.is_some() && warp_inline {
+            eject_rect.left() - badge_w - 8.0
         } else {
-            "PAUSED"
+            eject_rect.left() - 4.0
         };
-        ui.painter().text(
-            Pos2::new(inner.left(), inner.top()),
+        let status_lbl = if playing { "PLAYING" } else { "PAUSED" };
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                inner.min,
+                Pos2::new(status_right.max(inner.left() + 10.0), inner.top() + 16.0),
+            ),
             Align2::LEFT_TOP,
             status_lbl,
-            egui::FontId::proportional(9.0),
+            theme::small(),
             if playing { theme::ACCENT } else { theme::AMBER },
         );
-        if let Some(asd_bpm) = state.song.asd_bpm {
-            let badge_rect = Rect::from_min_size(
-                Pos2::new(inner.right() - 96.0, inner.top() - 2.0),
-                Vec2::new(52.0, 15.0),
-            );
+        let draw_warp = |ui: &mut egui::Ui, badge_rect: Rect, asd_bpm: f32| {
             ui.painter()
                 .rect_filled(badge_rect, 3.0, theme::ACCENT_DIM);
-            ui.painter().text(
-                badge_rect.center(),
+            clipped_text(
+                ui.painter(),
+                badge_rect,
                 Align2::CENTER_CENTER,
-                format!("ASD {asd_bpm:.0}"),
-                egui::FontId::proportional(8.5),
+                &format!("Warp {asd_bpm:.0}"),
+                theme::small(),
                 theme::ACCENT,
             );
             ui.interact(
@@ -478,16 +618,20 @@ fn draw_songs(
                 Sense::hover(),
             )
             .on_hover_text(format!(
-                "Ableton .asd warp grid active: {asd_bpm:.1} BPM ({} warp markers)",
+                "Ableton warp grid active: {asd_bpm:.1} BPM ({} warp markers)",
                 state.song.asd_markers
             ));
+        };
+        if let Some(asd_bpm) = state.song.asd_bpm
+            && warp_inline
+        {
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(eject_rect.left() - badge_w - 4.0, inner.top() - 1.0),
+                Vec2::new(badge_w, 18.0),
+            );
+            draw_warp(ui, badge_rect, asd_bpm);
         }
 
-        // Eject button top-right.
-        let eject_rect = Rect::from_min_size(
-            Pos2::new(inner.right() - 40.0, inner.top() - 2.0),
-            Vec2::new(40.0, 15.0),
-        );
         let eject_resp = ui
             .interact(eject_rect, ui.scope_id().with("song_eject"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -505,7 +649,7 @@ fn draw_songs(
             eject_rect.center(),
             Align2::CENTER_CENTER,
             "Eject",
-            egui::FontId::proportional(9.0),
+            theme::small(),
             if eject_resp.hovered() {
                 theme::ON_ACCENT
             } else {
@@ -518,8 +662,8 @@ fn draw_songs(
 
         // Track title.
         let title_rect = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.top() + 14.0),
-            Pos2::new(inner.right(), inner.top() + 31.0),
+            Pos2::new(inner.left(), inner.top() + 18.0),
+            Pos2::new(inner.right(), inner.top() + 36.0),
         );
         clipped_text(
             ui.painter(),
@@ -532,7 +676,7 @@ fn draw_songs(
 
         // Interactive waveform + scrub bar.
         let scrub_hit = Rect::from_min_size(
-            Pos2::new(inner.left(), inner.top() + 33.0),
+            Pos2::new(inner.left(), inner.top() + 38.0),
             Vec2::new(inner.width(), 24.0),
         );
         let scrub_resp = ui
@@ -592,26 +736,35 @@ fn draw_songs(
         }
 
         // Time readout.
-        let time_y = inner.top() + 59.0;
+        let time_y = inner.top() + 65.0;
         ui.painter().text(
             Pos2::new(inner.left(), time_y),
             Align2::LEFT_TOP,
             format_mm_ss(pos),
-            egui::FontId::proportional(9.5),
+            theme::small(),
             theme::DIM,
         );
+        if let Some(asd_bpm) = state.song.asd_bpm
+            && !warp_inline
+        {
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(inner.center().x, time_y + 7.5),
+                Vec2::new(52.0, 15.0),
+            );
+            draw_warp(ui, badge_rect, asd_bpm);
+        }
         ui.painter().text(
             Pos2::new(inner.right(), time_y),
             Align2::RIGHT_TOP,
             format_mm_ss(dur),
-            egui::FontId::proportional(9.5),
+            theme::small(),
             theme::FAINT,
         );
 
         // Speaker volume bar (attenuates speakers only; visuals stay full-scale).
         let vol_rect = Rect::from_min_size(
-            Pos2::new(inner.left(), inner.top() + 74.0),
-            Vec2::new(inner.width(), 15.0),
+            Pos2::new(inner.left(), inner.top() + 83.0),
+            Vec2::new(inner.width(), 19.0),
         );
         let vol_resp = ui
             .interact(
@@ -629,17 +782,17 @@ fn draw_songs(
             theme::ACCENT_DIM,
         );
         ui.painter().text(
-            Pos2::new(vol_rect.left() + 5.0, vol_rect.center().y),
+            Pos2::new(vol_rect.left() + 6.0, vol_rect.center().y),
             Align2::LEFT_CENTER,
-            "Vol",
-            egui::FontId::proportional(9.0),
+            "Volume",
+            theme::small(),
             theme::DIM,
         );
         ui.painter().text(
-            Pos2::new(vol_rect.right() - 5.0, vol_rect.center().y),
+            Pos2::new(vol_rect.right() - 6.0, vol_rect.center().y),
             Align2::RIGHT_CENTER,
             format!("{}%", (vol * 100.0).round() as u32),
-            egui::FontId::proportional(9.0),
+            theme::small(),
             theme::TEXT,
         );
         if vol_resp.double_clicked() {
@@ -655,13 +808,13 @@ fn draw_songs(
             state.actions.push(UiAction::SongSetVolume(next));
         }
 
-        let btn_y = inner.bottom() - 20.0;
+        let btn_y = inner.bottom() - 24.0;
         let play_w = (inner.width() - 4.0) * 0.56;
         let next_w = (inner.width() - 4.0) - play_w;
-        let play_rect = Rect::from_min_size(Pos2::new(inner.left(), btn_y), Vec2::new(play_w, 20.0));
+        let play_rect = Rect::from_min_size(Pos2::new(inner.left(), btn_y), Vec2::new(play_w, 24.0));
         let next_rect = Rect::from_min_size(
             Pos2::new(play_rect.right() + 4.0, btn_y),
-            Vec2::new(next_w, 20.0),
+            Vec2::new(next_w, 24.0),
         );
         if widgets::flat_button(
             ui,
@@ -703,10 +856,10 @@ fn draw_songs(
             theme::DIM,
         );
         ui.painter().text(
-            Pos2::new(empty_card.center().x, empty_card.top() + 33.0),
+            Pos2::new(empty_card.center().x, empty_card.top() + 34.0),
             Align2::CENTER_CENTER,
-            "Click '+ Add Song' or drop .mp3/.wav",
-            egui::FontId::proportional(10.0),
+            "Click '+ Add Song' or drop audio files",
+            theme::small(),
             theme::FAINT,
         );
     }
@@ -714,18 +867,18 @@ fn draw_songs(
     // Up-Next Queue list.
     ui.add_space(8.0);
     let q_len = state.song.queue.len();
-    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 18.0), Sense::hover());
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 20.0), Sense::hover());
     ui.painter().text(
         Pos2::new(hdr_rect.left(), hdr_rect.center().y),
         Align2::LEFT_CENTER,
         format!("UP NEXT QUEUE ({q_len})"),
-        egui::FontId::proportional(9.5),
+        theme::small(),
         theme::DIM,
     );
     if q_len > 0 {
         let clr_rect = Rect::from_min_size(
-            Pos2::new(hdr_rect.right() - 36.0, hdr_rect.top() + 1.0),
-            Vec2::new(36.0, 16.0),
+            Pos2::new(hdr_rect.right() - 42.0, hdr_rect.top() + 1.0),
+            Vec2::new(42.0, 18.0),
         );
         let clr_resp = ui
             .interact(clr_rect, ui.scope_id().with("song_clear_q"), Sense::click())
@@ -735,7 +888,7 @@ fn draw_songs(
             clr_rect.center(),
             Align2::CENTER_CENTER,
             "Clear",
-            egui::FontId::proportional(9.5),
+            theme::small(),
             if clr_resp.hovered() {
                 theme::DANGER
             } else {
@@ -810,7 +963,7 @@ fn draw_songs(
     // Imported Ableton Live Set (.als) summary & quick actions.
     if let Some(als) = state.als_summary.clone() {
         ui.add_space(8.0);
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 74.0), Sense::hover());
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 86.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
         ui.painter().rect_stroke(
             card,
@@ -828,7 +981,7 @@ fn draw_songs(
             inner.min,
             Align2::LEFT_TOP,
             "ABLETON LIVE SET",
-            egui::FontId::proportional(9.0),
+            theme::small(),
             theme::AMBER,
         );
         if let Some(creator) = als.creator.as_deref() {
@@ -843,15 +996,15 @@ fn draw_songs(
                 Pos2::new(inner.right(), inner.top()),
                 Align2::RIGHT_TOP,
                 short,
-                egui::FontId::proportional(9.0),
+                theme::small(),
                 theme::FAINT,
             );
         }
         clipped_text(
             ui.painter(),
             Rect::from_min_max(
-                Pos2::new(inner.left(), inner.top() + 13.0),
-                Pos2::new(inner.right(), inner.top() + 30.0),
+                Pos2::new(inner.left(), inner.top() + 16.0),
+                Pos2::new(inner.right(), inner.top() + 34.0),
             ),
             Align2::LEFT_CENTER,
             &als.name,
@@ -865,12 +1018,12 @@ fn draw_songs(
         clipped_text(
             ui.painter(),
             Rect::from_min_max(
-                Pos2::new(inner.left(), inner.top() + 29.0),
-                Pos2::new(inner.right(), inner.top() + 43.0),
+                Pos2::new(inner.left(), inner.top() + 34.0),
+                Pos2::new(inner.right(), inner.top() + 50.0),
             ),
             Align2::LEFT_CENTER,
             &format!("{bpm_str}{} markers · {} sigs", als.markers, als.sigs),
-            egui::FontId::proportional(10.0),
+            theme::small(),
             theme::DIM,
         );
 
@@ -925,17 +1078,17 @@ fn draw_songs(
 
         if !als.audio_files.is_empty() {
             ui.add_space(4.0);
-            let (ahdr, _) = ui.allocate_exact_size(Vec2::new(avail, 16.0), Sense::hover());
+            let (ahdr, _) = ui.allocate_exact_size(Vec2::new(avail, 20.0), Sense::hover());
             ui.painter().text(
                 Pos2::new(ahdr.left(), ahdr.center().y),
                 Align2::LEFT_CENTER,
                 format!("AUDIO IN SET ({})", als.audio_files.len()),
-                egui::FontId::proportional(9.0),
+                theme::small(),
                 theme::DIM,
             );
             let qa_rect = Rect::from_min_size(
-                Pos2::new(ahdr.right() - 56.0, ahdr.top()),
-                Vec2::new(56.0, 16.0),
+                Pos2::new(ahdr.right() - 68.0, ahdr.top()),
+                Vec2::new(68.0, 20.0),
             );
             let qa_resp = ui
                 .interact(qa_rect, ui.scope_id().with("als_queue_all"), Sense::click())
@@ -945,7 +1098,7 @@ fn draw_songs(
                 qa_rect.center(),
                 Align2::CENTER_CENTER,
                 "Queue All",
-                egui::FontId::proportional(9.5),
+                theme::small(),
                 if qa_resp.hovered() {
                     theme::ACCENT
                 } else {
@@ -995,73 +1148,98 @@ fn draw_songs(
         }
     }
 
-    // Audio Input Guide card.
+    // Audio Input Guide card (wrapping text so nothing clips down to 160px).
     ui.add_space(10.0);
     let src = model.status().source.0;
+    let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
     let (src_dot, src_name) = match src {
         SourceKind::Song => (theme::ACCENT, "Active: Built-in Song Player"),
         SourceKind::Plugin => (theme::ACCENT, "Active: Ableton Live Tap"),
+        SourceKind::Loopback if is_line_in => (theme::ACCENT, "Active: Line-In / Microphone"),
         SourceKind::Loopback => (theme::WARN, "Active: Windows System Audio"),
         SourceKind::Silent => (theme::FAINT, "Active: Silent (no audio yet)"),
     };
-    let (guide_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 76.0), Sense::hover());
-    ui.painter()
-        .rect_filled(guide_rect, theme::RADIUS, theme::SLOT);
-    ui.painter()
-        .rect_stroke(guide_rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
-    ui.painter().circle_filled(
-        Pos2::new(guide_rect.left() + 10.0, guide_rect.top() + 13.0),
-        3.5,
-        src_dot,
-    );
-    clipped_text(
-        ui.painter(),
-        Rect::from_min_max(
-            Pos2::new(guide_rect.left() + 18.0, guide_rect.top() + 5.0),
-            Pos2::new(guide_rect.right() - 6.0, guide_rect.top() + 21.0),
-        ),
-        Align2::LEFT_CENTER,
-        src_name,
-        theme::small(),
-        theme::TEXT,
-    );
-    for (i, line) in [
-        "1. Song: + Add Song or drop .mp3/.wav",
-        "2. PC Audio: Spotify/YouTube auto-sync",
-        "3. Live: add ilanaVisual Tap on Master",
-    ]
-    .iter()
-    .enumerate()
-    {
-        clipped_text(
-            ui.painter(),
-            Rect::from_min_max(
-                Pos2::new(guide_rect.left() + 8.0, guide_rect.top() + 24.0 + i as f32 * 15.0),
-                Pos2::new(guide_rect.right() - 6.0, guide_rect.top() + 39.0 + i as f32 * 15.0),
-            ),
-            Align2::LEFT_CENTER,
-            line,
-            egui::FontId::proportional(10.0),
-            theme::FAINT,
-        );
-    }
+    egui::Frame::new()
+        .fill(theme::SLOT)
+        .stroke(theme::line())
+        .corner_radius(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width((avail - 16.0).max(80.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, src_dot);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(src_name)
+                            .font(theme::small())
+                            .color(theme::TEXT),
+                    )
+                    .wrap(),
+                );
+            });
+            for line in [
+                "1. Song: + Add Song or drop audio",
+                "2. PC Audio: Spotify/YouTube auto-sync",
+                "3. Live: drop ilanaVisual Tap on Master",
+            ] {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(line)
+                            .font(theme::small())
+                            .color(theme::DIM),
+                    )
+                    .wrap(),
+                );
+            }
+        });
 }
 
 fn draw_presets(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
     model: &EditorModel,
-    matches: &impl Fn(&str) -> bool,
+    filter: &str,
     out: &mut Vec<Command>,
 ) {
+    if model.selected_clip().is_some() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let save_w = 46.0;
+            let edit_w = (ui.available_width() - save_w - 4.0).max(56.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.preset_name)
+                    .id_salt("browser_preset_name")
+                    .hint_text("new preset name")
+                    .desired_width(edit_w),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let save_clicked = ui
+                .add_sized(Vec2::new(save_w, 22.0), egui::Button::new("Save"))
+                .on_hover_text("Save the selected clip's look as a preset (Enter)")
+                .clicked();
+            if enter || save_clicked {
+                out.push(Command::SavePreset {
+                    name: state.preset_name.clone(),
+                });
+                state.preset_name.clear();
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     let presets = &model.project().presets;
     if presets.is_empty() {
-        hint(ui, "Save a clip's look as a preset in the bottom inspector.");
+        hint(ui, "Save a clip's look as a preset above or in the bottom inspector.");
     }
+    let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(filter);
+    let mut matched = 0usize;
     for (index, preset) in presets.iter().enumerate() {
         if !matches(&preset.name) {
             continue;
         }
+        matched += 1;
         let name = catalog()
             .iter()
             .find(|entry| entry.id == preset.visualizer)
@@ -1099,6 +1277,9 @@ fn draw_presets(
                 ui.close();
             }
         });
+    }
+    if !presets.is_empty() && !filter.is_empty() && matched == 0 {
+        empty_filter_state(ui, &mut state.browser_filters[3]);
     }
 }
 
@@ -1149,6 +1330,89 @@ fn group_heading(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> boo
             "click to show this group"
         })
         .clicked()
+}
+
+/// Draggable visualizer row with a 1-click `+` button on the right so users don't have to guess
+/// drag-and-drop or double-click to assign a visual to the selected clip.
+fn row_with_add(
+    ui: &mut egui::Ui,
+    visualizer: &str,
+    name: &str,
+    detail: Option<&str>,
+    texture: Option<egui::TextureId>,
+    marked: bool,
+) -> (egui::Response, bool) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click_and_drag());
+    let add_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 22.0, rect.top() + 2.0),
+        Vec2::new(20.0, ROW - 4.0),
+    );
+    let add_resp = ui
+        .interact(add_rect, ui.scope_id().with(("vis_add", visualizer)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Add clip to next empty slot in Live Deck");
+    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+    let painter = ui.painter();
+    if response.hovered() || response.dragged() || add_resp.hovered() {
+        painter.rect_filled(rect, theme::RADIUS, theme::HOVER);
+    }
+    let swatch = Rect::from_min_size(
+        Pos2::new(rect.left() + 2.0, rect.top() + 3.0),
+        Vec2::new(32.0, ROW - 6.0),
+    );
+    painter.rect_filled(swatch, 2.0, theme::clip_color(visualizer));
+    if let Some(texture) = texture {
+        painter.image(
+            texture,
+            swatch,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    let text = Rect::from_min_max(
+        Pos2::new(swatch.right() + 8.0, rect.top()),
+        Pos2::new(add_rect.left() - 4.0, rect.bottom()),
+    );
+    clipped_text(
+        painter,
+        text,
+        Align2::LEFT_CENTER,
+        name,
+        theme::body(),
+        if marked { theme::ACCENT } else { theme::TEXT },
+    );
+    if let Some(detail) = detail {
+        clipped_text(
+            painter,
+            text,
+            Align2::RIGHT_CENTER,
+            detail,
+            theme::small(),
+            theme::FAINT,
+        );
+    }
+    painter.rect_filled(
+        add_rect,
+        3.0,
+        if add_resp.hovered() {
+            theme::ACCENT
+        } else {
+            theme::RAISED
+        },
+    );
+    painter.text(
+        add_rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        theme::strong(),
+        if add_resp.hovered() {
+            theme::ON_ACCENT
+        } else {
+            theme::DIM
+        },
+    );
+    (response, add_resp.clicked())
 }
 
 /// One draggable row: a swatch or thumbnail, a name, an optional second word.
@@ -1206,15 +1470,49 @@ fn row(
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(
-        egui::RichText::new(text).font(theme::small()).color(theme::FAINT),
-    ));
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text).font(theme::small()).color(theme::FAINT),
+        )
+        .wrap(),
+    );
+}
+
+fn show_action_btn(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    tip: &str,
+) -> bool {
+    let resp = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    ui.painter().rect_filled(
+        rect,
+        theme::RADIUS,
+        if resp.hovered() {
+            theme::HOVER
+        } else {
+            theme::RAISED
+        },
+    );
+    clipped_text(
+        ui.painter(),
+        rect.shrink2(Vec2::new(4.0, 0.0)),
+        Align2::CENTER_CENTER,
+        label,
+        theme::small(),
+        theme::TEXT,
+    );
+    resp.clicked()
 }
 
 /// New / open / save, the recent list and the Live-set import.
 fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    let avail = ui.available_width();
     if state.autosave_available {
-        let avail = ui.available_width();
         let (banner, _) = ui.allocate_exact_size(Vec2::new(avail, 46.0), Sense::hover());
         ui.painter().rect_filled(banner, theme::RADIUS, theme::AMBER_DIM);
         ui.painter().rect_stroke(
@@ -1223,15 +1521,26 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             egui::Stroke::new(1.0, theme::AMBER),
             StrokeKind::Inside,
         );
-        ui.painter().text(
-            Pos2::new(banner.left() + 8.0, banner.top() + 11.0),
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(banner.left() + 8.0, banner.top() + 3.0),
+                Pos2::new(banner.right() - 8.0, banner.top() + 19.0),
+            ),
             Align2::LEFT_CENTER,
             "Autosave snapshot found",
             theme::small(),
             theme::AMBER,
         );
-        let rec_r = Rect::from_min_size(Pos2::new(banner.left() + 8.0, banner.bottom() - 22.0), Vec2::new(92.0, 18.0));
-        let dis_r = Rect::from_min_size(Pos2::new(rec_r.right() + 6.0, banner.bottom() - 22.0), Vec2::new(66.0, 18.0));
+        let half_b = ((avail - 16.0 - 6.0) * 0.5).max(40.0);
+        let rec_r = Rect::from_min_size(
+            Pos2::new(banner.left() + 8.0, banner.bottom() - 22.0),
+            Vec2::new(half_b, 18.0),
+        );
+        let dis_r = Rect::from_min_size(
+            Pos2::new(rec_r.right() + 6.0, banner.bottom() - 22.0),
+            Vec2::new(half_b, 18.0),
+        );
         if widgets::flat_button(ui, rec_r, "autosave_recover", "Recover", true).clicked() {
             state.actions.push(UiAction::RecoverAutosave);
         }
@@ -1241,81 +1550,73 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         ui.add_space(4.0);
     }
 
-    let current = model.path().unwrap_or("not saved yet");
+    let current = model.path().unwrap_or("Untitled show (not saved yet)");
     hint(
         ui,
         &format!(
             "{current}{}",
-            if model.modified() { "  (edited)" } else { "" }
+            if model.modified() { "  (unsaved changes)" } else { "" }
         ),
     );
-    ui.add(
-        egui::TextEdit::singleline(&mut state.project_path)
-            .hint_text("path to a show (.ron)")
-            .desired_width(f32::INFINITY),
-    );
-    let path = state.project_path.trim().to_string();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::GAP;
-        if ui
-            .button("Open…")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Browse for an ilanaVisual show project (.ron)")
-            .clicked()
-        {
-            state.actions.push(UiAction::PickOpenProject);
-        }
-        if ui
-            .button("Save As…")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Choose where to save this show project (.ron)")
-            .clicked()
-        {
-            state.actions.push(UiAction::PickSaveProject);
-        }
-        if ui
-            .button("New")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("an empty show: one layer, one scene")
-            .clicked()
-        {
-            out.push(Command::NewProject);
-        }
-    });
-    if !path.is_empty() {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::GAP;
-            if ui
-                .button("Load path")
-                .on_hover_text("open the show at the typed path above")
-                .clicked()
-            {
-                out.push(Command::OpenProject { path: path.clone() });
-            }
-            if ui
-                .button("Save path")
-                .on_hover_text("save the show directly to the typed path above")
-                .clicked()
-            {
-                out.push(Command::SaveProject { path: path.clone() });
-            }
-        });
+    ui.add_space(4.0);
+    let gap = 4.0;
+    let half = ((avail - gap) * 0.5).max(56.0);
+    let (row1, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+    if show_action_btn(
+        ui,
+        Rect::from_min_size(row1.min, Vec2::new(half, 24.0)),
+        "show_open",
+        "Open Show…",
+        "Open an ilanaVisual show project (.ron) (Ctrl+O)",
+    ) {
+        request_destructive(state, model, PendingDestructive::OpenShow, out);
+    }
+    if show_action_btn(
+        ui,
+        Rect::from_min_size(Pos2::new(row1.left() + half + gap, row1.top()), Vec2::new(half, 24.0)),
+        "show_save_as",
+        "Save As…",
+        "Save this show project (.ron) (Ctrl+Shift+S)",
+    ) {
+        state.actions.push(UiAction::PickSaveProject);
+    }
+    ui.add_space(2.0);
+    let (row2, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+    if show_action_btn(
+        ui,
+        row2,
+        "show_new",
+        "New Show",
+        "Start a fresh empty show (Ctrl+N)",
+    ) {
+        request_destructive(state, model, PendingDestructive::NewShow, out);
+    }
+    ui.add_space(2.0);
+    let (row3, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+    if show_action_btn(
+        ui,
+        row3,
+        "show_import_als",
+        "Import Ableton (.als)…",
+        "Import song markers, time signatures, BPM & audio clips from Ableton Live 9–12",
+    ) {
+        state.actions.push(UiAction::PickAlsFile);
     }
 
     if !state.recent.is_empty() {
-        ui.add_space(theme::GAP);
-        hint(ui, "recent");
+        ui.add_space(theme::GAP * 2.0);
+        hint(ui, "Recent Shows");
         let mut open = None;
         for path in &state.recent {
             let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
             let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
             if response.hovered() {
                 ui.painter().rect_filled(rect, theme::RADIUS, theme::HOVER);
             }
             clipped_text(
                 ui.painter(),
-                rect.shrink2(Vec2::new(4.0, 0.0)),
+                rect.shrink2(Vec2::new(6.0, 0.0)),
                 Align2::LEFT_CENTER,
                 name,
                 theme::body(),
@@ -1326,69 +1627,48 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             }
         }
         if let Some(path) = open {
-            state.project_path = path.clone();
-            out.push(Command::OpenProject { path });
+            request_destructive(state, model, PendingDestructive::OpenRecent(path), out);
         }
     }
 
-    ui.add_space(theme::GAP * 2.0);
-    hint(ui, "Ableton Live set (.als) — Live 9–12");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.als_path)
-            .hint_text("path to a Live set (.als)")
-            .desired_width(f32::INFINITY),
-    );
-    let als = state.als_path.trim().to_string();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::GAP;
-        if ui
-            .button("Browse .als…")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Pick an Ableton Live Set (.als) to import markers, time sigs, BPM & audio clips")
-            .clicked()
-        {
-            state.actions.push(UiAction::PickAlsFile);
-        }
-        if ui
-            .add_enabled(!als.is_empty(), egui::Button::new("Import"))
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Import song markers, time signatures, BPM & audio clips from this .als path")
-            .clicked()
-        {
-            state
-                .actions
-                .push(UiAction::ImportAlsFile(std::path::PathBuf::from(als)));
-        }
-    });
-
     ui.add_space(theme::GAP * 3.0);
     let drop_w = ui.available_width();
-    let (drop_rect, _) = ui.allocate_exact_size(Vec2::new(drop_w, 46.0), Sense::hover());
+    let (drop_rect, _) = ui.allocate_exact_size(Vec2::new(drop_w, 50.0), Sense::hover());
     ui.painter().rect_filled(drop_rect, theme::RADIUS, theme::SLOT);
     ui.painter()
         .rect_stroke(drop_rect, theme::RADIUS, theme::line(), StrokeKind::Inside);
-    ui.painter().text(
-        Pos2::new(drop_rect.center().x, drop_rect.top() + 15.0),
+    clipped_text(
+        ui.painter(),
+        Rect::from_min_max(
+            Pos2::new(drop_rect.left() + 6.0, drop_rect.top() + 6.0),
+            Pos2::new(drop_rect.right() - 6.0, drop_rect.top() + 26.0),
+        ),
         Align2::CENTER_CENTER,
         "Drag & drop files anywhere",
         theme::small(),
         theme::TEXT,
     );
-    ui.painter().text(
-        Pos2::new(drop_rect.center().x, drop_rect.top() + 31.0),
+    clipped_text(
+        ui.painter(),
+        Rect::from_min_max(
+            Pos2::new(drop_rect.left() + 6.0, drop_rect.top() + 24.0),
+            Pos2::new(drop_rect.right() - 6.0, drop_rect.bottom() - 6.0),
+        ),
         Align2::CENTER_CENTER,
-        ".mp3/.wav · .als/.asd · .mp4 · .wgsl",
-        egui::FontId::proportional(10.0),
-        theme::FAINT,
+        "Songs · Ableton · Video · Shaders",
+        theme::small(),
+        theme::DIM,
     );
 
     ui.add_space(theme::GAP * 2.0);
-    if ui
-        .button("Reset panel sizes")
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Restore Browser, Detail, and Output Monitor to default dimensions")
-        .clicked()
-    {
+    let (reset_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
+    if show_action_btn(
+        ui,
+        reset_rect,
+        "show_reset_panels",
+        "Reset panel sizes",
+        "Restore Browser, Detail, and Output Monitor to default dimensions",
+    ) {
         state.saved_panels = None;
         state.preview_expanded = false;
         state.actions.push(UiAction::ResetPanelLayout);

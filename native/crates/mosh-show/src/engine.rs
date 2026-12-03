@@ -821,9 +821,26 @@ impl Show {
     }
 
     /// A transition advances with the playhead in beats and ends when it is spent.
+    ///
+    /// When the beat clock is paused or silent (`ppq` does not move), falls back to monotonic
+    /// wall-clock `time_s` at the current tempo (or 120 BPM fallback) so scene crossfades never
+    /// freeze at 0% waiting for a stopped transport.
     fn advance_transitions(&mut self, f: &AnalysisFrame, prev: Option<&AnalysisFrame>) {
         let delta = match prev {
-            Some(prev) => (f.ppq - prev.ppq).max(0.0),
+            Some(prev) => {
+                let ppq_delta = (f.ppq - prev.ppq).max(0.0);
+                if ppq_delta > 0.0 {
+                    ppq_delta
+                } else {
+                    let dt = (f.time_s - prev.time_s).max(0.0);
+                    let bpm = if f.tempo_bpm >= 40.0 {
+                        f64::from(f.tempo_bpm)
+                    } else {
+                        120.0
+                    };
+                    dt * (bpm / 60.0)
+                }
+            }
             None => 0.0,
         };
         for layer in 0..self.layers.len() {

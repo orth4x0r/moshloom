@@ -695,3 +695,74 @@ fn tap_tempo_and_manual_bpm_override_drive_beat_grid() {
     assert!(!f3.manual_bpm);
 }
 
+#[test]
+fn scrub_arrangement_in_loopback_and_silent_advances_beat_clock_and_quantized_launches() {
+    // Part A: Loopback mode without Ableton plugin or manual BPM.
+    let project = arrangement_project(&[(1, 0.0, 16.0), (2, 16.0, 32.0)], &[]);
+    let mut core = AppCore::new(
+        project,
+        InputMux::new(None, Some(Box::new(Script::silent()))),
+        Controls::new(Vec::new()),
+    );
+    let t0 = Instant::now();
+
+    core.scrub_ppq(16.0);
+    let f0 = core.step(t0);
+    assert_eq!(f0.source, SourceKind::Loopback);
+    assert!(!f0.manual_bpm);
+    assert!((f0.analysis.ppq - 16.0).abs() < 1e-6);
+    assert_eq!(f0.analysis.bar_index, 4);
+    assert_eq!(f0.plan.layers[0].clip, Some(2));
+
+    let mut saw_beat = false;
+    let mut saw_bar = false;
+    let mut last = f0;
+    for step in 1..=140 {
+        last = core.step(t0 + Duration::from_millis(step * 16));
+        if last.analysis.events.contains(EventFlags::BEAT) {
+            saw_beat = true;
+        }
+        if last.analysis.events.contains(EventFlags::BAR) {
+            saw_bar = true;
+        }
+    }
+    assert!(
+        last.analysis.ppq > 20.0,
+        "scrubbed playhead froze at ppq = {}",
+        last.analysis.ppq
+    );
+    assert!(last.analysis.bar_index >= 5);
+    assert!((last.analysis.bar_phase - 0.0).abs() > 1e-4);
+    assert!(saw_beat, "scrubbed loopback clock should emit BEAT");
+    assert!(saw_bar, "scrubbed loopback clock should emit BAR");
+
+    // Part B: Silent mode with Bar-quantized Session launches.
+    let mut proj = session_project();
+    proj.session.quantize = LaunchQuantize::Bar;
+    let mut silent_core = AppCore::new(proj, InputMux::new(None, None), Controls::new(Vec::new()));
+    silent_core.scrub_ppq(8.5);
+    let s0 = silent_core.step(t0);
+    assert_eq!(s0.source, SourceKind::Silent);
+    assert_eq!(s0.plan.layers[0].clip, None);
+
+    silent_core.queue_control(ControlEvent::LaunchClip { layer: 0, scene: 0 });
+    let s1 = silent_core.step(t0 + Duration::from_millis(16));
+    // Still inside bar 2 (ppq < 12.0), so launch waits for bar 3 boundary.
+    assert_eq!(s1.plan.layers[0].clip, None);
+
+    let mut launched_at_bar = false;
+    for step in 2..=130 {
+        let f = silent_core.step(t0 + Duration::from_millis(step * 16));
+        if f.plan.layers[0].clip == Some(1) {
+            assert!(
+                f.analysis.ppq >= 12.0 - 1e-4,
+                "launched prematurely at ppq = {}",
+                f.analysis.ppq
+            );
+            launched_at_bar = true;
+            break;
+        }
+    }
+    assert!(launched_at_bar, "Bar-quantized launch stalled after scrub in Silent mode");
+}
+

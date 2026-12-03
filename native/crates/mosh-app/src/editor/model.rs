@@ -336,6 +336,12 @@ pub enum Command {
         scene: usize,
         source: ClipSource,
     },
+    /// Paste a copied clip into a session slot as a fresh independent clip copy.
+    PasteClip {
+        layer: usize,
+        scene: usize,
+        clip: Box<Clip>,
+    },
     ClearCell {
         layer: usize,
         scene: usize,
@@ -346,6 +352,8 @@ pub enum Command {
         to: (usize, usize),
     },
     AddScene,
+    /// Duplicate a scene row (cloning every clip in it) and insert the copy right below it.
+    DuplicateScene(usize),
     RenameScene {
         scene: usize,
         name: String,
@@ -659,6 +667,14 @@ impl EditorModel {
         self
     }
 
+    /// Detach the current file path and mark the show as modified so Save prompts Save As.
+    pub fn clear_path(&mut self) {
+        self.path = None;
+        if self.edits == self.saved_at {
+            self.edits += 1;
+        }
+    }
+
     /// Commands applied since the model was built.
     pub fn edits(&self) -> u64 {
         self.edits
@@ -738,6 +754,11 @@ impl EditorModel {
     /// Put a line in the status strip (an import summary, an I/O failure the shell saw).
     pub fn note(&mut self, text: impl Into<String>) {
         self.message = Some(text.into());
+    }
+
+    /// Clear the current status strip message.
+    pub fn clear_message(&mut self) {
+        self.message = None;
     }
 
     /// Fold one frame's status line in; returns whether anything a screen shows changed, so the
@@ -1356,6 +1377,25 @@ impl EditorModel {
                 self.selected_span = None;
                 Ok(EditorOutcome::changed())
             }
+            Command::PasteClip { layer, scene, clip } => {
+                self.check_slot(layer, scene)?;
+                let mut copy = *clip;
+                let id = self.next_clip_id();
+                copy.id = id;
+                let name = copy.name.clone();
+                self.project.clips.push(copy);
+                self.project.session.scenes[scene].cells[layer] = Some(id);
+                self.drop_orphans();
+                self.selected = Some(id);
+                self.selected_scene = Some(scene);
+                self.selected_span = None;
+                self.message = Some(format!(
+                    "Pasted '{name}' into Layer {}, Scene {}",
+                    layer + 1,
+                    scene + 1
+                ));
+                Ok(EditorOutcome::changed())
+            }
             Command::ClearCell { layer, scene } => {
                 self.check_slot(layer, scene)?;
                 self.project.session.scenes[scene].cells[layer] = None;
@@ -1390,6 +1430,41 @@ impl EditorModel {
                 });
                 Ok(EditorOutcome::changed())
             }
+            Command::DuplicateScene(scene) => {
+                let Some(orig) = self.project.session.scenes.get(scene).cloned() else {
+                    return Err(EditorError::BadScene(scene));
+                };
+                let layers = self.project.session.layers.len();
+                let mut new_cells = Vec::with_capacity(layers);
+                for layer in 0..layers {
+                    if let Some(orig_id) = orig.cells.get(layer).copied().flatten()
+                        && let Some(orig_clip) = self.clip(orig_id).cloned()
+                    {
+                        let mut copy = orig_clip;
+                        let id = self.next_clip_id();
+                        copy.id = id;
+                        self.project.clips.push(copy);
+                        new_cells.push(Some(id));
+                    } else {
+                        new_cells.push(None);
+                    }
+                }
+                let copy_name = format!("{} (copy)", orig.name);
+                self.project.session.scenes.insert(
+                    scene + 1,
+                    SceneRow {
+                        name: copy_name,
+                        cells: new_cells,
+                    },
+                );
+                self.selected_scene = Some(scene + 1);
+                self.message = Some(format!(
+                    "Duplicated scene '{}' to row {}",
+                    orig.name,
+                    scene + 2
+                ));
+                Ok(EditorOutcome::changed())
+            }
             Command::RenameScene { scene, name } => {
                 let row = self
                     .project
@@ -1411,9 +1486,13 @@ impl EditorModel {
                 if scenes.len() == 1 {
                     return Err(EditorError::LastOne("scene"));
                 }
-                scenes.remove(scene);
+                let removed = scenes.remove(scene);
                 self.selected_scene = None;
                 self.drop_orphans();
+                self.message = Some(format!(
+                    "Deleted scene '{}' (Ctrl+Z to undo)",
+                    removed.name
+                ));
                 Ok(EditorOutcome::changed())
             }
             Command::AddLayer => {
@@ -1433,6 +1512,7 @@ impl EditorModel {
                     row.cells.resize(layers, None);
                 }
                 self.ensure_lanes();
+                self.message = Some(format!("Added Layer {layers}"));
                 Ok(EditorOutcome::changed())
             }
             Command::RemoveLayer(layer) => {
@@ -1454,6 +1534,10 @@ impl EditorModel {
                 }
                 self.selected_span = None;
                 self.drop_orphans();
+                self.message = Some(format!(
+                    "Deleted Layer {} (Ctrl+Z to undo)",
+                    layer + 1
+                ));
                 Ok(EditorOutcome::changed())
             }
             Command::SetLayerOpacity { layer, opacity } => {
@@ -2016,8 +2100,8 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
     } else {
         (Vec::new(), Transition::default())
     };
-    let default_p = if visualizer == "overlay" {
-        // All overlay parameters are neutral at 0.0 (1.0x speed, 1.0x zoom, Cover fit, no luma key).
+    let default_p = if matches!(visualizer, "overlay" | "camera") {
+        // Overlay and camera parameters are neutral at 0.0 (1.0x zoom/speed, centred, unmirrored).
         [0.0; 8]
     } else {
         // p0..p3 are the look (speed, density, hue, variant): start in the middle. p4..p7 are
@@ -2341,5 +2425,60 @@ mod tests {
         model.apply(Command::RemoveMarker { index: 0 }).expect("remove");
         assert_eq!(model.project().arrangement.songs.len(), 1);
         assert_eq!(model.project().arrangement.songs[0].start_ppq, 32.0);
+    }
+
+    #[test]
+    fn paste_clip_and_duplicate_scene_create_independent_copies_with_undo() {
+        let mut model = EditorModel::new(crate::core::default_project());
+        let orig_scenes = model.project().session.scenes.len();
+        let orig_clip = model.project().clips[0].clone();
+
+        // Paste a copied clip into another slot and verify independent ID + undo.
+        model
+            .apply(Command::PasteClip {
+                layer: 1,
+                scene: 0,
+                clip: Box::new(orig_clip.clone()),
+            })
+            .expect("paste");
+        let pasted_id = model.project().session.scenes[0].cells[1].expect("pasted cell");
+        assert_ne!(pasted_id, orig_clip.id);
+        assert_eq!(model.clip(pasted_id).unwrap().visualizer, orig_clip.visualizer);
+
+        // Duplicate scene 0 and verify clips are cloned independently.
+        model.apply(Command::DuplicateScene(0)).expect("dup scene");
+        assert_eq!(model.project().session.scenes.len(), orig_scenes + 1);
+        assert!(model.project().session.scenes[1].name.ends_with("(copy)"));
+        let dup_cell0 = model.project().session.scenes[1].cells[0].expect("dup clip 0");
+        assert_ne!(dup_cell0, model.project().session.scenes[0].cells[0].unwrap());
+
+        model.apply(Command::Undo).expect("undo dup");
+        assert_eq!(model.project().session.scenes.len(), orig_scenes);
+    }
+
+    #[test]
+    fn camera_clip_starts_with_neutral_zero_params_and_helpers_work() {
+        let cam = new_clip(1, "camera");
+        assert_eq!(cam.params.p, [0.0; 8]);
+        assert_eq!(cam.video.as_deref(), Some("camera:"));
+
+        let overlay = new_clip(2, "overlay");
+        assert_eq!(overlay.params.p, [0.0; 8]);
+
+        let tunnel = new_clip(3, "tunnel");
+        assert_eq!(tunnel.params.p, [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);
+
+        let mut model = EditorModel::new(crate::core::default_project())
+            .with_path(Some("autosave.ron".to_string()));
+        assert!(!model.modified());
+        assert_eq!(model.path(), Some("autosave.ron"));
+        model.clear_path();
+        assert_eq!(model.path(), None);
+        assert!(model.modified());
+
+        model.note("recovered autosave");
+        assert_eq!(model.message(), Some("recovered autosave"));
+        model.clear_message();
+        assert_eq!(model.message(), None);
     }
 }

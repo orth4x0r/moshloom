@@ -22,9 +22,62 @@ pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3f);
 pub const LINE: Color32 = Color32::from_rgb(0x29, 0x30, 0x3e);
 pub const SLOT: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xea, 0xee, 0xf4);
-pub const DIM: Color32 = Color32::from_rgb(0x9d, 0xa7, 0xb8);
-pub const FAINT: Color32 = Color32::from_rgb(0x69, 0x74, 0x86);
+pub const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf4, 0xfa);
+pub const DIM: Color32 = Color32::from_rgb(0xb4, 0xbf, 0xd2);
+pub const FAINT: Color32 = Color32::from_rgb(0x90, 0x9d, 0xb2);
+
+/// Visual 3-stop preview swatches matching `palT` in `mosh-visuals/src/scenes/palette.wgsl`
+/// (row 0 picks each scene's `DEFPAL` default; rows 1..=7 match `KEYS[1..=7]`).
+pub const PALETTE_SWATCHES: [(Color32, Color32, Color32, &str); 8] = [
+    (
+        Color32::from_rgb(0x2d, 0x35, 0x45),
+        Color32::from_rgb(0x5e, 0xe6, 0xc8),
+        Color32::from_rgb(0x9b, 0x8c, 0xff),
+        "Scene Default",
+    ),
+    (
+        Color32::from_rgb(0xff, 0x05, 0x0d),
+        Color32::from_rgb(0x1a, 0xff, 0x26),
+        Color32::from_rgb(0x99, 0x0d, 0xff),
+        "Neon Prism",
+    ),
+    (
+        Color32::from_rgb(0x1a, 0xff, 0x59),
+        Color32::from_rgb(0x00, 0x1f, 0x0d),
+        Color32::from_rgb(0xff, 0x0d, 0xb3),
+        "Acid Magenta",
+    ),
+    (
+        Color32::from_rgb(0xff, 0x40, 0x99),
+        Color32::from_rgb(0x33, 0xe6, 0xcc),
+        Color32::from_rgb(0x1a, 0x0d, 0x4d),
+        "Rose Aqua",
+    ),
+    (
+        Color32::from_rgb(0xff, 0x0d, 0x0d),
+        Color32::from_rgb(0xff, 0x80, 0x1a),
+        Color32::from_rgb(0xff, 0xbf, 0xb3),
+        "Crimson Ember",
+    ),
+    (
+        Color32::from_rgb(0xff, 0xff, 0xff),
+        Color32::from_rgb(0x73, 0x73, 0x73),
+        Color32::from_rgb(0x14, 0x16, 0x1c),
+        "Monochrome",
+    ),
+    (
+        Color32::from_rgb(0x0d, 0x0d, 0x99),
+        Color32::from_rgb(0x80, 0x1a, 0xff),
+        Color32::from_rgb(0x1a, 0xe6, 0xff),
+        "Cobalt Cyan",
+    ),
+    (
+        Color32::from_rgb(0xff, 0xf2, 0x00),
+        Color32::from_rgb(0x66, 0xff, 0x00),
+        Color32::from_rgb(0xff, 0x1a, 0x99),
+        "Acid Citrus",
+    ),
+];
 
 /// "Live": playing, the playhead, lit lamps, the level meter.
 pub const ACCENT: Color32 = Color32::from_rgb(0x5e, 0xe6, 0xc8);
@@ -58,22 +111,24 @@ pub fn kind_color(kind: mosh_core::LayerKind) -> Color32 {
 /// The spacing unit.
 pub const GAP: f32 = 4.0;
 /// A row of controls.
-pub const ROW: f32 = 26.0;
+pub const ROW: f32 = 28.0;
+/// Standard Windows menu bar height (`File | Edit | View | Output | Help`).
+pub const MENU_BAR: f32 = 28.0;
 /// The top bar.
-pub const TOP_BAR: f32 = 56.0;
+pub const TOP_BAR: f32 = 58.0;
 /// Corner radius of blocks, cells and buttons.
-pub const RADIUS: f32 = 4.0;
+pub const RADIUS: f32 = 5.0;
 
 pub fn small() -> FontId {
-    FontId::proportional(11.0)
+    FontId::proportional(12.0)
 }
 
 pub fn body() -> FontId {
-    FontId::proportional(13.0)
+    FontId::proportional(13.5)
 }
 
 pub fn strong() -> FontId {
-    FontId::proportional(14.0)
+    FontId::proportional(14.5)
 }
 
 /// The numbers read from a step back: tempo, bar.beat.
@@ -172,10 +227,10 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(GAP * 2.0, GAP);
-        style.spacing.button_padding = egui::vec2(GAP * 2.0, GAP);
-        style.spacing.interact_size = egui::vec2(32.0, 22.0);
-        style.spacing.slider_width = 120.0;
-        style.spacing.combo_width = 96.0;
+        style.spacing.button_padding = egui::vec2(GAP * 2.5, GAP + 1.0);
+        style.spacing.interact_size = egui::vec2(36.0, 26.0);
+        style.spacing.slider_width = 132.0;
+        style.spacing.combo_width = 104.0;
         style.interaction.resize_grab_radius_side = 6.0;
         style
             .text_styles
@@ -226,6 +281,7 @@ mod tests {
         for surface in [BG, PANEL, RAISED, HOVER, SLOT] {
             assert!(contrast(TEXT, surface) >= 7.0, "text on {surface:?}");
             assert!(contrast(DIM, surface) >= 4.5, "dim text on {surface:?}");
+            assert!(contrast(FAINT, surface) >= 4.5, "faint text on {surface:?}");
             assert!(contrast(ACCENT, surface) >= 4.5, "accent on {surface:?}");
         }
         // Labels sit on accent fills (a playing cell, a lit lamp) and on clip colours.

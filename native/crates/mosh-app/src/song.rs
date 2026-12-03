@@ -375,7 +375,8 @@ enum LoadResult {
 pub struct SongDeck {
     active: Option<ActivePlayback>,
     queue: VecDeque<PathBuf>,
-    loading: usize,
+    /// Generation id of the latest in-flight decode, cleared once its `LoadResult` is handled.
+    pending_gen: Option<u64>,
     decode_gen: u64,
     volume: f32,
     load_tx: SyncSender<LoadResult>,
@@ -397,7 +398,7 @@ impl SongDeck {
         SongDeck {
             active: None,
             queue: VecDeque::new(),
-            loading: 0,
+            pending_gen: None,
             decode_gen: 0,
             volume: 1.0,
             load_tx,
@@ -432,7 +433,7 @@ impl SongDeck {
     /// otherwise appends to the Up-Next queue.
     pub fn enqueue(&mut self, path: PathBuf, force_play_now: bool) -> String {
         let name = display_name(&path);
-        if force_play_now || (self.active.is_none() && self.loading == 0) {
+        if force_play_now || (self.active.is_none() && self.pending_gen.is_none()) {
             self.start_decode(path, true);
             format!("loading song: {name}")
         } else {
@@ -487,6 +488,7 @@ impl SongDeck {
     /// Eject the current song and return audio input to Ableton Live / System Loopback.
     pub fn eject(&mut self) {
         self.decode_gen = self.decode_gen.wrapping_add(1);
+        self.pending_gen = None;
         self.active = None;
         self.loaded_flag.store(false, Ordering::Release);
         if let Ok(mut q) = self.shared_blocks.lock() {
@@ -512,12 +514,12 @@ impl SongDeck {
     pub fn poll(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
         while let Ok(res) = self.load_rx.try_recv() {
-            self.loading = self.loading.saturating_sub(1);
             match res {
                 LoadResult::Ready { seq, track, play_now } => {
                     if seq != self.decode_gen {
                         continue;
                     }
+                    self.pending_gen = None;
                     if play_now || self.active.is_none() {
                         let asd_note = track
                             .asd
@@ -540,11 +542,22 @@ impl SongDeck {
                     if seq != self.decode_gen {
                         continue;
                     }
+                    self.pending_gen = None;
                     notes.push(format!("could not load song {name}: {error}"));
+                    if self.active.is_none() {
+                        if let Some(next_path) = self.queue.pop_front() {
+                            let next_name = display_name(&next_path);
+                            self.start_decode(next_path, true);
+                            notes.push(format!("advancing queue -> {next_name}"));
+                        } else {
+                            self.loaded_flag.store(false, Ordering::Release);
+                        }
+                    }
                 }
             }
         }
 
+        let mut finished = false;
         if let Some(active) = self.active.as_mut() {
             if let Ok(mut out) = self.shared_blocks.lock() {
                 while let Ok(block) = active.rx.try_recv() {
@@ -554,15 +567,19 @@ impl SongDeck {
                     out.push_back(block);
                 }
             }
-            if active.is_finished() {
-                if let Some(next_path) = self.queue.pop_front() {
-                    let next_name = display_name(&next_path);
-                    self.start_decode(next_path, true);
-                    notes.push(format!("advancing queue -> {next_name}"));
-                } else {
-                    active.seek_s(0.0);
-                    active.set_playing(true);
-                }
+            finished = active.is_finished();
+        }
+        if finished && self.pending_gen.is_none() {
+            if let Some(next_path) = self.queue.pop_front() {
+                let next_name = display_name(&next_path);
+                // Drop finished playback so subsequent 16 ms ticks do not re-enter auto-advance
+                // while the next queued track is decoding on a background thread.
+                self.active = None;
+                self.start_decode(next_path, true);
+                notes.push(format!("advancing queue -> {next_name}"));
+            } else if let Some(active) = self.active.as_ref() {
+                active.seek_s(0.0);
+                active.set_playing(true);
             }
         }
         notes
@@ -574,7 +591,7 @@ impl SongDeck {
             Some(active) => SongState {
                 current: Some(active.track.name.clone()),
                 playing: active.is_playing(),
-                loading: self.loading > 0,
+                loading: self.pending_gen.is_some(),
                 streaming: active.track.is_streaming(),
                 position_s: active.position_s(),
                 duration_s: active.track.duration_s(),
@@ -587,7 +604,7 @@ impl SongDeck {
             None => SongState {
                 current: None,
                 playing: false,
-                loading: self.loading > 0,
+                loading: self.pending_gen.is_some(),
                 streaming: false,
                 position_s: 0.0,
                 duration_s: 0.0,
@@ -613,7 +630,7 @@ impl SongDeck {
     fn start_decode(&mut self, path: PathBuf, play_now: bool) {
         self.decode_gen = self.decode_gen.wrapping_add(1);
         let seq = self.decode_gen;
-        self.loading += 1;
+        self.pending_gen = Some(seq);
         let tx = self.load_tx.clone();
         let name = display_name(&path);
         let _ = std::thread::Builder::new()
@@ -1202,6 +1219,75 @@ mod tests {
         assert!(is_supported_audio(Path::new("track.flac")));
         assert!(is_supported_audio(Path::new("track.ogg")));
         assert!(is_supported_audio(Path::new("track.m4a")));
+        assert!(is_supported_audio(Path::new("track.aac")));
         assert!(!is_supported_audio(Path::new("video.mp4")));
+    }
+
+    #[test]
+    fn auto_advance_pops_one_queued_track_at_a_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "ilana_song_queue_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p1 = dir.join("Track1.wav");
+        let p2 = dir.join("Track2.wav");
+        let p3 = dir.join("Track3.wav");
+        write_tiny_wav(&p1, 44_100, 512);
+        write_tiny_wav(&p2, 44_100, 44_100);
+        write_tiny_wav(&p3, 44_100, 44_100);
+
+        let mut deck = SongDeck::new();
+        let _ = deck.enqueue(p1.clone(), true);
+        let _ = deck.enqueue(p2.clone(), false);
+        let _ = deck.enqueue(p3.clone(), false);
+        assert_eq!(
+            deck.state().queue,
+            vec!["Track2".to_string(), "Track3".to_string()]
+        );
+
+        let start = Instant::now();
+        while deck.state().current.as_deref() != Some("Track1")
+            && start.elapsed() < Duration::from_secs(3)
+        {
+            let _ = deck.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(deck.state().current.as_deref(), Some("Track1"));
+        assert_eq!(
+            deck.state().queue,
+            vec!["Track2".to_string(), "Track3".to_string()]
+        );
+
+        // Simulate Track1 reaching EOF and verify 10 consecutive 16ms-style ticks pop only Track2.
+        deck.active
+            .as_ref()
+            .expect("Track1 active")
+            .ctl
+            .finished
+            .store(true, Ordering::Release);
+        for _ in 0..10 {
+            let _ = deck.poll();
+        }
+        assert_eq!(deck.queue.len(), 1);
+        assert_eq!(deck.state().queue, vec!["Track3".to_string()]);
+
+        let wait_t2 = Instant::now();
+        while deck.state().current.as_deref() != Some("Track2")
+            && wait_t2.elapsed() < Duration::from_secs(3)
+        {
+            let _ = deck.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(deck.state().current.as_deref(), Some("Track2"));
+        assert_eq!(deck.state().queue, vec!["Track3".to_string()]);
+
+        deck.eject();
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = deck.poll();
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&p3);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

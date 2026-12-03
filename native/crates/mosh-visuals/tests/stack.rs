@@ -710,3 +710,215 @@ fn a_mosh_adjustment_runs_at_the_output_size() {
     );
     assert_no_validation(&gpu);
 }
+
+fn compose_at(
+    gpu: &mosh_render::Gpu,
+    stack: &mut Stack,
+    layers: &[StackLayer<'_>],
+    frame: &AnalysisFrame,
+    t: f32,
+) -> Vec<u8> {
+    let out = OutputImage::new(gpu, W, H);
+    stack
+        .compose(
+            FrameRecorder::new(gpu),
+            None,
+            layers,
+            CompositeTarget::Output(&out),
+            frame,
+            t,
+        )
+        .expect("compose the stack");
+    gpu.read_back_output(&out)
+}
+
+#[test]
+fn empty_or_zero_opacity_mask_leaves_layer_above_visible() {
+    let gpu = gpu();
+    let slots = [
+        solid_layer(&gpu, 0, [1.0, 0.0, 0.0, 1.0]),
+        blank_layer(&gpu, 1),
+        solid_layer(&gpu, 2, [0.0, 1.0, 0.0, 1.0]),
+    ];
+    let red_state = state(0, Vec::new());
+    let green_state = state(2, Vec::new());
+    let empty_mask_state = LayerState {
+        layer: 1,
+        clip: None,
+        visualizer: None,
+        params: ClipParams::default(),
+        effects: Vec::new(),
+        transition: None,
+        blend: BlendMode::Normal,
+        opacity: 1.0,
+        seed: 7,
+    };
+    let active_mask_state = state(1, Vec::new());
+    let mut stack = Stack::new();
+
+    // Empty mask (clip == None) must not black out or suppress the green layer above it.
+    let out_empty = compose(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &red_state),
+            entry(&slots[1], LayerKind::Mask, BlendMode::Normal, 1.0, &empty_mask_state),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 1.0, &green_state),
+        ],
+    );
+    let left_empty = pixel(&out_empty, 10, H / 2);
+    assert!(
+        left_empty[1] > 200 && left_empty[0] < 30,
+        "empty mask blacked out or hid layer above on left half: {left_empty:?}"
+    );
+
+    // Zero-opacity mask (opacity == 0.0) even with an active clip must leave layer above visible.
+    draw_split(&gpu, &slots[1].scene);
+    let out_bypassed = compose(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &red_state),
+            entry(&slots[1], LayerKind::Mask, BlendMode::Normal, 0.0, &active_mask_state),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 1.0, &green_state),
+        ],
+    );
+    let left_bypassed = pixel(&out_bypassed, 10, H / 2);
+    assert!(
+        left_bypassed[1] > 200 && left_bypassed[0] < 30,
+        "zero-opacity mask hid layer above on left half: {left_bypassed:?}"
+    );
+
+    // Non-empty, non-zero mask actually masks the left half to reveal red underneath.
+    let out_masked = compose(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &red_state),
+            entry(&slots[1], LayerKind::Mask, BlendMode::Normal, 1.0, &active_mask_state),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 1.0, &green_state),
+        ],
+    );
+    let left_masked = pixel(&out_masked, 10, H / 2);
+    let right_masked = pixel(&out_masked, W - 10, H / 2);
+    assert!(left_masked[0] > 200 && left_masked[1] < 30, "active mask left: {left_masked:?}");
+    assert!(right_masked[1] > 200 && right_masked[0] < 30, "active mask right: {right_masked:?}");
+    assert_no_validation(&gpu);
+}
+
+#[test]
+fn two_echo_adjustments_keep_independent_history() {
+    let gpu = gpu();
+    let solid = solid_pipeline(&gpu);
+    let slots = [
+        solid_layer(&gpu, 0, [1.0, 0.0, 0.0, 1.0]), // Pic0: red on frame 0
+        blank_layer(&gpu, 1),                      // Adj1: Echo
+        solid_layer(&gpu, 2, [0.0, 0.0, 1.0, 1.0]), // Pic1: blue on frame 0
+        blank_layer(&gpu, 3),                      // Adj2: Echo
+    ];
+    let s0 = state(0, Vec::new());
+    let s2 = state(2, Vec::new());
+    let echo1 = state(1, vec![effect(EffectKind::Echo, 0.9, 0.9)]);
+    let echo2 = state(3, vec![effect(EffectKind::Echo, 0.9, 0.9)]);
+    let mut stack = Stack::new();
+
+    // Frame 0: Adj1 sees red, Adj2 sees blue. They must write to independent history targets.
+    let _f0 = compose_at(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s0),
+            entry(&slots[1], LayerKind::Adjustment, BlendMode::Normal, 1.0, &echo1),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s2),
+            entry(&slots[3], LayerKind::Adjustment, BlendMode::Normal, 1.0, &echo2),
+        ],
+        &AnalysisFrame::default(),
+        0.0,
+    );
+
+    // Frame 1: Pic0 turns black while Pic1 & Adj2 are transparent/bypassed so output directly
+    // exposes Adj1's Echo trail (must still be red, never Adj2's blue).
+    draw_solid(&gpu, &solid, &slots[0].scene, [0.0, 0.0, 0.0, 1.0]);
+    let f1 = compose_at(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s0),
+            entry(&slots[1], LayerKind::Adjustment, BlendMode::Normal, 1.0, &echo1),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 0.0, &s2),
+            entry(&slots[3], LayerKind::Adjustment, BlendMode::Normal, 0.0, &echo2),
+        ],
+        &AnalysisFrame::default(),
+        1.0 / 60.0,
+    );
+    let px = pixel(&f1, W / 2, H / 2);
+    assert!(
+        px[0] > 100 && px[2] < 20,
+        "Adj1 Echo must echo its own red history rather than Adj2's blue: {px:?}"
+    );
+    assert_no_validation(&gpu);
+}
+
+#[test]
+fn two_mosh_adjustments_keep_independent_feedback() {
+    let gpu = gpu();
+    let solid = solid_pipeline(&gpu);
+    let slots = [
+        solid_layer(&gpu, 0, [1.0, 0.0, 0.0, 1.0]), // Pic0: red on frame 0
+        blank_layer(&gpu, 1),                      // Adj1: Mosh
+        solid_layer(&gpu, 2, [0.0, 0.0, 1.0, 1.0]), // Pic1: blue on frame 0
+        blank_layer(&gpu, 3),                      // Adj2: Mosh
+    ];
+    let s0 = state(0, Vec::new());
+    let s2 = state(2, Vec::new());
+    let mosh1 = state(1, vec![effect(EffectKind::Mosh, 0.95, 1.0)]);
+    let mosh2 = state(3, vec![effect(EffectKind::Mosh, 0.95, 1.0)]);
+    let mut stack = Stack::new();
+
+    // Frame 0 (I-frame): Adj1 captures red in its mosh_out, Adj2 captures blue in its mosh_out.
+    let f0_frame = AnalysisFrame {
+        time_s: 0.0,
+        playing: true,
+        ..Default::default()
+    };
+    let _f0 = compose_at(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s0),
+            entry(&slots[1], LayerKind::Adjustment, BlendMode::Normal, 1.0, &mosh1),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s2),
+            entry(&slots[3], LayerKind::Adjustment, BlendMode::Normal, 1.0, &mosh2),
+        ],
+        &f0_frame,
+        0.0,
+    );
+
+    // Frame 1 (frozen P-frame via bloom=1.0 & bar_phase=0.95): Adj1 samples its own `mosh_out`
+    // buffer with skipres enabled; it must retain red, never Adj2's blue.
+    draw_solid(&gpu, &solid, &slots[0].scene, [0.0, 0.0, 0.0, 1.0]);
+    let f1_frame = AnalysisFrame {
+        time_s: 1.0 / 60.0,
+        bar_phase: 0.95,
+        playing: true,
+        ..Default::default()
+    };
+    let f1 = compose_at(
+        &gpu,
+        &mut stack,
+        &[
+            entry(&slots[0], LayerKind::Visualizer, BlendMode::Normal, 1.0, &s0),
+            entry(&slots[1], LayerKind::Adjustment, BlendMode::Normal, 1.0, &mosh1),
+            entry(&slots[2], LayerKind::Visualizer, BlendMode::Normal, 0.0, &s2),
+            entry(&slots[3], LayerKind::Adjustment, BlendMode::Normal, 0.0, &mosh2),
+        ],
+        &f1_frame,
+        1.0 / 60.0,
+    );
+    let px = pixel(&f1, W / 2, H / 2);
+    assert!(
+        px[0] > 180 && px[2] < 40,
+        "Adj1 Mosh must retain its own red feedback rather than Adj2's blue: {px:?}"
+    );
+    assert_no_validation(&gpu);
+}

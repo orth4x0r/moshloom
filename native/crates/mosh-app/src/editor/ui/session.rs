@@ -21,7 +21,7 @@ use crate::editor::model::{Command, EditorModel, MAX_LAYERS, bar_len_at};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
 use crate::editor::ui::{
-    DragPayload, EditorUi, UiAction, clip_slot, midi_learn_overlay, thumb_params,
+    DetailTab, DragPayload, EditorUi, UiAction, clip_slot, midi_learn_overlay, thumb_params,
 };
 use crate::monitor::CrossfaderBus;
 
@@ -56,7 +56,7 @@ pub fn column_width(width: f32, layers: usize, can_add: bool) -> f32 {
 
 /// The height of a layer header in a column `column` wide.
 pub fn header_height(column: f32) -> f32 {
-    if column >= TWO_ROW_COLUMN { 58.0 } else { 84.0 }
+    if column >= TWO_ROW_COLUMN { 66.0 } else { 96.0 }
 }
 
 /// Blend modes: the name, and the short one a narrow header shows.
@@ -68,7 +68,7 @@ const BLENDS: [(BlendMode, &str, &str); 5] = [
     (BlendMode::LumaKey, "Luma key", "Luma"),
 ];
 
-/// Where a layer header's five controls go.
+/// Where a layer header's six controls go.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeaderRects {
     /// The layer's number.
@@ -77,6 +77,8 @@ pub struct HeaderRects {
     pub kind: Rect,
     /// The stop button.
     pub stop: Rect,
+    /// The delete layer (`×`) button.
+    pub remove: Rect,
     /// The blend picker.
     pub blend: Rect,
     /// The opacity bar.
@@ -84,8 +86,15 @@ pub struct HeaderRects {
 }
 
 impl HeaderRects {
-    pub fn all(&self) -> [Rect; 5] {
-        [self.badge, self.kind, self.stop, self.blend, self.opacity]
+    pub fn all(&self) -> [Rect; 6] {
+        [
+            self.badge,
+            self.kind,
+            self.stop,
+            self.remove,
+            self.blend,
+            self.opacity,
+        ]
     }
 }
 
@@ -93,37 +102,43 @@ impl HeaderRects {
 /// two rows, a narrower one three, so that four layers fit beside the browser on a laptop:
 ///
 /// ```text
-/// | 1 | Visualizer      v | [] |        | 1 | Visual     v |     number, kind
+/// | 1 | Visualizer  v | [] | × |        | 1 | Visual     v |     number, kind
 /// | Normal        v | 100%     |        | Luma key       v |     blend
-///                                       | 100%        | [] |     opacity, stop
+///                                       | 100%   | [] | × |     opacity, stop, delete
 /// ```
 ///
-/// The number, the stop button and (on two rows) the opacity bar have fixed widths; the
-/// pickers take what is left of their row, so nothing is ever pushed out of the column.
+/// The number, stop, delete and (on two rows) opacity controls have fixed widths; the pickers
+/// take what is left of their row, so nothing is ever pushed out of the column.
 pub fn header_layout(rect: Rect) -> HeaderRects {
-    const ROW: f32 = 22.0;
-    const GAP: f32 = 4.0;
+    const ROW: f32 = 26.0;
+    const GAP: f32 = 3.0;
+    const V_GAP: f32 = 4.0;
     const BADGE: f32 = 20.0;
-    const OPACITY: f32 = 48.0;
-    let inner = rect.shrink2(Vec2::new(6.0, 5.0));
+    const OPACITY: f32 = 50.0;
+    let inner = rect.shrink2(Vec2::new(4.0, 5.0));
     let row = |index: f32, left: f32, right: f32| {
         Rect::from_min_max(
-            Pos2::new(left, inner.top() + (ROW + GAP) * index),
-            Pos2::new(right.max(left), inner.top() + (ROW + GAP) * index + ROW),
+            Pos2::new(left, inner.top() + (ROW + V_GAP) * index),
+            Pos2::new(right.max(left), inner.top() + (ROW + V_GAP) * index + ROW),
         )
     };
     let badge = row(0.0, inner.left(), inner.left() + BADGE);
     if rect.width() < TWO_ROW_COLUMN - 2.0 {
-        let stop = row(2.0, inner.right() - ROW, inner.right());
+        let btn = 20.0;
+        let remove = row(2.0, inner.right() - btn, inner.right());
+        let stop = row(2.0, remove.left() - GAP - btn, remove.left() - GAP);
         return HeaderRects {
             badge,
             kind: row(0.0, badge.right() + GAP, inner.right()),
             stop,
+            remove,
             blend: row(1.0, inner.left(), inner.right()),
             opacity: row(2.0, inner.left(), stop.left() - GAP),
         };
     }
-    let stop = row(0.0, inner.right() - ROW, inner.right());
+    let btn = 22.0;
+    let remove = row(0.0, inner.right() - btn, inner.right());
+    let stop = row(0.0, remove.left() - GAP - btn, remove.left() - GAP);
     let kind = row(0.0, badge.right() + GAP, stop.left() - GAP);
     let opacity = row(1.0, inner.right() - OPACITY, inner.right());
     let blend = row(1.0, inner.left(), opacity.left() - GAP);
@@ -131,6 +146,7 @@ pub fn header_layout(rect: Rect) -> HeaderRects {
         badge,
         kind,
         stop,
+        remove,
         blend,
         opacity,
     }
@@ -221,14 +237,17 @@ fn queue_countdown(model: &EditorModel) -> Option<(f32, f32)> {
     }
 }
 
-/// Blink phase for queued slots: on for half of every 0.4 s, and ask for the next frame.
-fn blink(ui: &egui::Ui) -> bool {
+/// Blink phase for queued slots: steady `true` in Calm / Reduced Motion mode, else 0.4 s pulse.
+fn blink(ui: &egui::Ui, reduced_motion: bool) -> bool {
+    if reduced_motion {
+        return true;
+    }
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(200));
     ui.input(|input| (input.time * 2.5).fract() < 0.5)
 }
 
-/// A layer's controls: its number, kind, blend, opacity and a stop button, in `rect`.
+/// A layer's controls: its number, kind, blend, opacity, stop and delete (`×`) button, in `rect`.
 ///
 /// Shared by the Session column headers and the Arrangement lane headers, so a layer is edited
 /// the same way in both views. Every control is given its rectangle by [`header_layout`] and
@@ -240,13 +259,17 @@ pub(super) fn layer_header(
     index: usize,
     layer: &Layer,
     model: &EditorModel,
-    probe: &mut Vec<HeaderDrawn>,
+    state: &mut EditorUi,
     out: &mut Vec<Command>,
 ) {
     let status = model.status();
     let playing = status.playing.get(index).copied().flatten().is_some();
+    let can_delete = model.project().session.layers.len() > 1;
     // The header's own click area goes down first, so the controls on it stay on top of it.
     let header = ui.interact(rect, ui.scope_id().with(("layer_menu", index)), Sense::click());
+    if header.clicked() {
+        state.selected_layer = index;
+    }
     ui.painter().rect_filled(rect, 0.0, theme::PANEL);
     widgets::kind_texture(ui.painter(), rect, layer.kind);
     ui.painter().rect_filled(
@@ -256,11 +279,34 @@ pub(super) fn layer_header(
     );
     let rects = header_layout(rect);
 
+    let badge_resp = ui
+        .interact(rects.badge, ui.scope_id().with(("layer_badge", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Click to inspect Layer {}", index + 1));
+    if badge_resp.clicked() {
+        state.selected_layer = index;
+        state.detail_tab = DetailTab::Layer;
+    }
+    let selected_layer = state.selected_layer == index;
     ui.painter().rect_filled(
         rects.badge,
         theme::RADIUS,
-        if playing { theme::ACCENT } else { theme::RAISED },
+        if playing {
+            theme::ACCENT
+        } else if badge_resp.hovered() {
+            theme::HOVER
+        } else {
+            theme::RAISED
+        },
     );
+    if selected_layer && !playing {
+        ui.painter().rect_stroke(
+            rects.badge,
+            theme::RADIUS,
+            Stroke::new(1.0, theme::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
     ui.painter().text(
         rects.badge.center(),
         Align2::CENTER_CENTER,
@@ -349,7 +395,21 @@ pub(super) fn layer_header(
         },
     );
 
-    if let Some(opacity) = opacity_bar(ui, rects.opacity, index, layer.opacity) {
+    let next_opacity = opacity_bar(ui, rects.opacity, index, layer.opacity);
+    if !midi_learn_overlay(
+        ui,
+        rects.opacity,
+        state,
+        model,
+        ("layer_opacity", index),
+        ControlEvent::SetOpacity {
+            layer: index,
+            value: 0.0,
+        },
+        out,
+    ) && let Some(opacity) = next_opacity
+    {
+        state.selected_layer = index;
         out.push(Command::SetLayerOpacity {
             layer: index,
             opacity,
@@ -357,7 +417,7 @@ pub(super) fn layer_header(
     }
 
     let stopping = status.stopping & (1 << index.min(7)) != 0;
-    let ink = if stopping && blink(ui) {
+    let ink = if stopping && blink(ui, state.settings.reduced_motion) {
         theme::DANGER
     } else if playing {
         theme::TEXT
@@ -372,19 +432,77 @@ pub(super) fn layer_header(
         ink,
         widgets::stop_icon,
     )
-    .on_hover_text("stop this layer at the next launch point")
+    .on_hover_text("Stop this layer at the next launch point")
     .clicked()
     {
+        state.selected_layer = index;
         out.push(Command::StopLayer(index));
     }
 
+    // Visible Delete Layer (`×`) button right next to Stop: soft red tint, asks for confirmation.
+    let del_resp = ui
+        .interact(
+            rects.remove,
+            ui.scope_id().with(("layer_delete", index)),
+            Sense::click(),
+        )
+        .on_hover_cursor(if can_delete {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        })
+        .on_hover_text(if can_delete {
+            format!("Delete Layer {}… (asks for confirmation)", index + 1)
+        } else {
+            "Cannot delete the last remaining layer".to_string()
+        });
+    let (del_fill, del_ink) = if !can_delete {
+        (theme::SLOT, theme::LINE)
+    } else if del_resp.hovered() {
+        (theme::DANGER, theme::ON_ACCENT)
+    } else {
+        (theme::DANGER_DIM, theme::DANGER)
+    };
+    ui.painter().rect_filled(rects.remove, theme::RADIUS, del_fill);
+    if can_delete {
+        ui.painter().rect_stroke(
+            rects.remove,
+            theme::RADIUS,
+            Stroke::new(1.0, theme::DANGER),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        rects.remove.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        theme::strong(),
+        del_ink,
+    );
+    if can_delete && del_resp.clicked() {
+        state.confirm_delete_layer = Some(index);
+    }
+
     header.context_menu(|ui| {
-        if ui.button("Remove this layer").clicked() {
-            out.push(Command::RemoveLayer(index));
+        if ui.button(format!("Inspect Layer {}", index + 1)).clicked() {
+            state.selected_layer = index;
+            state.detail_tab = DetailTab::Layer;
+            ui.close();
+        }
+        if ui.button("Stop Layer").clicked() {
+            out.push(Command::StopLayer(index));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(can_delete, egui::Button::new(format!("Delete Layer {}…", index + 1)))
+            .clicked()
+        {
+            state.confirm_delete_layer = Some(index);
             ui.close();
         }
     });
-    probe.push(HeaderDrawn {
+    state.header_probe.push(HeaderDrawn {
         layer: index,
         column: rect,
         planned: rects,
@@ -451,7 +569,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                                     index,
                                     layer,
                                     model,
-                                    &mut state.header_probe,
+                                    state,
                                     out,
                                 );
                             }
@@ -522,7 +640,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     });
                     let queued =
                         (0..layers.min(8)).any(|layer| status.queued[layer] == Some(scene as u16));
-                    let lit = on || (queued && blink(ui));
+                    let lit = on || (queued && blink(ui, state.settings.reduced_motion));
                     ui.painter().rect_filled(
                         button,
                         theme::RADIUS,
@@ -572,9 +690,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         out.push(Command::SelectScene(scene));
                     }
                     response
-                        .on_hover_text("launch every clip of this row (right-click: rename, remove)")
+                        .on_hover_text("Launch every clip in this row (right-click: rename, duplicate, delete)")
                         .context_menu(|ui| {
-                            ui.label("scene name");
+                            ui.label("Scene Name");
                             if let Some(name) = widgets::text_field(
                                 ui,
                                 &mut state.draft,
@@ -586,7 +704,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             ) {
                                 out.push(Command::RenameScene { scene, name });
                             }
-                            if ui.button("Remove this scene").clicked() {
+                            ui.separator();
+                            if ui.button("Duplicate Scene").clicked() {
+                                out.push(Command::DuplicateScene(scene));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    grid.scenes.len() > 1,
+                                    egui::Button::new("Delete Scene"),
+                                )
+                                .clicked()
+                            {
                                 out.push(Command::RemoveScene(scene));
                                 ui.close();
                             }
@@ -631,6 +760,33 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if strip.right() <= mixer_clip.left() || strip.left() >= mixer_clip.right() {
                 continue;
             }
+            let strip_resp = ui.interact(
+                strip,
+                ui.scope_id().with(("mixer_strip_bg", layer)),
+                Sense::click(),
+            );
+            strip_resp.context_menu(|ui| {
+                if ui.button(format!("Inspect Layer {}", layer + 1)).clicked() {
+                    state.selected_layer = layer;
+                    state.detail_tab = DetailTab::Layer;
+                    ui.close();
+                }
+                if ui.button("Stop Layer").clicked() {
+                    out.push(Command::StopLayer(layer));
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        layers > 1,
+                        egui::Button::new(format!("Delete Layer {}…", layer + 1)),
+                    )
+                    .clicked()
+                {
+                    state.confirm_delete_layer = Some(layer);
+                    ui.close();
+                }
+            });
             ui.painter().rect_filled(strip, theme::RADIUS, theme::PANEL);
             ui.painter().rect_stroke(
                 strip,
@@ -667,10 +823,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui,
                 b_rect,
                 ("layer_bypass", layer),
-                "B",
+                "M",
                 bypassed,
                 theme::AMBER,
-                "Bypass / mute this layer immediately",
+                "Mute / bypass this layer immediately",
             );
             if !midi_learn_overlay(
                 ui,
@@ -826,12 +982,17 @@ fn slot(
     };
 
     let Some(clip) = clip else {
-        // An empty slot: a quiet well with hover `+`, double-click quick-add, and right-click menu.
+        // An empty slot: a quiet well with click selection, `+ Add / Ctrl+V` hint, double-click quick-add, and right-click menu.
+        let selected_empty = state.selected_empty_cell == Some((layer, scene));
         let hovered = response.hovered();
         ui.painter().rect_filled(
             rect,
             theme::RADIUS,
-            if hovered { theme::PANEL } else { theme::SLOT },
+            if selected_empty || hovered {
+                theme::PANEL
+            } else {
+                theme::SLOT
+            },
         );
         widgets::kind_texture(ui.painter(), rect, kind);
         if dropping {
@@ -841,6 +1002,21 @@ fn slot(
                 Stroke::new(2.0, theme::ACCENT),
                 StrokeKind::Inside,
             );
+        } else if selected_empty {
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS,
+                Stroke::new(1.5, theme::ACCENT),
+                StrokeKind::Inside,
+            );
+            clipped_text(
+                ui.painter(),
+                rect.shrink2(Vec2::new(6.0, 0.0)),
+                Align2::CENTER_CENTER,
+                "+ Add / Ctrl+V",
+                theme::small(),
+                theme::ACCENT,
+            );
         } else if hovered {
             ui.painter().rect_stroke(
                 rect,
@@ -848,30 +1024,58 @@ fn slot(
                 Stroke::new(1.0, theme::FAINT),
                 StrokeKind::Inside,
             );
-            widgets::plus_icon(ui.painter(), rect, theme::DIM);
+            clipped_text(
+                ui.painter(),
+                rect.shrink2(Vec2::new(6.0, 0.0)),
+                Align2::CENTER_CENTER,
+                "+ Add / Ctrl+V",
+                theme::small(),
+                theme::DIM,
+            );
         }
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(
-                "Empty slot — double-click to add a clip, drag a Visual/FX from the left, or right-click to pick",
+                "Empty slot — click to select for Browser + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
             );
         if response.double_clicked() {
             let vis = model
                 .selected_clip()
                 .map(|c| c.visualizer.clone())
                 .unwrap_or_else(|| "tunnel".to_string());
+            state.selected_empty_cell = None;
             state.selected_layer = layer;
             out.push(Command::SetCell {
                 layer,
                 scene,
                 source: crate::editor::model::ClipSource::Visualizer(vis),
             });
+        } else if response.clicked() {
+            state.selected_empty_cell = Some((layer, scene));
+            state.selected_layer = layer;
+            out.push(Command::SelectScene(scene));
         }
         response.context_menu(|ui| {
+            if let Some(copied) = state.clipboard_clip.clone() {
+                if ui
+                    .button(format!("Paste '{}'   Ctrl+V", copied.name))
+                    .clicked()
+                {
+                    state.selected_empty_cell = None;
+                    state.selected_layer = layer;
+                    out.push(Command::PasteClip {
+                        layer,
+                        scene,
+                        clip: Box::new(copied),
+                    });
+                    ui.close();
+                }
+                ui.separator();
+            }
             ui.label(
                 egui::RichText::new("ADD CLIP TO SLOT")
                     .font(theme::small())
-                    .color(theme::FAINT),
+                    .color(theme::DIM),
             );
             for (id, label) in [
                 ("tunnel", "Tunnel"),
@@ -883,6 +1087,7 @@ fn slot(
                 ("camera", "Camera"),
             ] {
                 if ui.button(label).clicked() {
+                    state.selected_empty_cell = None;
                     state.selected_layer = layer;
                     out.push(Command::SetCell {
                         layer,
@@ -893,7 +1098,7 @@ fn slot(
                 }
             }
         });
-        drop_on(&response, layer, scene, None, out);
+        drop_on(&response, state, layer, scene, None, out);
         return;
     };
 
@@ -905,7 +1110,7 @@ fn slot(
     let queued = status.queued[column] == Some(scene as u16);
     let stopping = playing && status.stopping & (1 << column) != 0;
     let selected = model.selected() == Some(clip.id) && model.selected_scene() == Some(scene);
-    let flash = (queued || stopping) && blink(ui);
+    let flash = (queued || stopping) && blink(ui, state.settings.reduced_motion);
 
     let color = theme::clip_color(&clip.visualizer);
     let painter = ui.painter().clone();
@@ -1074,6 +1279,7 @@ fn slot(
             .interact_pointer_pos()
             .is_some_and(|pos| launch.contains(pos));
         if response.clicked() {
+            state.selected_empty_cell = None;
             state.selected_layer = layer;
             out.push(Command::SelectClip(Some(clip.id)));
             out.push(Command::SelectScene(scene));
@@ -1087,13 +1293,32 @@ fn slot(
         if response.drag_started() {
             response.dnd_set_drag_payload(DragPayload::Cell { layer, scene });
         }
-        drop_on(&response, layer, scene, Some(clip.id), out);
+        drop_on(&response, state, layer, scene, Some(clip.id), out);
         response.context_menu(|ui| {
-            if ui.button("Launch").clicked() {
+            if ui.button("Launch Clip").clicked() {
                 out.push(Command::Launch { layer, scene });
                 ui.close();
             }
-            if ui.button("Empty this slot").clicked() {
+            ui.separator();
+            if ui.button("Copy Clip   Ctrl+C").clicked() {
+                state.clipboard_clip = Some(clip.clone());
+                ui.close();
+            }
+            if let Some(copied) = state.clipboard_clip.clone()
+                && ui
+                    .button(format!("Paste '{}'   Ctrl+V", copied.name))
+                    .clicked()
+            {
+                state.selected_layer = layer;
+                out.push(Command::PasteClip {
+                    layer,
+                    scene,
+                    clip: Box::new(copied),
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Clear Slot   Del").clicked() {
                 out.push(Command::ClearCell { layer, scene });
                 ui.close();
             }
@@ -1135,6 +1360,7 @@ fn mix_pill(
 /// Something dragged was released on this slot.
 fn drop_on(
     response: &egui::Response,
+    state: &mut EditorUi,
     layer: usize,
     scene: usize,
     clip_id: Option<mosh_core::ClipId>,
@@ -1144,16 +1370,20 @@ fn drop_on(
         return;
     };
     match payload.as_ref() {
-        DragPayload::Source(source, _) => out.push(Command::SetCell {
-            layer,
-            scene,
-            source: source.clone(),
-        }),
+        DragPayload::Source(source, _) => {
+            state.selected_empty_cell = None;
+            out.push(Command::SetCell {
+                layer,
+                scene,
+                source: source.clone(),
+            });
+        }
         DragPayload::Cell {
             layer: from_layer,
             scene: from_scene,
         } => {
             if (*from_layer, *from_scene) != (layer, scene) {
+                state.selected_empty_cell = None;
                 out.push(Command::SwapCells {
                     from: (*from_layer, *from_scene),
                     to: (layer, scene),

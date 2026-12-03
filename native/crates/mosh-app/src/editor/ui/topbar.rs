@@ -145,9 +145,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let painter = ui.painter().clone();
     painter.hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
 
-    let top = rect.top() + 7.0;
-    let control_top = rect.top() + 22.0;
-    let control_h = 26.0;
+    let top = rect.top() + 5.0;
+    let control_top = rect.top() + 23.0;
+    let control_h = 28.0;
     let pad = plan.pad();
     let mut x = rect.left() + pad;
     // A group: its caption, and the rectangle its control goes in.
@@ -164,15 +164,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             Pos2::new(area.left(), rect.top() + 12.0),
             Align2::LEFT_TOP,
             "ilanaVisual",
-            egui::FontId::proportional(17.0),
+            egui::FontId::proportional(17.5),
             theme::TEXT,
         );
         painter.text(
             Pos2::new(area.left() + 1.0, rect.top() + 34.0),
             Align2::LEFT_TOP,
             "ILANA AUDIO",
-            egui::FontId::proportional(9.5),
-            theme::FAINT,
+            egui::FontId::proportional(11.0),
+            theme::DIM,
         );
         x += BRAND + pad;
     }
@@ -180,9 +180,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     // View: the two main views, Tab toggles.
     let area = group(&mut x, plan.view(), "VIEW  (TAB)");
     let labels: [&str; 2] = if plan.compact {
-        ["Arr", "Ses"]
+        ["Time", "Deck"]
     } else {
-        ["Arrangement", "Session"]
+        ["Timeline", "Live Deck"]
     };
     let selected = match model.view() {
         View::Arrangement => 0,
@@ -195,8 +195,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         &labels,
         Some(selected),
         &[
-            "the timeline: lanes, blocks, song markers (Tab)",
-            "the clip grid: layers x scenes (Tab)",
+            "Timeline (Arrangement): lanes, blocks, and song markers (Tab)",
+            "Live Deck (Session): scene launch grid (Tab)",
         ],
     ) {
         out.push(Command::SelectView(if index == 0 {
@@ -207,11 +207,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 
     // Show mode: what drives the stage.
-    let area = group(&mut x, plan.mode(), "SHOW MODE  (M)");
+    let area = group(&mut x, plan.mode(), "PLAYBACK  (M)");
     let labels: [&str; 3] = if plan.compact {
-        ["Arr", "Ses", "Auto"]
+        ["Time", "Man", "Auto"]
     } else {
-        ["Follow", "Manual", "Autopilot"]
+        ["Timeline", "Manual", "Auto-DJ"]
     };
     let modes = [ShowMode::Arrangement, ShowMode::Session, ShowMode::Autopilot];
     if let Some(index) = widgets::segmented(
@@ -221,21 +221,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         &labels,
         modes.iter().position(|mode| *mode == project.mode),
         &[
-            "Arrangement: the timeline follows Live's playhead",
-            "Session: clips are launched by hand",
-            "Autopilot: clips launch themselves on drops and level changes",
+            "Timeline: visuals follow the arrangement timeline",
+            "Manual: launch scenes and clips by hand",
+            "Auto-DJ: automatically switches scenes on drops and energy changes",
         ],
     ) {
         out.push(Command::SetMode(modes[index]));
     }
 
-    // Source: built-in Song player, Ableton Live Tap, System Loopback, or Silent.
-    let area = group(&mut x, plan.source(), if plan.compact { "SRC" } else { "SOURCE" });
-    // Compact "+ Song" button tucked beside the SOURCE caption (0 px impact on TopBarPlan).
-    let song_btn_w = if plan.compact { 34.0 } else { 38.0 };
+    // Source: built-in Song player, Ableton Live Tap, System Loopback / Line-In, or Silent.
+    let area = group(&mut x, plan.source(), if plan.compact { "SRC" } else { "AUDIO" });
+    // Compact "+Song" button tucked beside the AUDIO caption (0 px impact on TopBarPlan).
+    let song_btn_w = if plan.compact { 38.0 } else { 44.0 };
     let song_btn_rect = Rect::from_min_size(
-        Pos2::new(area.right() - song_btn_w, top - 2.0),
-        Vec2::new(song_btn_w, 14.0),
+        Pos2::new(area.right() - song_btn_w, rect.top() + 3.0),
+        Vec2::new(song_btn_w, 18.0),
     );
     let song_btn_resp = ui
         .interact(
@@ -262,8 +262,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     painter.text(
         song_btn_rect.center(),
         Align2::CENTER_CENTER,
-        if plan.compact { "+Sng" } else { "+Song" },
-        egui::FontId::proportional(8.5),
+        "+Song",
+        egui::FontId::proportional(11.0),
         if song_btn_resp.hovered() && !song_active {
             theme::ON_ACCENT
         } else if song_active {
@@ -276,22 +276,91 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.actions.push(UiAction::PickSongFiles);
     }
 
+    let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
     let (dot, label) = match status.source.0 {
         SourceKind::Song => (theme::ACCENT, "Song"),
         SourceKind::Plugin => (theme::ACCENT, "Live"),
+        SourceKind::Loopback if is_line_in => {
+            (theme::ACCENT, if plan.compact { "Mic" } else { "Mic/Line" })
+        }
         SourceKind::Loopback => (theme::WARN, if plan.compact { "loop" } else { "loopback" }),
         SourceKind::Silent => (theme::FAINT, "silent"),
     };
-    painter.circle_filled(Pos2::new(area.left() + 5.0, area.center().y), 4.0, dot);
-    painter.text(
-        Pos2::new(area.left() + 16.0, area.center().y),
+    let has_song = state.song.current.is_some();
+    let show_audio_play = has_song && plan.song <= 0.0;
+    let source_area = if show_audio_play {
+        Rect::from_min_max(area.min, Pos2::new(area.right() - 24.0, area.bottom()))
+    } else {
+        area
+    };
+    painter.circle_filled(Pos2::new(source_area.left() + 5.0, source_area.center().y), 4.0, dot);
+    clipped_text(
+        &painter,
+        Rect::from_min_max(
+            Pos2::new(source_area.left() + 14.0, source_area.top()),
+            source_area.max,
+        ),
         Align2::LEFT_CENTER,
         label,
-        theme::strong(),
+        if plan.compact { theme::body() } else { theme::strong() },
         theme::TEXT,
     );
+    if show_audio_play {
+        let play_rect = Rect::from_min_size(
+            Pos2::new(area.right() - 22.0, area.center().y - 10.0),
+            Vec2::new(22.0, 20.0),
+        );
+        let play_resp = ui
+            .interact(
+                play_rect,
+                ui.scope_id().with("top_audio_song_play"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if state.song.playing {
+                "Pause song (Space)"
+            } else {
+                "Play song (Space)"
+            });
+        painter.rect_filled(
+            play_rect,
+            theme::RADIUS,
+            if play_resp.hovered() {
+                theme::ACCENT
+            } else if state.song.playing {
+                theme::ACCENT_DIM
+            } else {
+                theme::RAISED
+            },
+        );
+        let ink = if play_resp.hovered() {
+            theme::ON_ACCENT
+        } else if state.song.playing {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        };
+        if state.song.playing {
+            let c = play_rect.center();
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 2.5, c.y), Vec2::new(2.5, 9.0)),
+                0.5,
+                ink,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x + 2.5, c.y), Vec2::new(2.5, 9.0)),
+                0.5,
+                ink,
+            );
+        } else {
+            widgets::play_icon(&painter, play_rect, ink);
+        }
+        if play_resp.clicked() {
+            state.actions.push(UiAction::SongTogglePlay);
+        }
+    }
     let source_resp = ui
-        .interact(area, ui.scope_id().with("source"), egui::Sense::click())
+        .interact(source_area, ui.scope_id().with("source"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(match status.source.0 {
             SourceKind::Song => {
@@ -299,6 +368,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             SourceKind::Plugin => {
                 "Ableton Live Tap plugin on master: audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
+            }
+            SourceKind::Loopback if is_line_in => {
+                "Line-In / Microphone audio input: listening to your selected capture device.\nClick to open the Songs tab, or click '+Song' / drop an .mp3 or .wav file."
             }
             SourceKind::Loopback => {
                 "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+Song' / drop an .mp3 or .wav file."
@@ -308,6 +380,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
         });
     if source_resp.clicked() {
+        state.perform_mode = false;
         state.browser_tab = crate::editor::ui::BrowserTab::Songs;
         if !model.panels().browser {
             out.push(Command::SetBrowser(true));
@@ -315,8 +388,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 
     let area = group(&mut x, TEMPO, if status.manual_bpm { "MAN" } else { "BPM" });
-    // Compact TAP button tucked beside the BPM caption so it adds 0 px to the top bar plan.
-    let tap_rect = Rect::from_min_size(Pos2::new(area.right() - 28.0, top - 2.0), Vec2::new(28.0, 14.0));
+    // Readable TAP button tucked beside the BPM caption so it adds 0 px to the top bar plan.
+    let tap_rect = Rect::from_min_size(
+        Pos2::new(area.right() - 34.0, rect.top() + 3.0),
+        Vec2::new(34.0, 18.0),
+    );
     let tap_resp = ui
         .interact(tap_rect, ui.scope_id().with("tap_tempo"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -335,8 +411,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     painter.text(
         tap_rect.center(),
         Align2::CENTER_CENTER,
-        "TAP",
-        egui::FontId::proportional(8.5),
+        "Tap",
+        egui::FontId::proportional(11.0),
         if status.manual_bpm {
             theme::AMBER
         } else {
@@ -347,46 +423,107 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.actions.push(UiAction::TapTempo);
     }
 
-    let bpm_area = Rect::from_min_max(area.min, Pos2::new(area.right() - 18.0, area.bottom()));
-    let bpm_resp = ui
-        .interact(bpm_area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(if status.manual_bpm {
-            "Manual BPM override active.\nDrag up/down to adjust (40..240 BPM), double-click for Auto."
-        } else {
-            "Live/loopback tempo.\nDrag up/down to override manually, or press T / click TAP."
+    let bpm_area = Rect::from_min_max(area.min, Pos2::new(area.right() - 23.0, area.bottom()));
+    let bpm_edit_id = ui.scope_id().with("bpm_inline_edit");
+    if state.bpm_edit_open {
+        let dbl_click = ui.input(|i| {
+            i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                && i.pointer.latest_pos().is_some_and(|p| bpm_area.contains(p))
         });
-    painter.text(
-        bpm_area.left_center(),
-        Align2::LEFT_CENTER,
-        format!("{:.0}", status.tempo_bpm),
-        theme::big(),
-        if status.manual_bpm {
-            theme::AMBER
-        } else if bpm_resp.hovered() {
-            theme::ACCENT
+        if dbl_click {
+            state.bpm_edit_open = false;
+            ui.ctx().memory_mut(|m| m.surrender_focus(bpm_edit_id));
+            state.actions.push(UiAction::SetManualBpm(None));
         } else {
-            theme::TEXT
-        },
-    );
-    if bpm_resp.double_clicked() {
-        state.actions.push(UiAction::SetManualBpm(None));
-    } else if bpm_resp.dragged() {
-        let dy = -bpm_resp.drag_delta().y;
-        if dy.abs() > 0.1 {
-            let base = if status.tempo_bpm >= 40.0 {
+            let mut edit_resp = None;
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bpm_area).id_salt("bpm_edit_scope"),
+                |ui| {
+                    let r = ui.add_sized(
+                        bpm_area.size(),
+                        egui::TextEdit::singleline(&mut state.bpm_edit_buf)
+                            .id(bpm_edit_id)
+                            .font(theme::body())
+                            .align(Align2::CENTER_CENTER),
+                    );
+                    edit_resp = Some(r);
+                },
+            );
+            if let Some(resp) = edit_resp {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    state.bpm_edit_open = false;
+                    ui.ctx().memory_mut(|m| m.surrender_focus(bpm_edit_id));
+                } else if resp.lost_focus() {
+                    if let Ok(val) = state.bpm_edit_buf.trim().parse::<f32>()
+                        && val.is_finite()
+                    {
+                        let clamped = val.clamp(40.0, 240.0);
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter || (clamped - status.tempo_bpm).abs() > 0.05 {
+                            state.actions.push(UiAction::SetManualBpm(Some(clamped)));
+                        }
+                    }
+                    state.bpm_edit_open = false;
+                }
+            }
+        }
+    } else {
+        let bpm_resp = ui
+            .interact(bpm_area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text(if status.manual_bpm {
+                "Manual BPM override active.\nDrag up/down to adjust, click to type BPM, double-click for Auto."
+            } else {
+                "Live/loopback tempo.\nDrag up/down or click to type BPM, or press T / click Tap."
+            });
+        let shown_bpm = state.bpm_drag_value.unwrap_or(status.tempo_bpm);
+        painter.text(
+            bpm_area.left_center(),
+            Align2::LEFT_CENTER,
+            format!("{:.0}", shown_bpm),
+            theme::big(),
+            if status.manual_bpm {
+                theme::AMBER
+            } else if bpm_resp.hovered() || bpm_resp.dragged() {
+                theme::ACCENT
+            } else {
+                theme::TEXT
+            },
+        );
+        if bpm_resp.double_clicked() {
+            state.bpm_drag_value = None;
+            state.actions.push(UiAction::SetManualBpm(None));
+        } else if bpm_resp.drag_started() {
+            state.bpm_drag_value = Some(if status.tempo_bpm >= 40.0 {
                 status.tempo_bpm
             } else {
                 120.0
-            };
+            });
+        } else if bpm_resp.dragged() {
+            let dy = -bpm_resp.drag_delta().y;
+            let base = state.bpm_drag_value.unwrap_or(if status.tempo_bpm >= 40.0 {
+                status.tempo_bpm
+            } else {
+                120.0
+            });
             let next = (base + dy * 0.25).clamp(40.0, 240.0);
-            state.actions.push(UiAction::SetManualBpm(Some(next)));
+            state.bpm_drag_value = Some(next);
+            if dy.abs() > 0.05 {
+                state.actions.push(UiAction::SetManualBpm(Some(next)));
+            }
+        } else {
+            state.bpm_drag_value = None;
+            if bpm_resp.clicked() {
+                state.bpm_edit_open = true;
+                state.bpm_edit_buf = format!("{:.0}", status.tempo_bpm.clamp(40.0, 240.0));
+                ui.ctx().memory_mut(|m| m.request_focus(bpm_edit_id));
+            }
         }
     }
 
-    // Compact ×2 / ÷2 octave-flip buttons tucked cleanly inside the right edge of TEMPO.
-    let x2_rect = Rect::from_min_size(Pos2::new(area.right() - 17.0, area.top() + 1.0), Vec2::new(17.0, 11.0));
-    let d2_rect = Rect::from_min_size(Pos2::new(area.right() - 17.0, area.top() + 14.0), Vec2::new(17.0, 11.0));
+    // Readable ×2 / ÷2 octave-flip buttons inside the right edge of TEMPO.
+    let x2_rect = Rect::from_min_size(Pos2::new(area.right() - 21.0, area.top()), Vec2::new(21.0, 13.5));
+    let d2_rect = Rect::from_min_size(Pos2::new(area.right() - 21.0, area.top() + 14.5), Vec2::new(21.0, 13.5));
     for (r, id, lbl, factor, tip) in [
         (x2_rect, "bpm_x2", "×2", 2.0f32, "Double tempo (×2) — fix half-time BPM lock"),
         (d2_rect, "bpm_d2", "÷2", 0.5f32, "Halve tempo (÷2) — fix double-time BPM lock"),
@@ -404,7 +541,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             r.center(),
             Align2::CENTER_CENTER,
             lbl,
-            egui::FontId::proportional(8.0),
+            egui::FontId::proportional(11.0),
             if resp.hovered() { theme::ACCENT } else { theme::DIM },
         );
         if resp.clicked() {
@@ -442,6 +579,47 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     if plan.song > 0.0 {
         let area = group(&mut x, plan.song, "SONG");
+        let has_song = state.song.current.is_some();
+        let text_area = if has_song {
+            let play_r = Rect::from_min_size(area.min, Vec2::new(26.0, area.height()));
+            let playing = state.song.playing;
+            let play_resp = ui
+                .interact(play_r, ui.scope_id().with("top_song_play"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if playing {
+                    "Pause song (Space)"
+                } else {
+                    "Play song (Space)"
+                });
+            painter.rect_filled(
+                play_r,
+                theme::RADIUS,
+                if playing {
+                    theme::ACCENT_DIM
+                } else if play_resp.hovered() {
+                    theme::HOVER
+                } else {
+                    theme::RAISED
+                },
+            );
+            if playing {
+                painter.text(
+                    play_r.center(),
+                    Align2::CENTER_CENTER,
+                    "||",
+                    theme::small(),
+                    theme::ACCENT,
+                );
+            } else {
+                widgets::play_icon(&painter, play_r, theme::TEXT);
+            }
+            if play_resp.clicked() {
+                state.actions.push(UiAction::SongTogglePlay);
+            }
+            Rect::from_min_max(Pos2::new(play_r.right() + 6.0, area.top()), area.max)
+        } else {
+            area
+        };
         let name = state.song.current.as_deref().or_else(|| {
             status
                 .song
@@ -450,9 +628,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         });
         clipped_text(
             &painter,
-            area,
+            text_area,
             Align2::LEFT_CENTER,
-            name.unwrap_or("-"),
+            name.unwrap_or("—"),
             theme::strong(),
             if name.is_some() { theme::TEXT } else { theme::FAINT },
         );
@@ -460,9 +638,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     // Intensity: the continuous meter, and the level 1-4 it was quantized to.
     let intensity = plan.intensity();
-    let area = group(&mut x, intensity, "INTENSITY");
+    let area = group(&mut x, intensity, "ENERGY");
     let meter = Rect::from_min_size(
-        Pos2::new(area.left(), area.top() + 4.0),
+        Pos2::new(area.left(), area.top() + 3.0),
         Vec2::new(intensity - 4.0, 6.0),
     );
     painter.rect_filled(meter, 3.0, theme::RAISED);
@@ -479,9 +657,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let cell = Rect::from_min_size(
             Pos2::new(
                 area.left() + (pip + 3.0) * f32::from(level - 1),
-                area.top() + 14.0,
+                area.top() + 13.0,
             ),
-            Vec2::new(pip, 12.0),
+            Vec2::new(pip, 14.0),
         );
         let lit = level <= status.level;
         painter.rect_filled(cell, 2.0, if lit { theme::ACCENT } else { theme::RAISED });
@@ -489,23 +667,65 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             cell.center(),
             Align2::CENTER_CENTER,
             level,
-            egui::FontId::proportional(9.5),
-            if lit { theme::ON_ACCENT } else { theme::FAINT },
+            egui::FontId::proportional(11.0),
+            if lit { theme::ON_ACCENT } else { theme::DIM },
         );
     }
 
     // Event lamps: lit by the event, fading after it.
-    let area = group(&mut x, plan.lamps(), "EVENTS");
+    let area = group(
+        &mut x,
+        plan.lamps(),
+        if status.locked && plan.compact { "" } else { "EVENTS" },
+    );
+    if status.locked {
+        let lock_w = if plan.compact { area.width() } else { 74.0 };
+        let lock_rect = Rect::from_min_size(
+            Pos2::new(area.right() - lock_w, rect.top() + 3.0),
+            Vec2::new(lock_w, 17.0),
+        );
+        let lock_resp = ui
+            .interact(
+                lock_rect,
+                ui.scope_id().with("top_unlock_lock"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Automation locked (L) — click to unlock");
+        painter.rect_filled(
+            lock_rect,
+            3.0,
+            if lock_resp.hovered() {
+                theme::AMBER
+            } else {
+                theme::AMBER_DIM
+            },
+        );
+        painter.text(
+            lock_rect.center(),
+            Align2::CENTER_CENTER,
+            "LOCKED (L)",
+            egui::FontId::proportional(11.0),
+            if lock_resp.hovered() {
+                theme::ON_ACCENT
+            } else {
+                theme::AMBER
+            },
+        );
+        if lock_resp.clicked() {
+            out.push(Command::Lock(false));
+        }
+    }
     let names: [&str; 3] = if plan.compact {
-        ["B", "D", "K"]
+        ["Bld", "Drp", "Brk"]
     } else {
         ["BUILD", "DROP", "BREAK"]
     };
     let lamp = area.width() / 3.0;
     for (index, name) in names.iter().enumerate() {
         let cell = Rect::from_min_size(
-            Pos2::new(area.left() + lamp * index as f32, area.top() + 3.0),
-            Vec2::new(lamp - 3.0, 20.0),
+            Pos2::new(area.left() + lamp * index as f32, area.top() + 2.0),
+            Vec2::new(lamp - 3.0, 22.0),
         );
         let level = status.lamps[index].clamp(0.0, 1.0);
         painter.rect_filled(cell, theme::RADIUS, theme::RAISED);
@@ -516,21 +736,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             cell.center(),
             Align2::CENTER_CENTER,
             *name,
-            egui::FontId::proportional(10.0),
+            egui::FontId::proportional(11.0),
             if level > 0.5 {
                 theme::ON_ACCENT
             } else {
                 theme::DIM
             },
-        );
-    }
-    if status.locked {
-        painter.text(
-            Pos2::new(area.left(), rect.bottom() - 3.0),
-            Align2::LEFT_BOTTOM,
-            "LOCKED (L)",
-            egui::FontId::proportional(9.0),
-            theme::WARN,
         );
     }
 
@@ -668,11 +879,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         state.actions.push(UiAction::ToggleRecording);
                     }
                     let shm_label = if state.virtual_out && state.spout_active {
-                        "Spout2 + SHM Out: LIVE (ilanaVisual)"
+                        "OBS / Spout2 Stream: LIVE (ilanaVisual)"
                     } else if state.virtual_out {
-                        "Virtual Out SHM: ON (Local\\ilanaVisual_Output)"
+                        "OBS / Virtual Stream: ON"
                     } else {
-                        "Virtual Out (Spout2 + SHM for OBS/Resolume)"
+                        "OBS / Spout2 Virtual Stream"
                     };
                     if ui.selectable_label(state.virtual_out, shm_label).clicked() {
                         state.actions.push(UiAction::ToggleVirtualOut);

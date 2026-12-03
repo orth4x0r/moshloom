@@ -1,10 +1,12 @@
 //! Vulkan `Scene`, `VideoBank`, and per-frame offscreen/stage rendering (`render_frame`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use mosh_core::{
-    AnalysisFrame, BlendMode, Clip, ClipId, Layer, LayerKind, Project, RenderPlan,
+    AnalysisFrame, BlendMode, Clip, ClipId, EffectKind, Layer, LayerKind, LayerState, Project,
+    RenderPlan, TransitionKind,
 };
 use mosh_render::{
     AsyncReadback, BlockFormat, CompositeTarget, Compositor, FrameRecorder, Gpu, LayerTarget,
@@ -230,6 +232,9 @@ impl VideoBank {
         params: &mosh_core::ClipParams,
     ) -> Option<&mosh_video::VideoFrame> {
         let path = clip.video.as_ref()?;
+        if path.trim().is_empty() {
+            return None;
+        }
         let needs_open = self
             .sources
             .get(&clip.id)
@@ -386,111 +391,137 @@ pub(super) fn render_frame(
     // Visibility culling: skip scene shaders, fluid, mosh, FX, and media uploads for any layer
     // whose effective opacity is 0 (Master Blackout, Bypass, Solo-muted, Crossfader-faded, or
     // 0% opacity), unless it is tapped as the SelectedClip monitor or masks a visible layer above.
-    let layer_count = plan.layers.len();
-    let eff_opacities: Vec<f32> = plan
-        .layers
-        .iter()
-        .enumerate()
-        .map(|(index, state)| {
-            let gain = layer_mix.effective_gain(index, master.crossfader);
-            (state.opacity * gain).clamp(0.0, 1.0)
-        })
-        .collect();
-    let mut visible = vec![false; layer_count];
-    for index in 0..layer_count {
-        if Some(index) == preview_source_idx {
-            visible[index] = true;
-            continue;
-        }
-        if master_alpha <= 0.0 {
-            continue;
-        }
-        if matches!(kinds[index], LayerKind::Visualizer | LayerKind::Overlay)
-            && eff_opacities[index] > 0.0
-            && plan.layers[index].visualizer.is_some()
-        {
-            visible[index] = true;
-        }
-    }
-    // A Mask layer only needs to draw if the picture layer directly above it is visible.
-    for index in 0..layer_count {
-        if kinds[index] == LayerKind::Mask
-            && index + 1 < layer_count
-            && visible[index + 1]
-            && matches!(kinds[index + 1], LayerKind::Visualizer | LayerKind::Overlay)
-        {
-            visible[index] = true;
-        }
-    }
+    let (eff_opacities, visible, stacked) = compute_layer_visibility(
+        plan,
+        &kinds,
+        master_alpha,
+        master.crossfader,
+        layer_mix,
+        preview_source_idx,
+    );
 
-    let stacked = master_alpha > 0.0
-        && kinds.iter().enumerate().any(|(i, kind)| match kind {
-            LayerKind::Adjustment => eff_opacities[i] > 0.0,
-            LayerKind::Mask => visible[i],
-            _ => false,
-        });
-
-    // Media goes into a visible layer before it is drawn. Frozen while Master HOLD is active.
-    if !master.hold
-        && let Some(visuals) = scene.visuals.as_mut()
+    // Resolve SelectedClip audition metadata before media pre-staging so overlay/camera/text
+    // audition frames are staged alongside live layers prior to `FrameRecorder::new(gpu)`.
+    const AUDITION_LAYER: usize = 8;
+    let audition_info: Option<(&Clip, mosh_core::ClipParams)> = if !pictures.export
+        && master.monitor_source == MonitorSource::SelectedClip
+        && preview_source_idx.is_none()
     {
-        for (index, state) in plan.layers.iter().enumerate() {
-            if !visible[index] {
-                continue;
-            }
-            let Some(clip_id) = state.clip else { continue };
-            let Some(clip) = project.clips.iter().find(|clip| clip.id == clip_id) else {
-                continue;
-            };
-            let media = clip.video.as_deref().unwrap_or("");
-            match state.visualizer.as_deref() {
-                Some("overlay") => {
-                    let Some(video) = videos.frame_for_params(clip, analysis.time_s, &state.params) else {
-                        continue;
-                    };
-                    match video.hap() {
-                        Some(hap) => {
-                            let Some(format) = hap.format.map(block_format) else {
-                                continue;
-                            };
-                            if !visuals.overlay.hap_supported() {
-                                continue;
-                            }
-                            let alpha = hap.alpha.as_ref().map(|plane| plane.data.as_slice());
-                            visuals.overlay.set_hap_frame(
-                                gpu, index, video.w, video.h, format, &hap.data, alpha,
-                            )?;
-                        }
-                        None => {
-                            visuals
-                                .overlay
-                                .set_frame(gpu, index, video.w, video.h, &video.bgra)?;
-                        }
-                    }
+        selected_clip
+            .and_then(|id| project.clips.iter().find(|c| c.id == id))
+            .map(|clip| {
+                let level = analysis.level.clamp(1, 4);
+                let pulse = mosh_show::mapping::beat_pulse(analysis.beat_phase);
+                let p = mosh_show::mapping::resolve_params_modulated(
+                    clip,
+                    level,
+                    pulse,
+                    &clip.params.p,
+                    analysis,
+                );
+                (
+                    clip,
+                    mosh_core::ClipParams {
+                        p,
+                        palette: clip.params.palette,
+                        seed: clip.params.seed,
+                    },
+                )
+            })
+    } else {
+        None
+    };
+
+    // Pre-stage all media (live layers + audition + camera capture frames) before opening a
+    // `FrameRecorder`, keeping `VideoTexture` staging slots synchronized with the recorder.
+    if let Some(visuals) = scene.visuals.as_mut() {
+        if !master.hold {
+            for (index, state) in plan.layers.iter().enumerate() {
+                if !visible[index] {
+                    continue;
                 }
-                Some("camera") => {
+                let clip = state
+                    .clip
+                    .and_then(|clip_id| project.clips.iter().find(|clip| clip.id == clip_id));
+                let media = clip.and_then(|c| c.video.as_deref()).unwrap_or("");
+                match state.visualizer.as_deref() {
+                    Some("overlay") => match clip {
+                        Some(clip) => stage_overlay_clip(
+                            gpu,
+                            &mut visuals.overlay,
+                            videos,
+                            index,
+                            clip,
+                            analysis.time_s,
+                            &state.params,
+                        )?,
+                        None => visuals.overlay.clear_layer(index),
+                    },
+                    Some("camera") => {
+                        let device = media.strip_prefix("camera:").unwrap_or("").trim();
+                        visuals
+                            .camera
+                            .set_source(index, (!device.is_empty()).then_some(device));
+                    }
+                    Some("text") => {
+                        let words = media.strip_prefix("text:").unwrap_or("");
+                        visuals.text.set_text(gpu, index, words);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((clip, params)) = audition_info.as_ref() {
+            let media = clip.video.as_deref().unwrap_or("");
+            match clip.visualizer.as_str() {
+                "overlay" => stage_overlay_clip(
+                    gpu,
+                    &mut visuals.overlay,
+                    videos,
+                    AUDITION_LAYER,
+                    clip,
+                    analysis.time_s,
+                    params,
+                )?,
+                "camera" => {
                     let device = media.strip_prefix("camera:").unwrap_or("").trim();
                     visuals
                         .camera
-                        .set_source(index, (!device.is_empty()).then_some(device));
+                        .set_source(AUDITION_LAYER, (!device.is_empty()).then_some(device));
                 }
-                Some("text") => {
+                "text" => {
                     let words = media.strip_prefix("text:").unwrap_or("");
-                    visuals.text.set_text(gpu, index, words);
+                    visuals.text.set_text(gpu, AUDITION_LAYER, words);
                 }
                 _ => {}
             }
         }
+        if !master.hold {
+            visuals.camera.stage_all(gpu)?;
+        } else if audition_info
+            .as_ref()
+            .is_some_and(|(clip, _)| clip.visualizer == "camera")
+        {
+            visuals.camera.stage_frame(gpu, AUDITION_LAYER)?;
+        }
     }
+
+    let effective_states: Vec<Cow<'_, LayerState>> = plan
+        .layers
+        .iter()
+        .map(|state| effective_layer_state(state, master.mosh_disabled))
+        .collect();
 
     let mut recorder = FrameRecorder::new(gpu);
     let mut recorded_draws = false;
+    let mut audition_used_fx = false;
+    let mut audition_drawn = false;
     {
         let Some(visuals) = scene.visuals.as_mut() else {
             return Err(RenderError::Stage("no visuals".into()));
         };
         if !master.hold {
-            for (index, state) in plan.layers.iter().enumerate() {
+            for (index, state) in effective_states.iter().enumerate() {
                 if !visible[index] || kinds[index] == LayerKind::Adjustment {
                     continue;
                 }
@@ -499,13 +530,60 @@ pub(super) fn render_frame(
             }
         }
         if !stacked && master_alpha > 0.0 {
-            for (index, state) in plan.layers.iter().enumerate() {
+            for (index, state) in effective_states.iter().enumerate() {
                 let opacity = (eff_opacities[index] * master_alpha).clamp(0.0, 1.0);
                 if opacity <= 0.0 || !matches!(kinds[index], LayerKind::Visualizer | LayerKind::Overlay)
                 {
                     continue;
                 }
                 recorder.layer(scene.slots[index].output(), state.blend, opacity);
+            }
+        }
+        // Live audition for `MonitorSource::SelectedClip` when the selected clip isn't currently
+        // live on any layer: recorded into the same `FrameRecorder` whose media was pre-staged.
+        if let Some((clip, params)) = audition_info.as_ref() {
+            let audition_size = (PREVIEW_WIDTH_COMPACT, PREVIEW_WIDTH_COMPACT * 9 / 16);
+            let dst = scene
+                .clip_preview
+                .get_or_insert_with(|| LayerTarget::new_single(gpu, audition_size.0, audition_size.1));
+            let draw_ok = match clip.visualizer.as_str() {
+                "fluid" => visuals.fluid.draw(&mut recorder, dst, analysis, params, t).is_ok(),
+                "particles" => visuals
+                    .particles
+                    .draw(&mut recorder, AUDITION_LAYER, dst, analysis, params, t)
+                    .is_ok(),
+                "text" => visuals
+                    .text
+                    .draw(&mut recorder, AUDITION_LAYER, dst, analysis, params, t)
+                    .is_ok(),
+                "camera" => visuals
+                    .camera
+                    .draw(&mut recorder, AUDITION_LAYER, dst, params)
+                    .is_ok(),
+                "overlay" => visuals
+                    .overlay
+                    .draw_with_params(&mut recorder, AUDITION_LAYER, dst, params)
+                    .is_ok(),
+                other => visuals
+                    .scenes
+                    .draw(&mut recorder, dst, other, analysis, params, t)
+                    .is_ok(),
+            };
+            if draw_ok {
+                audition_drawn = true;
+                recorded_draws = true;
+                if !clip.effects.is_empty() {
+                    let fx_dst = scene.clip_preview_fx.get_or_insert_with(|| {
+                        LayerTarget::new(gpu, audition_size.0, audition_size.1)
+                    });
+                    if visuals
+                        .effects
+                        .apply(&mut recorder, dst, fx_dst, &clip.effects, analysis, t)
+                        .unwrap_or(false)
+                    {
+                        audition_used_fx = true;
+                    }
+                }
             }
         }
     }
@@ -523,8 +601,7 @@ pub(super) fn render_frame(
                 .visuals
                 .as_ref()
                 .and_then(|visuals| visuals.fluid.velocity());
-            let layers: Vec<StackLayer<'_>> = plan
-                .layers
+            let layers: Vec<StackLayer<'_>> = effective_states
                 .iter()
                 .enumerate()
                 .map(|(index, state)| {
@@ -551,118 +628,6 @@ pub(super) fn render_frame(
             recorded_draws = false;
         }
         recorder.layer(target, BlendMode::Normal, master_alpha);
-    }
-
-    // Live audition for `MonitorSource::SelectedClip` when the selected clip isn't currently live
-    // on any layer: renders the clip + its FX chain at preview resolution into a scratch target so
-    // the performer can preview & tweak any clip before launching it on stage.
-    const AUDITION_LAYER: usize = 8;
-    let mut audition_used_fx = false;
-    let mut audition_drawn = false;
-    if !pictures.export
-        && master.monitor_source == MonitorSource::SelectedClip
-        && preview_source_idx.is_none()
-        && let Some(clip) = selected_clip.and_then(|id| project.clips.iter().find(|c| c.id == id))
-    {
-        let audition_size = (PREVIEW_WIDTH_COMPACT, PREVIEW_WIDTH_COMPACT * 9 / 16);
-        let dst = scene
-            .clip_preview
-            .get_or_insert_with(|| LayerTarget::new_single(gpu, audition_size.0, audition_size.1));
-        if let Some(visuals) = scene.visuals.as_mut() {
-            let level = analysis.level.clamp(1, 4);
-            let pulse = mosh_show::mapping::beat_pulse(analysis.beat_phase);
-            let p = mosh_show::mapping::resolve_params_modulated(
-                clip,
-                level,
-                pulse,
-                &clip.params.p,
-                analysis,
-            );
-            let params = mosh_core::ClipParams {
-                p,
-                palette: clip.params.palette,
-                seed: clip.params.seed,
-            };
-            let media = clip.video.as_deref().unwrap_or("");
-            let draw_ok = match clip.visualizer.as_str() {
-                "fluid" => visuals.fluid.draw(&mut recorder, dst, analysis, &params, t).is_ok(),
-                "particles" => visuals
-                    .particles
-                    .draw(&mut recorder, AUDITION_LAYER, dst, analysis, &params, t)
-                    .is_ok(),
-                "text" => {
-                    let words = media.strip_prefix("text:").unwrap_or("");
-                    visuals.text.set_text(gpu, AUDITION_LAYER, words);
-                    visuals
-                        .text
-                        .draw(&mut recorder, AUDITION_LAYER, dst, analysis, &params, t)
-                        .is_ok()
-                }
-                "camera" => {
-                    let device = media.strip_prefix("camera:").unwrap_or("").trim();
-                    visuals
-                        .camera
-                        .set_source(AUDITION_LAYER, (!device.is_empty()).then_some(device));
-                    visuals
-                        .camera
-                        .draw(&mut recorder, AUDITION_LAYER, dst, &params)
-                        .is_ok()
-                }
-                "overlay" => {
-                    if let Some(video) =
-                        videos.frame_for_params(clip, analysis.time_s, &clip.params)
-                    {
-                        match video.hap() {
-                            Some(hap) if visuals.overlay.hap_supported() => {
-                                if let Some(format) = hap.format.map(block_format) {
-                                    let alpha = hap.alpha.as_ref().map(|pl| pl.data.as_slice());
-                                    let _ = visuals.overlay.set_hap_frame(
-                                        gpu,
-                                        AUDITION_LAYER,
-                                        video.w,
-                                        video.h,
-                                        format,
-                                        &hap.data,
-                                        alpha,
-                                    );
-                                }
-                            }
-                            None => {
-                                let _ = visuals.overlay.set_frame(
-                                    gpu,
-                                    AUDITION_LAYER,
-                                    video.w,
-                                    video.h,
-                                    &video.bgra,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    visuals.overlay.draw(&mut recorder, AUDITION_LAYER, dst).is_ok()
-                }
-                other => visuals
-                    .scenes
-                    .draw(&mut recorder, dst, other, analysis, &params, t)
-                    .is_ok(),
-            };
-            if draw_ok {
-                audition_drawn = true;
-                recorded_draws = true;
-                if !clip.effects.is_empty() {
-                    let fx_dst = scene.clip_preview_fx.get_or_insert_with(|| {
-                        LayerTarget::new(gpu, audition_size.0, audition_size.1)
-                    });
-                    if visuals
-                        .effects
-                        .apply(&mut recorder, dst, fx_dst, &clip.effects, analysis, t)
-                        .unwrap_or(false)
-                    {
-                        audition_used_fx = true;
-                    }
-                }
-            }
-        }
     }
 
     let preview_source: Option<&LayerTarget> = if let Some(idx) = preview_source_idx {
@@ -849,5 +814,236 @@ pub(super) fn render_frame(
         thumbs,
         thumb_failed,
     })
+}
+
+/// Compute per-layer effective opacities, visibility flags, and whether `Stack::compose` is needed.
+pub(super) fn compute_layer_visibility(
+    plan: &RenderPlan,
+    kinds: &[LayerKind],
+    master_alpha: f32,
+    crossfader: f32,
+    layer_mix: LayerMix,
+    preview_source_idx: Option<usize>,
+) -> (Vec<f32>, Vec<bool>, bool) {
+    let layer_count = plan.layers.len().min(kinds.len());
+    let eff_opacities: Vec<f32> = plan
+        .layers
+        .iter()
+        .take(layer_count)
+        .enumerate()
+        .map(|(index, state)| {
+            let gain = layer_mix.effective_gain(index, crossfader);
+            (state.opacity * gain).clamp(0.0, 1.0)
+        })
+        .collect();
+    let mut visible = vec![false; layer_count];
+    for index in 0..layer_count {
+        if Some(index) == preview_source_idx {
+            visible[index] = true;
+            continue;
+        }
+        if master_alpha <= 0.0 {
+            continue;
+        }
+        if matches!(kinds[index], LayerKind::Visualizer | LayerKind::Overlay)
+            && eff_opacities[index] > 0.0
+            && plan.layers[index].visualizer.is_some()
+        {
+            visible[index] = true;
+        }
+    }
+    // A Mask layer only draws if its own effective opacity is > 0 (not bypassed/solo-muted/
+    // crossfaded out) AND the picture layer directly above it is visible.
+    for index in 0..layer_count {
+        if kinds[index] == LayerKind::Mask
+            && Some(index) != preview_source_idx
+            && master_alpha > 0.0
+            && eff_opacities[index] > 0.0
+            && plan.layers[index].visualizer.is_some()
+            && index + 1 < layer_count
+            && eff_opacities[index + 1] > 0.0
+            && visible[index + 1]
+            && matches!(kinds[index + 1], LayerKind::Visualizer | LayerKind::Overlay)
+        {
+            visible[index] = true;
+        }
+    }
+    let stacked = master_alpha > 0.0
+        && kinds.iter().take(layer_count).enumerate().any(|(i, kind)| match kind {
+            LayerKind::Adjustment => eff_opacities[i] > 0.0,
+            LayerKind::Mask => {
+                visible[i] && eff_opacities[i] > 0.0 && plan.layers[i].clip.is_some()
+            }
+            _ => false,
+        });
+    (eff_opacities, visible, stacked)
+}
+
+/// Upload the current frame for an overlay clip into `layer`, or clear the layer so missing/empty
+/// media never leaves a stale cached frame behind.
+fn stage_overlay_clip(
+    gpu: &Gpu,
+    overlay: &mut mosh_visuals::overlay::OverlayLayer,
+    videos: &mut VideoBank,
+    layer: usize,
+    clip: &Clip,
+    time_s: f64,
+    params: &mosh_core::ClipParams,
+) -> Result<(), RenderError> {
+    let Some(video) = videos.frame_for_params(clip, time_s, params) else {
+        overlay.clear_layer(layer);
+        return Ok(());
+    };
+    match video.hap() {
+        Some(hap) => {
+            let Some(format) = hap.format.map(block_format) else {
+                overlay.clear_layer(layer);
+                return Ok(());
+            };
+            if !overlay.hap_supported() {
+                overlay.clear_layer(layer);
+                return Ok(());
+            }
+            let alpha = hap.alpha.as_ref().map(|plane| plane.data.as_slice());
+            overlay.set_hap_frame(gpu, layer, video.w, video.h, format, &hap.data, alpha)?;
+        }
+        None => {
+            overlay.set_frame(gpu, layer, video.w, video.h, &video.bgra)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return `state` unchanged when Datamosh is allowed, or a sanitized copy with all `EffectKind::Mosh`
+/// slots removed and any `TransitionKind::Datamosh` downgraded to `TransitionKind::Crossfade` when
+/// the global `mosh_disabled` kill-switch is active.
+pub(super) fn effective_layer_state(state: &LayerState, mosh_disabled: bool) -> Cow<'_, LayerState> {
+    if !mosh_disabled {
+        return Cow::Borrowed(state);
+    }
+    let has_mosh_fx = state.effects.iter().any(|e| e.kind == EffectKind::Mosh);
+    let has_mosh_tr = state
+        .transition
+        .is_some_and(|t| t.kind == TransitionKind::Datamosh);
+    if !has_mosh_fx && !has_mosh_tr {
+        return Cow::Borrowed(state);
+    }
+    let mut clean = state.clone();
+    clean.effects.retain(|e| e.kind != EffectKind::Mosh);
+    if let Some(tr) = clean.transition.as_mut()
+        && tr.kind == TransitionKind::Datamosh
+    {
+        tr.kind = TransitionKind::Crossfade;
+    }
+    Cow::Owned(clean)
+}
+
+#[cfg(test)]
+mod mosh_disable_tests {
+    use super::*;
+    use mosh_core::{ActiveTransition, ClipParams, EffectSlot};
+
+    #[test]
+    fn mosh_disabled_strips_mosh_fx_and_converts_datamosh_transition() {
+        let state = LayerState {
+            layer: 0,
+            clip: Some(1),
+            visualizer: Some("tunnel".into()),
+            params: ClipParams::default(),
+            effects: vec![
+                EffectSlot { kind: EffectKind::Mosh, amount: 0.7, param: 0.2 },
+                EffectSlot { kind: EffectKind::Echo, amount: 0.4, param: 0.5 },
+            ],
+            transition: Some(ActiveTransition {
+                kind: TransitionKind::Datamosh,
+                progress: 0.3,
+                from: Some(2),
+            }),
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            seed: 1,
+        };
+        let enabled = effective_layer_state(&state, false);
+        assert_eq!(enabled.effects.len(), 2);
+        assert_eq!(enabled.transition.unwrap().kind, TransitionKind::Datamosh);
+
+        let disabled = effective_layer_state(&state, true);
+        assert_eq!(disabled.effects.len(), 1);
+        assert_eq!(disabled.effects[0].kind, EffectKind::Echo);
+        assert_eq!(disabled.transition.unwrap().kind, TransitionKind::Crossfade);
+    }
+
+    #[test]
+    fn mask_visibility_and_effective_opacity_respect_bypass_solo_and_crossfader() {
+        use crate::monitor::CrossfaderBus;
+        let state = |layer: usize, clip: u32| LayerState {
+            layer,
+            clip: Some(clip),
+            visualizer: Some("tunnel".into()),
+            params: ClipParams::default(),
+            effects: Vec::new(),
+            transition: None,
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            seed: 1,
+        };
+        let plan = RenderPlan {
+            layers: vec![state(0, 10), state(1, 20), state(2, 30)],
+            flash_requested: false,
+            events: mosh_core::EventFlags::empty(),
+        };
+        let kinds = [
+            LayerKind::Mask,
+            LayerKind::Visualizer,
+            LayerKind::Adjustment,
+        ];
+
+        // Active mask below visible picture -> visible, opacity 1.0, stacked.
+        let (op, vis, stacked) =
+            compute_layer_visibility(&plan, &kinds, 1.0, 0.5, LayerMix::default(), None);
+        assert_eq!(op, vec![1.0, 1.0, 1.0]);
+        assert!(vis[0] && vis[1]);
+        assert!(stacked);
+
+        // Bypassed mask -> eff_opacity 0.0, not visible, and without an adjustment above
+        // stacked stays false.
+        let mut bypassed = LayerMix::default();
+        bypassed.bypass[0] = true;
+        let plan_two = RenderPlan {
+            layers: plan.layers[..2].to_vec(),
+            flash_requested: false,
+            events: mosh_core::EventFlags::empty(),
+        };
+        let (op2, vis2, stacked2) =
+            compute_layer_visibility(&plan_two, &kinds[..2], 1.0, 0.5, bypassed, None);
+        assert_eq!(op2, vec![0.0, 1.0]);
+        assert!(!vis2[0] && vis2[1]);
+        assert!(!stacked2);
+
+        // With active Adjustment above, bypassed mask still passes eff_opacity 0.0 so Stack skips it.
+        let (op3, vis3, stacked3) =
+            compute_layer_visibility(&plan, &kinds, 1.0, 0.5, bypassed, None);
+        assert_eq!(op3[0], 0.0);
+        assert!(!vis3[0]);
+        assert!(stacked3);
+
+        // Soloed picture above un-soloed mask -> mask gets eff_opacity 0.0 and is skipped.
+        let mut solo_pic = LayerMix::default();
+        solo_pic.solo[1] = true;
+        let (op_solo, vis_solo, stacked_solo) =
+            compute_layer_visibility(&plan_two, &kinds[..2], 1.0, 0.5, solo_pic, None);
+        assert_eq!(op_solo, vec![0.0, 1.0]);
+        assert!(!vis_solo[0] && vis_solo[1]);
+        assert!(!stacked_solo);
+
+        // Crossfader-faded mask (Bus A at crossfader = 1.0) -> eff_opacity 0.0.
+        let mut bus_a = LayerMix::default();
+        bus_a.bus[0] = CrossfaderBus::A;
+        let (op_bus, vis_bus, stacked_bus) =
+            compute_layer_visibility(&plan_two, &kinds[..2], 1.0, 1.0, bus_a, None);
+        assert_eq!(op_bus, vec![0.0, 1.0]);
+        assert!(!vis_bus[0]);
+        assert!(!stacked_bus);
+    }
 }
 

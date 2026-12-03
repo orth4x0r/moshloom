@@ -70,6 +70,14 @@ pub enum DetailTab {
     Master,
 }
 
+/// Pending destructive show-replacement action awaiting unsaved-changes confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDestructive {
+    NewShow,
+    OpenShow,
+    OpenRecent(String),
+}
+
 /// How many thumbnails the cache keeps (96 x 54 RGBA each: 21 KB, so about 5 MB when full).
 const THUMB_CACHE: usize = 240;
 /// A look must hold still this long before its thumbnail is drawn, so dragging a slider does
@@ -391,8 +399,45 @@ pub struct EditorUi {
     pub autosave_available: bool,
     /// True when the user clicked Close with unsaved changes.
     pub quit_confirm_open: bool,
+    /// When `Some(layer_idx)`, shows a confirmation dialog before deleting that layer.
+    pub confirm_delete_layer: Option<usize>,
+    /// Calm Perform workspace mode (hides Browser & bottom Detail inspector for clutter-free live use).
+    pub perform_mode: bool,
+    /// When `false` (default), Clip Inspector shows simple direct sliders; when `true`, reveals
+    /// per-intensity-level `[min..max]` brackets, Pulse depth, and per-parameter audio modulation.
+    pub show_reactive_ranges: bool,
+    /// Dismissible 3-step Quick Start checklist bar (reopenable from `Help`).
+    pub show_quickstart: bool,
+    /// One-shot flag (`Ctrl+F`) to focus the Browser search box on the next frame.
+    pub focus_search: bool,
+    /// Live search filter inside the `F1` / `?` Keyboard Shortcuts overlay.
+    pub help_filter: String,
+    /// Copied clip buffer for `Ctrl+C` / `Ctrl+V` and right-click Paste.
+    pub clipboard_clip: Option<mosh_core::Clip>,
     /// The dice button's generator state.
     pub seed_state: u64,
+    /// Selected empty Session slot `(layer, scene)` for click-to-paste or Browser `+`.
+    pub selected_empty_cell: Option<(usize, usize)>,
+    /// Timeline beat position where a context menu was opened.
+    pub timeline_ctx_ppq: Option<f64>,
+    /// Last seen status message text and timestamp for auto-dismiss and dismissal tracking.
+    pub message_seen: Option<(String, f64)>,
+    /// In-progress recording folder edit buffer inside Settings.
+    pub record_dir_draft: Option<String>,
+    /// Continuous BPM value while dragging the top-bar BPM readout.
+    pub bpm_drag_value: Option<f32>,
+    /// Whether the top-bar click-to-type BPM field is currently open.
+    pub bpm_edit_open: bool,
+    /// Draft text for the top-bar click-to-type BPM field.
+    pub bpm_edit_buf: String,
+    /// Pending New/Open action waiting on unsaved-changes confirmation.
+    pub pending_destructive: Option<PendingDestructive>,
+    /// Independent search filter text per Browser tab.
+    pub browser_filters: [String; 5],
+    /// Whether the Output Monitor dock's 24-band audio spectrum is expanded.
+    pub monitor_audio_open: bool,
+    /// Transient UI-only status toast `(text, shown_at_s)`.
+    pub(crate) ui_toast: Option<(String, f64)>,
 }
 
 impl Default for EditorUi {
@@ -449,7 +494,25 @@ impl Default for EditorUi {
             tap_status: crate::settings::TapPluginStatus::default(),
             autosave_available: false,
             quit_confirm_open: false,
+            confirm_delete_layer: None,
+            perform_mode: false,
+            show_reactive_ranges: false,
+            show_quickstart: false,
+            focus_search: false,
+            help_filter: String::new(),
+            clipboard_clip: None,
             seed_state: 0x9e37_79b9_7f4a_7c15,
+            selected_empty_cell: None,
+            timeline_ctx_ppq: None,
+            message_seen: None,
+            record_dir_draft: None,
+            bpm_drag_value: None,
+            bpm_edit_open: false,
+            bpm_edit_buf: String::new(),
+            pending_destructive: None,
+            browser_filters: std::array::from_fn(|_| String::new()),
+            monitor_audio_open: false,
+            ui_toast: None,
         }
     }
 }
@@ -547,17 +610,42 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     state.header_probe.clear();
     state.panel_rects = [None; 3];
 
+    let target_zoom = state.settings.ui_scale.clamp(1.0, 1.5);
+    if (root.ctx().zoom_factor() - target_zoom).abs() > 1e-3 {
+        root.ctx().set_zoom_factor(target_zoom);
+    }
+
     shortcuts(root, state, model, &mut out);
 
     let screen = root.ctx().content_rect();
     let window_w = screen.width();
     let window_h = screen.height();
 
+    egui::Panel::top("menu_bar")
+        .exact_size(theme::MENU_BAR)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .inner_margin(egui::Margin::symmetric(8, 2)),
+        )
+        .show(root, |ui| menu_bar(ui, state, model, &mut out));
     egui::Panel::top("top_bar")
         .exact_size(theme::TOP_BAR)
         .resizable(false)
         .frame(egui::Frame::new().fill(theme::BG))
         .show(root, |ui| topbar::draw(ui, state, model, &mut out));
+    if state.show_quickstart {
+        egui::Panel::top("quickstart_bar")
+            .exact_size(28.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::ACCENT_DIM)
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(root, |ui| quickstart_bar(ui, state));
+    }
     egui::Panel::bottom("status_bar")
         .exact_size(theme::ROW)
         .resizable(false)
@@ -567,7 +655,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         Some([b, d, m]) => [b as f32, d as f32, m as f32],
         None => [browser::WIDTH, detail::HEIGHT, monitor::WIDTH],
     };
-    if model.panels().browser {
+    if model.panels().browser && !state.perform_mode {
         let browser_max = (window_w * 0.40).clamp(160.0, 420.0);
         let resp = egui::Panel::left("browser")
             .default_size(def_browser.clamp(160.0, browser_max))
@@ -577,8 +665,9 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             .show(root, |ui| browser::draw(ui, state, model, &mut out));
         state.panel_rects[0] = Some(resp.response.rect);
     }
-    if model.panels().detail {
-        let detail_max = (window_h - theme::TOP_BAR - theme::ROW - 140.0).clamp(160.0, 560.0);
+    if model.panels().detail && !state.perform_mode {
+        let detail_max =
+            (window_h - theme::MENU_BAR - theme::TOP_BAR - theme::ROW - 140.0).clamp(160.0, 560.0);
         let resp = egui::Panel::bottom("detail")
             .default_size(def_detail.clamp(160.0, detail_max))
             .size_range(160.0..=detail_max)
@@ -590,8 +679,8 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     let dock_w = monitor::dock_width(window_w, model.panels().monitor);
     if dock_w > 0.0 {
         let monitor_max = (window_w * 0.62).clamp(240.0, 820.0);
-        let (panel_id, panel_def) = if state.preview_expanded {
-            ("monitor_expanded", (window_w * 0.48).clamp(420.0, monitor_max))
+        let (panel_id, panel_def) = if state.preview_expanded || state.perform_mode {
+            ("monitor_expanded", (window_w * 0.40).clamp(320.0, monitor_max))
         } else {
             ("monitor", def_monitor.clamp(220.0, monitor_max))
         };
@@ -610,19 +699,28 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             View::Session => session::draw(ui, state, model, &mut out),
         });
 
-    draw_resize_grips(root, state.panel_rects);
+    let any_modal = any_modal_open(state, model);
+    if !any_modal {
+        draw_resize_grips(root, state.panel_rects);
+    }
     drag_label(root);
     if let Some(file_name) = state.hovered_file.as_deref() {
         file_drop_overlay(root, file_name);
     }
     if model.panels().help {
-        help(root, &mut out);
+        help(root, state, &mut out);
     }
     if state.settings_open {
         settings_modal::draw_settings(root.ctx(), state);
     }
     if state.quit_confirm_open {
         settings_modal::draw_quit_confirm(root.ctx(), state, model, &mut out);
+    }
+    if state.confirm_delete_layer.is_some() {
+        settings_modal::draw_delete_layer_confirm(root.ctx(), state, model, &mut out);
+    }
+    if state.pending_destructive.is_some() {
+        settings_modal::draw_destructive_confirm(root.ctx(), state, model, &mut out);
     }
 
     // Tab is a view switch here, not a walk through the widgets: give back the focus egui just
@@ -638,6 +736,422 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     out
 }
 
+/// Standard Windows desktop menu bar (`File | Edit | View | Output | Help`) plus the right-aligned
+/// calm **Perform / Edit** workspace toggle.
+fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    let rect = ui.max_rect();
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.menu_button("File", |ui| {
+            ui.set_min_width(220.0);
+            if ui.button("New Show                  Ctrl+N").clicked() {
+                request_destructive(state, model, PendingDestructive::NewShow, out);
+                ui.close();
+            }
+            if ui.button("Open Show…               Ctrl+O").clicked() {
+                request_destructive(state, model, PendingDestructive::OpenShow, out);
+                ui.close();
+            }
+            if !state.recent.is_empty() {
+                ui.menu_button("Open Recent", |ui| {
+                    let mut pick = None;
+                    for path in &state.recent {
+                        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                        if ui.button(name).on_hover_text(path.as_str()).clicked() {
+                            pick = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    if let Some(path) = pick {
+                        request_destructive(state, model, PendingDestructive::OpenRecent(path), out);
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Save                         Ctrl+S").clicked() {
+                if model.path().is_some() {
+                    out.push(Command::Save);
+                } else {
+                    state.actions.push(UiAction::PickSaveProject);
+                }
+                ui.close();
+            }
+            if ui.button("Save As…          Ctrl+Shift+S").clicked() {
+                state.actions.push(UiAction::PickSaveProject);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Import Song (.mp3 / .wav)…").clicked() {
+                state.actions.push(UiAction::PickSongFiles);
+                ui.close();
+            }
+            if ui.button("Import Ableton Set (.als / .asd)…").clicked() {
+                state.actions.push(UiAction::PickAlsFile);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Settings…                 Ctrl+,").clicked() {
+                state.settings_open = true;
+                state.actions.push(UiAction::RefreshDevices);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Edit", |ui| {
+            ui.set_min_width(230.0);
+            if ui
+                .add_enabled(model.can_undo(), egui::Button::new("Undo                  Ctrl+Z"))
+                .clicked()
+            {
+                out.push(Command::Undo);
+                ui.close();
+            }
+            if ui
+                .add_enabled(model.can_redo(), egui::Button::new("Redo                  Ctrl+Y"))
+                .clicked()
+            {
+                out.push(Command::Redo);
+                ui.close();
+            }
+            ui.separator();
+            let has_clip = model.selected_clip().is_some();
+            if ui
+                .add_enabled(has_clip, egui::Button::new("Copy Clip             Ctrl+C"))
+                .clicked()
+            {
+                if let Some(clip) = model.selected_clip() {
+                    let now = ui.input(|i| i.time);
+                    state.ui_toast = Some((
+                        format!("Copied '{}' — Ctrl+V in Live Deck to paste", clip.name),
+                        now,
+                    ));
+                    state.clipboard_clip = Some(clip.clone());
+                }
+                ui.close();
+            }
+            let can_paste = model.view() == View::Session
+                && state.clipboard_clip.is_some()
+                && !model.project().session.layers.is_empty()
+                && !model.project().session.scenes.is_empty();
+            if ui
+                .add_enabled(can_paste, egui::Button::new("Paste Clip            Ctrl+V"))
+                .clicked()
+            {
+                paste_clip_in_session(state, model, out);
+                ui.close();
+            }
+            ui.separator();
+            let layer_count = model.project().session.layers.len();
+            let sel_layer = state.selected_layer.min(layer_count.saturating_sub(1));
+            if ui
+                .add_enabled(
+                    layer_count < crate::editor::model::MAX_LAYERS,
+                    egui::Button::new("Add Layer"),
+                )
+                .clicked()
+            {
+                out.push(Command::AddLayer);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    layer_count > 1,
+                    egui::Button::new(format!("Delete Layer {}", sel_layer + 1)),
+                )
+                .clicked()
+            {
+                state.confirm_delete_layer = Some(sel_layer);
+                ui.close();
+            }
+            let scene_count = model.project().session.scenes.len();
+            let sel_scene = model
+                .selected_scene()
+                .unwrap_or(0)
+                .min(scene_count.saturating_sub(1));
+            if ui
+                .add_enabled(
+                    scene_count > 0,
+                    egui::Button::new(format!("Duplicate Scene {}", sel_scene + 1)),
+                )
+                .clicked()
+            {
+                out.push(Command::DuplicateScene(sel_scene));
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    scene_count > 1,
+                    egui::Button::new(format!("Delete Scene {}", sel_scene + 1)),
+                )
+                .clicked()
+            {
+                out.push(Command::RemoveScene(sel_scene));
+                ui.close();
+            }
+            ui.separator();
+            let mut mosh_off = state.master.mosh_disabled;
+            if ui
+                .checkbox(&mut mosh_off, "Disable Datamosh FX Globally")
+                .clicked()
+            {
+                state.master.mosh_disabled = mosh_off;
+                state.settings.mosh_disabled = mosh_off;
+                state.actions.push(UiAction::SetMasterMix(state.master));
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+                ui.close();
+            }
+            let midi_txt = if state.midi_learn_mode {
+                "Exit MIDI Learn Mode   Ctrl+M"
+            } else {
+                "MIDI Learn Mode        Ctrl+M"
+            };
+            if ui.button(midi_txt).clicked() {
+                state.midi_learn_mode = !state.midi_learn_mode;
+                if !state.midi_learn_mode {
+                    state.midi_armed = None;
+                    state.actions.push(UiAction::ArmMidiLearn(None));
+                }
+                ui.close();
+            }
+        });
+
+        ui.menu_button("View", |ui| {
+            ui.set_min_width(220.0);
+            if ui
+                .selectable_label(model.view() == View::Session, "Live Deck (Session)     Tab")
+                .clicked()
+            {
+                out.push(Command::SelectView(View::Session));
+                ui.close();
+            }
+            if ui
+                .selectable_label(model.view() == View::Arrangement, "Timeline (Arrangement) Tab")
+                .clicked()
+            {
+                out.push(Command::SelectView(View::Arrangement));
+                ui.close();
+            }
+            if ui
+                .button("Back to Timeline")
+                .on_hover_text("Return layers overridden by Live Deck clips back to the Timeline")
+                .clicked()
+            {
+                out.push(Command::BackToArrangement);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut state.perform_mode, "Perform Mode (Calm / Clutter-Free)")
+                .clicked()
+            {
+                ui.close();
+            }
+            let panels = model.panels();
+            if ui
+                .selectable_label(panels.browser && !state.perform_mode, "Browser Panel (B)")
+                .clicked()
+            {
+                if state.perform_mode {
+                    state.perform_mode = false;
+                    out.push(Command::SetBrowser(true));
+                } else {
+                    out.push(Command::SetBrowser(!panels.browser));
+                }
+                ui.close();
+            }
+            if ui
+                .selectable_label(panels.detail && !state.perform_mode, "Inspector Panel (Shift+Tab)")
+                .clicked()
+            {
+                if state.perform_mode {
+                    state.perform_mode = false;
+                    out.push(Command::SetDetail(true));
+                } else {
+                    out.push(Command::SetDetail(!panels.detail));
+                }
+                ui.close();
+            }
+            if ui
+                .selectable_label(panels.monitor, "Stage Preview Dock")
+                .clicked()
+            {
+                out.push(Command::SetMonitor(!panels.monitor));
+                ui.close();
+            }
+            ui.separator();
+            ui.menu_button("UI Scale", |ui| {
+                for (scale, label) in [
+                    (1.0f32, "100% (Default)"),
+                    (1.15, "115% (Comfortable)"),
+                    (1.30, "130% (Large)"),
+                    (1.45, "145% (Extra Large)"),
+                ] {
+                    let sel = (state.settings.ui_scale - scale).abs() < 0.03;
+                    if ui.selectable_label(sel, label).clicked() {
+                        state.settings.ui_scale = scale;
+                        state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            let mut calm = state.settings.reduced_motion;
+            if ui
+                .checkbox(&mut calm, "Calm / Reduced Motion")
+                .clicked()
+            {
+                state.settings.reduced_motion = calm;
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Reset Panel Layout").clicked() {
+                state.saved_panels = None;
+                state.preview_expanded = false;
+                state.perform_mode = false;
+                state.actions.push(UiAction::ResetPanelLayout);
+                ui.ctx().memory_mut(|m| {
+                    m.data.remove_by_type::<egui::containers::panel::PanelState>();
+                });
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Output", |ui| {
+            ui.set_min_width(230.0);
+            let mode = state.stage.output_mode;
+            if ui
+                .selectable_label(mode == OutputMode::Off, "Internal Preview Only")
+                .clicked()
+            {
+                state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
+                ui.close();
+            }
+            if ui
+                .selectable_label(
+                    matches!(mode, OutputMode::Windowed { .. }),
+                    "Windowed Stage (1280×720)",
+                )
+                .clicked()
+            {
+                state.actions.push(UiAction::SetOutputMode(OutputMode::Windowed {
+                    width: 1280,
+                    height: 720,
+                }));
+                ui.close();
+            }
+            for display in &state.stage.displays {
+                let target = OutputMode::Fullscreen {
+                    monitor_index: display.index,
+                };
+                let label = format!(
+                    "Fullscreen Display {} ({}×{}){}",
+                    display.index + 1,
+                    display.width,
+                    display.height,
+                    if display.primary { " · Primary" } else { "" }
+                );
+                if ui.selectable_label(mode == target, label).clicked() {
+                    state.actions.push(UiAction::SetOutputMode(target));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let rec_txt = if state.recording {
+                format!("Stop MP4 Recording ({:.0}s)", state.record_elapsed_s)
+            } else {
+                "Record MP4 Video".to_string()
+            };
+            if ui.selectable_label(state.recording, rec_txt).clicked() {
+                state.actions.push(UiAction::ToggleRecording);
+                ui.close();
+            }
+            let obs_txt = if state.virtual_out {
+                "OBS / Spout2 Stream: LIVE"
+            } else {
+                "Start OBS / Spout2 Stream"
+            };
+            if ui.selectable_label(state.virtual_out, obs_txt).clicked() {
+                state.actions.push(UiAction::ToggleVirtualOut);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Help", |ui| {
+            ui.set_min_width(210.0);
+            if ui
+                .checkbox(&mut state.show_quickstart, "Show Quick Start Guide")
+                .clicked()
+            {
+                ui.close();
+            }
+            if ui.button("Keyboard Shortcuts…     F1 / ?").clicked() {
+                out.push(Command::SetHelp(true));
+                ui.close();
+            }
+        });
+
+        // Right side of Menu Bar: Calm Perform / Edit workspace toggle.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (ws_rect, _) =
+                ui.allocate_exact_size(egui::vec2(144.0, 22.0), Sense::hover());
+            if let Some(idx) = widgets::segmented(
+                ui,
+                ws_rect,
+                "workspace_mode",
+                &["Perform", "Edit"],
+                Some(if state.perform_mode { 0 } else { 1 }),
+                &[
+                    "Calm Perform Mode: hides Browser & Inspector so you can focus on scenes and stage preview",
+                    "Full Edit Mode: shows Browser, Scene Grid / Timeline, and Clip Inspector",
+                ],
+            ) {
+                state.perform_mode = idx == 0;
+            }
+        });
+    });
+}
+
+/// Dismissible 3-step Quick Start checklist bar for first-time orientation.
+fn quickstart_bar(ui: &mut egui::Ui, state: &mut EditorUi) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.label(
+            egui::RichText::new("Quick Start:")
+                .font(theme::small())
+                .strong()
+                .color(theme::ACCENT),
+        );
+        ui.label(
+            egui::RichText::new("1. Play music or click + Song")
+                .font(theme::small())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("2. Click any scene (or press 1–9)")
+                .font(theme::small())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("3. Click Output for fullscreen stage")
+                .font(theme::small())
+                .color(theme::TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new("Got it ×").font(theme::small()),
+                ))
+                .clicked()
+            {
+                state.show_quickstart = false;
+            }
+        });
+    });
+}
+
 /// The keyboard: everything that is not typing into a field.
 fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
@@ -646,6 +1160,7 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     }
     let project = model.project();
     let layers = model.lane_count();
+    let any_modal = any_modal_open(state, model);
     ctx.input(|input| {
         let plain = !input.modifiers.command && !input.modifiers.alt;
         let shift = input.modifiers.shift;
@@ -657,17 +1172,43 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 .any(|event| matches!(event, egui::Event::Text(typed) if typed == text))
         };
 
+        if any_modal {
+            if pressed(Key::Escape) {
+                if state.confirm_delete_layer.is_some() {
+                    state.confirm_delete_layer = None;
+                } else if state.pending_destructive.is_some() {
+                    state.pending_destructive = None;
+                } else if state.quit_confirm_open {
+                    state.quit_confirm_open = false;
+                } else if state.settings_open {
+                    state.settings_open = false;
+                    state.record_dir_draft = None;
+                } else if model.panels().help {
+                    out.push(Command::SetHelp(false));
+                }
+            }
+            return;
+        }
+
         if pressed(Key::Tab) && plain {
-            out.push(if shift {
-                Command::SetDetail(!model.panels().detail)
+            if shift {
+                if state.perform_mode {
+                    state.perform_mode = false;
+                    out.push(Command::SetDetail(true));
+                } else {
+                    out.push(Command::SetDetail(!model.panels().detail));
+                }
             } else {
-                Command::ToggleView
-            });
+                out.push(Command::ToggleView);
+            }
         }
         if pressed(Key::B) && plain {
             if shift {
                 state.master.blackout = !state.master.blackout;
                 state.actions.push(UiAction::SetMasterMix(state.master));
+            } else if state.perform_mode {
+                state.perform_mode = false;
+                out.push(Command::SetBrowser(true));
             } else {
                 out.push(Command::SetBrowser(!model.panels().browser));
             }
@@ -679,8 +1220,10 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         if pressed(Key::F1) || typed("?") {
             out.push(Command::SetHelp(!model.panels().help));
         }
-        if pressed(Key::Escape) && model.panels().help {
-            out.push(Command::SetHelp(false));
+        if pressed(Key::Escape) && state.midi_learn_mode {
+            state.midi_learn_mode = false;
+            state.midi_armed = None;
+            state.actions.push(UiAction::ArmMidiLearn(None));
         }
         if pressed(Key::F11) || (pressed(Key::Enter) && input.modifiers.alt) {
             state.actions.push(UiAction::ToggleStageFullscreen);
@@ -706,11 +1249,6 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         }
         if pressed(Key::Space) && plain && !shift && state.song.current.is_some() {
             state.actions.push(UiAction::SongTogglePlay);
-        }
-        if pressed(Key::Escape) && state.midi_learn_mode {
-            state.midi_learn_mode = false;
-            state.midi_armed = None;
-            state.actions.push(UiAction::ArmMidiLearn(None));
         }
 
         // 1-9 launch scenes, 0 stops every layer: the top row of the keyboard is the scene
@@ -747,16 +1285,64 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 out.push(Command::Redo);
             }
             if pressed(Key::S) {
-                if model.path().is_some() {
-                    out.push(Command::Save);
-                } else {
+                if shift || model.path().is_none() {
                     state.actions.push(UiAction::PickSaveProject);
+                } else {
+                    out.push(Command::Save);
                 }
+            }
+            if pressed(Key::N) && !shift {
+                request_destructive(state, model, PendingDestructive::NewShow, out);
+            }
+            if pressed(Key::O) && !shift {
+                request_destructive(state, model, PendingDestructive::OpenShow, out);
+            }
+            if pressed(Key::F) && !shift {
+                state.perform_mode = false;
+                if !model.panels().browser {
+                    out.push(Command::SetBrowser(true));
+                }
+                if matches!(state.browser_tab, BrowserTab::Songs | BrowserTab::Show) {
+                    state.browser_tab = BrowserTab::Visuals;
+                }
+                state.focus_search = true;
+            }
+            if pressed(Key::Plus) || pressed(Key::Equals) {
+                state.settings.ui_scale = (state.settings.ui_scale + 0.15).min(1.45);
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+            }
+            if pressed(Key::Minus) {
+                state.settings.ui_scale = (state.settings.ui_scale - 0.15).max(1.0);
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+            }
+            if pressed(Key::Num0) {
+                state.settings.ui_scale = 1.0;
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
             }
             if pressed(Key::D)
                 && let Some(span) = model.selected_span()
             {
                 out.push(Command::DuplicateSpan(span));
+            }
+            if pressed(Key::C)
+                && !shift
+                && let Some(clip) = model.selected_clip()
+            {
+                state.ui_toast = Some((
+                    format!("Copied '{}' — Ctrl+V in Live Deck to paste", clip.name),
+                    input.time,
+                ));
+                state.clipboard_clip = Some(clip.clone());
+            }
+            if pressed(Key::V) && !shift {
+                if model.view() == View::Session {
+                    paste_clip_in_session(state, model, out);
+                } else if state.clipboard_clip.is_some() {
+                    state.ui_toast = Some((
+                        "Switch to Live Deck (Tab) to paste into a slot".to_string(),
+                        input.time,
+                    ));
+                }
             }
             if pressed(Key::M) {
                 state.midi_learn_mode = !state.midi_learn_mode;
@@ -769,6 +1355,8 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 state.settings_open = !state.settings_open;
                 if state.settings_open {
                     state.actions.push(UiAction::RefreshDevices);
+                } else {
+                    state.record_dir_draft = None;
                 }
             }
         }
@@ -793,6 +1381,89 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
         {
             out.push(Command::Launch { layer, scene });
         }
+    });
+}
+
+/// True whenever any modal overlay is currently open.
+pub(crate) fn any_modal_open(state: &EditorUi, model: &EditorModel) -> bool {
+    state.settings_open
+        || state.quit_confirm_open
+        || state.confirm_delete_layer.is_some()
+        || state.pending_destructive.is_some()
+        || model.panels().help
+}
+
+/// Interactive full-screen scrim on `Order::Middle` so `Order::Foreground` modal windows sit above it
+/// and background controls cannot be clicked through it.
+pub(crate) fn draw_modal_backdrop(ctx: &egui::Context, id_salt: &str) {
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique(id_salt))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, theme::alpha(theme::BG, 0.72));
+        });
+}
+
+/// Ask for confirmation before discarding unsaved edits on New/Open, or run immediately if clean.
+pub(crate) fn request_destructive(
+    state: &mut EditorUi,
+    model: &EditorModel,
+    action: PendingDestructive,
+    out: &mut Vec<Command>,
+) {
+    if model.modified() {
+        state.pending_destructive = Some(action);
+    } else {
+        execute_destructive(state, action, out);
+    }
+}
+
+/// Execute a New Show / Open Show / Open Recent action.
+pub(crate) fn execute_destructive(
+    state: &mut EditorUi,
+    action: PendingDestructive,
+    out: &mut Vec<Command>,
+) {
+    match action {
+        PendingDestructive::NewShow => out.push(Command::NewProject),
+        PendingDestructive::OpenShow => state.actions.push(UiAction::PickOpenProject),
+        PendingDestructive::OpenRecent(path) => {
+            state.project_path = path.clone();
+            out.push(Command::OpenProject { path });
+        }
+    }
+}
+
+/// Paste `state.clipboard_clip` into a Live Deck (Session) slot.
+fn paste_clip_in_session(state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+    if model.view() != View::Session {
+        return;
+    }
+    let layers = model.project().session.layers.len();
+    let scenes = model.project().session.scenes.len();
+    if layers == 0 || scenes == 0 {
+        return;
+    }
+    let Some(clip) = state.clipboard_clip.clone() else {
+        return;
+    };
+    let target = state
+        .selected_empty_cell
+        .take()
+        .filter(|&(l, s)| l < layers && s < scenes)
+        .or_else(|| selected_cell(model))
+        .unwrap_or((
+            state.selected_layer.min(layers - 1),
+            model.selected_scene().unwrap_or(0).min(scenes - 1),
+        ));
+    out.push(Command::PasteClip {
+        layer: target.0,
+        scene: target.1,
+        clip: Box::new(clip),
     });
 }
 
@@ -879,7 +1550,7 @@ pub(crate) fn midi_learn_overlay(
             rect.center(),
             Align2::CENTER_CENTER,
             tag,
-            egui::FontId::proportional(9.5),
+            theme::small(),
             if armed { theme::AMBER } else { theme::TEXT },
         );
     }
@@ -946,11 +1617,22 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     };
 
     let browser = button(rect.left() + pad, 72.0);
-    if widgets::flat_button(ui, browser, "toggle_browser", "Browser", panels.browser)
-        .on_hover_text("toggle left Browser panel (B)")
-        .clicked()
+    if widgets::flat_button(
+        ui,
+        browser,
+        "toggle_browser",
+        "Browser",
+        panels.browser && !state.perform_mode,
+    )
+    .on_hover_text("toggle left Browser panel (B)")
+    .clicked()
     {
-        out.push(Command::SetBrowser(!panels.browser));
+        if state.perform_mode {
+            state.perform_mode = false;
+            out.push(Command::SetBrowser(true));
+        } else {
+            out.push(Command::SetBrowser(!panels.browser));
+        }
     }
     let mut left_edge = browser.right() + pad;
     // One-click Undo / Redo / Save controls in the status strip for effortless discoverability.
@@ -1081,11 +1763,22 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         left_edge = setup_r.right() + pad;
     }
     let detail = button(rect.right() - pad - 64.0, 64.0);
-    if widgets::flat_button(ui, detail, "toggle_detail", "Detail", panels.detail)
-        .on_hover_text("the selected clip / layer / master inspector (Shift+Tab)")
-        .clicked()
+    if widgets::flat_button(
+        ui,
+        detail,
+        "toggle_detail",
+        "Detail",
+        panels.detail && !state.perform_mode,
+    )
+    .on_hover_text("the selected clip / layer / master inspector (Shift+Tab)")
+    .clicked()
     {
-        out.push(Command::SetDetail(!panels.detail));
+        if state.perform_mode {
+            state.perform_mode = false;
+            out.push(Command::SetDetail(true));
+        } else {
+            out.push(Command::SetDetail(!panels.detail));
+        }
     }
     let mut right_edge = detail.left() - pad;
 
@@ -1186,35 +1879,227 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         right_edge = midi_rect.left() - pad;
     }
 
-    let hint = if state.midi_learn_mode {
+    let now = ui.input(|i| i.time);
+    match model.message() {
+        Some(msg) => {
+            let changed = state
+                .message_seen
+                .as_ref()
+                .is_none_or(|(prev, _)| prev != msg);
+            if changed {
+                state.message_seen = Some((msg.to_string(), now));
+                state.ui_toast = None;
+            }
+        }
+        None => {
+            state.message_seen = None;
+        }
+    }
+    if let Some((_, at)) = state.ui_toast
+        && (!at.is_finite() || (now - at) >= 5.0)
+    {
+        state.ui_toast = None;
+    }
+
+    let is_warn_msg = |msg: &str| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("cannot")
+            || lower.contains("no ")
+            || lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("last ")
+            || lower.contains("could not")
+    };
+
+    enum StatusDisplay<'a> {
+        Banner {
+            text: &'a str,
+            bg: egui::Color32,
+            stroke: egui::Color32,
+            fg: egui::Color32,
+        },
+        Toast {
+            text: &'a str,
+            warn: bool,
+            is_local: bool,
+        },
+        Hint(&'a str),
+    }
+
+    let default_hint = if model.modified() {
+        "Unsaved changes · Ctrl+S to save · Click × on a layer header to delete it · F1 shortcuts"
+    } else {
+        "Click + on any visual to add · Click play triangle to launch · Space plays song · F1 shortcuts"
+    };
+
+    let display = if state.midi_learn_mode {
         if state.midi_armed.is_some() {
-            "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)"
+            StatusDisplay::Banner {
+                text: "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)",
+                bg: theme::AMBER_DIM,
+                stroke: theme::AMBER,
+                fg: theme::AMBER,
+            }
         } else {
-            "MIDI LEARN — click any purple control to arm, right-click to clear (Ctrl+M to exit)"
+            StatusDisplay::Banner {
+                text: "MIDI LEARN — click any purple control to arm, right-click to clear (Ctrl+M to exit)",
+                bg: theme::PURPLE_DIM,
+                stroke: theme::PURPLE,
+                fg: theme::TEXT,
+            }
         }
     } else if state.recording {
-        "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual"
-    } else if model.modified() {
-        "Unsaved changes · Ctrl+S to save · Edits update live · +Song or drop .mp3/.wav/.als/.asd · ? shortcuts"
-    } else {
-        "+Song or drop .mp3/.wav/.als/.asd · Click play triangle to launch · Space plays/pauses song · ? shortcuts"
-    };
-    let message = Rect::from_min_max(
-        egui::pos2(left_edge + pad * 0.5, rect.top()),
-        egui::pos2(right_edge - pad, rect.bottom()),
-    );
-    widgets::clipped_text(
-        ui.painter(),
-        message,
-        Align2::LEFT_CENTER,
-        model.message().unwrap_or(hint),
-        theme::small(),
-        if model.message().is_some() {
-            theme::TEXT
+        StatusDisplay::Banner {
+            text: "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual",
+            bg: theme::DANGER_DIM,
+            stroke: theme::DANGER,
+            fg: theme::TEXT,
+        }
+    } else if let Some((msg, at)) = state.ui_toast.as_ref() {
+        let remaining = 5.0 - (now - *at);
+        if remaining > 0.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(remaining.max(1.0)));
+        }
+        StatusDisplay::Toast {
+            text: msg.as_str(),
+            warn: false,
+            is_local: true,
+        }
+    } else if let Some(msg) = model.message() {
+        let warn = is_warn_msg(msg);
+        let seen_at = state.message_seen.as_ref().map_or(now, |(_, t)| *t);
+        let active = if !seen_at.is_finite() {
+            false
+        } else if warn {
+            true
         } else {
-            theme::FAINT
-        },
+            let remaining = 5.0 - (now - seen_at);
+            if remaining > 0.0 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(remaining.max(1.0)));
+                true
+            } else {
+                false
+            }
+        };
+        if active {
+            StatusDisplay::Toast {
+                text: msg,
+                warn,
+                is_local: false,
+            }
+        } else {
+            StatusDisplay::Hint(default_hint)
+        }
+    } else {
+        StatusDisplay::Hint(default_hint)
+    };
+
+    let message = Rect::from_min_max(
+        egui::pos2(left_edge + pad * 0.5, rect.top() + 3.0),
+        egui::pos2(right_edge - pad, rect.bottom() - 3.0),
     );
+    match display {
+        StatusDisplay::Banner {
+            text,
+            bg,
+            stroke,
+            fg,
+        } => {
+            if message.width() > 40.0 {
+                ui.painter().rect_filled(message, theme::RADIUS, bg);
+                ui.painter().rect_stroke(
+                    message,
+                    theme::RADIUS,
+                    egui::Stroke::new(1.0, stroke),
+                    egui::StrokeKind::Inside,
+                );
+                widgets::clipped_text(
+                    ui.painter(),
+                    message.shrink2(egui::vec2(8.0, 0.0)),
+                    Align2::LEFT_CENTER,
+                    text,
+                    theme::small(),
+                    fg,
+                );
+            }
+        }
+        StatusDisplay::Toast {
+            text,
+            warn,
+            is_local,
+        } => {
+            if message.width() > 40.0 {
+                let pill_bg = if warn {
+                    theme::AMBER_DIM
+                } else {
+                    theme::ACCENT_DIM
+                };
+                let pill_stroke = if warn { theme::AMBER } else { theme::ACCENT };
+                ui.painter().rect_filled(message, theme::RADIUS, pill_bg);
+                ui.painter().rect_stroke(
+                    message,
+                    theme::RADIUS,
+                    egui::Stroke::new(1.0, pill_stroke),
+                    egui::StrokeKind::Inside,
+                );
+                let dismiss_w = 20.0;
+                let text_rect = Rect::from_min_max(
+                    egui::pos2(message.left() + 8.0, message.top()),
+                    egui::pos2((message.right() - dismiss_w - 2.0).max(message.left() + 8.0), message.bottom()),
+                );
+                widgets::clipped_text(
+                    ui.painter(),
+                    text_rect,
+                    Align2::LEFT_CENTER,
+                    text,
+                    theme::small(),
+                    theme::TEXT,
+                );
+                let dismiss_rect = Rect::from_min_max(
+                    egui::pos2(message.right() - dismiss_w, message.top()),
+                    message.max,
+                );
+                let dismiss_resp = ui
+                    .interact(
+                        dismiss_rect,
+                        ui.scope_id().with("status_toast_dismiss"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss message");
+                ui.painter().text(
+                    dismiss_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    theme::small(),
+                    if dismiss_resp.hovered() {
+                        theme::TEXT
+                    } else {
+                        theme::DIM
+                    },
+                );
+                if dismiss_resp.clicked() {
+                    if is_local {
+                        state.ui_toast = None;
+                    } else if let Some((_, t)) = state.message_seen.as_mut() {
+                        *t = f64::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+        StatusDisplay::Hint(hint) => {
+            widgets::clipped_text(
+                ui.painter(),
+                message,
+                Align2::LEFT_CENTER,
+                hint,
+                theme::small(),
+                theme::DIM,
+            );
+        }
+    }
 }
 
 /// Subtle visual grip pills along resizable panel edges so users immediately notice panels can be
@@ -1269,7 +2154,7 @@ fn drag_label(ui: &mut egui::Ui) {
     let label = match payload.as_ref() {
         DragPayload::Source(_, name) => name.clone(),
         DragPayload::Cell { layer, scene } => format!("slot {}.{}", layer + 1, scene + 1),
-        DragPayload::Effect(kind) => format!("+ FX {kind:?}"),
+        DragPayload::Effect(kind) => format!("+ {}", widgets::fx_name(*kind)),
     };
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -1293,10 +2178,11 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     (
         "Views",
         &[
-            ("Tab", "Arrangement / Session"),
+            ("Tab", "Timeline / Live Deck"),
             ("Shift+Tab", "inspector panel"),
             ("B", "browser"),
             ("P", "pause / resume internal output monitor"),
+            ("Ctrl+,", "open Settings (Audio, MIDI, Recording, GPU)"),
             ("? or F1", "this overlay"),
         ],
     ),
@@ -1309,10 +2195,14 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("drag a block's edge", "make it longer or shorter"),
             ("double-click a lane", "new block there"),
             ("double-click the ruler", "song marker"),
+            ("Ctrl+C / Ctrl+V", "copy / paste selected clip (Live Deck)"),
             ("Ctrl+D", "duplicate the block"),
-            ("Delete", "remove the block / empty the slot"),
+            ("Delete", "remove the block / clear the slot"),
             ("Ctrl+Z / Ctrl+Y", "undo / redo"),
-            ("Ctrl+S", "save the show"),
+            ("Ctrl+F", "search browser visuals & FX"),
+            ("Ctrl+S / Ctrl+Shift+S", "save / Save As show"),
+            ("Ctrl+N / Ctrl+O", "new / open show"),
+            ("Ctrl++ / Ctrl+- / Ctrl+0", "zoom UI text scale"),
         ],
     ),
     (
@@ -1322,7 +2212,8 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("0", "stop every layer"),
             ("Enter", "launch the selected slot"),
             ("Space", "play / pause loaded song"),
-            ("M", "show mode: follow Live, manual, Autopilot"),
+            ("M", "playback mode: Timeline, Manual, Auto-DJ"),
+            ("View -> Back to Timeline", "return Live Deck overrides to Timeline"),
             ("L", "lock automation (manual launches still work)"),
             ("T", "tap tempo (double-click BPM for Auto)"),
             ("Ctrl+M", "MIDI Learn mode (click control, move MIDI)"),
@@ -1335,81 +2226,113 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         &[
             ("Shift+B", "instant master blackout"),
             ("Shift+H", "freeze / hold current visual frame"),
-            ("F11 / Alt+Enter", "toggle external stage output"),
+            ("Datamosh FX toggle", "disable Datamosh globally (Monitor dock or Edit menu)"),
+            ("F11 / Alt+Enter", "toggle fullscreen stage output"),
             ("Esc (on stage)", "detach stage back to Internal Monitor Only"),
             ("close this window", "quit ilanaVisual"),
         ],
     ),
 ];
 
-/// The `?` overlay: every shortcut, on top of everything, closed by a click or `Esc`.
-fn help(ui: &mut egui::Ui, out: &mut Vec<Command>) {
+/// The `?` / `F1` overlay: searchable shortcuts modal on top of everything, closed by `Esc` or Close.
+fn help(ui: &mut egui::Ui, state: &mut EditorUi, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("help"));
-    let painter = ctx.layer_painter(layer);
-    painter.rect_filled(screen, 0.0, theme::alpha(theme::BG, 0.82));
+    draw_modal_backdrop(&ctx, "help_backdrop_area");
 
-    let line = 19.0;
-    let column = 410.0;
-    let columns = if screen.width() >= column * 2.0 + 80.0 { 2 } else { 1 };
-    let groups: Vec<f32> = SHORTCUTS
-        .iter()
-        .map(|(_, rows)| (rows.len() as f32 + 1.8) * line)
-        .collect();
-    let height = if columns == 2 {
-        (groups[0] + groups[1]).max(groups[2] + groups[3])
-    } else {
-        groups.iter().sum()
-    };
-    let card = Rect::from_center_size(
-        screen.center(),
-        egui::vec2(column * columns as f32 + 48.0, height + 72.0)
-            .min(screen.size() - egui::vec2(16.0, 16.0)),
-    );
-    painter.rect_filled(card, 8.0, theme::PANEL);
-    painter.rect_stroke(card, 8.0, theme::line(), egui::StrokeKind::Inside);
-    let painter = painter.with_clip_rect(card);
-    painter.text(
-        card.left_top() + egui::vec2(24.0, 18.0),
-        Align2::LEFT_TOP,
-        "ilanaVisual  -  shortcuts",
-        theme::big(),
-        theme::TEXT,
-    );
+    let mut open = true;
+    egui::Window::new("ilanaVisual — Keyboard Shortcuts")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .fixed_size(egui::vec2(
+            (screen.width() - 32.0).clamp(240.0, 720.0),
+            (screen.height() - 48.0).clamp(220.0, 460.0),
+        ))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .stroke(egui::Stroke::new(1.0, theme::ACCENT_DIM))
+                .corner_radius(8.0)
+                .inner_margin(16.0),
+        )
+        .show(&ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.help_filter)
+                        .hint_text("Search shortcuts (e.g. save, mosh, fullscreen, zoom)…")
+                        .desired_width(ui.available_width() - 72.0),
+                );
+                if !state.help_filter.is_empty() && ui.button("Clear").clicked() {
+                    state.help_filter.clear();
+                }
+            });
+            ui.add_space(8.0);
+            let q = state.help_filter.trim().to_lowercase();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let cols = if ui.available_width() >= 600.0 { 2 } else { 1 };
+                    let draw_group = |ui: &mut egui::Ui, title: &str, rows: &[(&str, &str)]| {
+                        let matching: Vec<_> = rows
+                            .iter()
+                            .filter(|(k, w)| {
+                                q.is_empty()
+                                    || k.to_lowercase().contains(&q)
+                                    || w.to_lowercase().contains(&q)
+                                    || title.to_lowercase().contains(&q)
+                            })
+                            .collect();
+                        if matching.is_empty() {
+                            return;
+                        }
+                        ui.label(
+                            egui::RichText::new(title.to_uppercase())
+                                .font(theme::small())
+                                .strong()
+                                .color(theme::ACCENT),
+                        );
+                        ui.add_space(3.0);
+                        for (keys, what) in matching {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(162.0, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(*keys)
+                                                .font(theme::body())
+                                                .color(theme::TEXT),
+                                        );
+                                    },
+                                );
+                                ui.label(
+                                    egui::RichText::new(*what)
+                                        .font(theme::body())
+                                        .color(theme::DIM),
+                                );
+                            });
+                        }
+                        ui.add_space(10.0);
+                    };
+                    if cols == 2 {
+                        ui.columns(2, |columns| {
+                            draw_group(&mut columns[0], SHORTCUTS[0].0, SHORTCUTS[0].1);
+                            draw_group(&mut columns[0], SHORTCUTS[1].0, SHORTCUTS[1].1);
+                            draw_group(&mut columns[1], SHORTCUTS[2].0, SHORTCUTS[2].1);
+                            draw_group(&mut columns[1], SHORTCUTS[3].0, SHORTCUTS[3].1);
+                        });
+                    } else {
+                        for (title, rows) in SHORTCUTS {
+                            draw_group(ui, title, rows);
+                        }
+                    }
+                });
+        });
 
-    let mut x = card.left() + 24.0;
-    let mut y = card.top() + 58.0;
-    for (index, (title, rows)) in SHORTCUTS.iter().enumerate() {
-        if columns == 2 && index == 2 {
-            x += column;
-            y = card.top() + 58.0;
-        }
-        painter.text(
-            egui::pos2(x, y),
-            Align2::LEFT_TOP,
-            title.to_uppercase(),
-            theme::small(),
-            theme::ACCENT,
-        );
-        y += line * 1.2;
-        for (keys, what) in rows.iter() {
-            painter.text(egui::pos2(x, y), Align2::LEFT_TOP, *keys, theme::body(), theme::TEXT);
-            painter.text(
-                egui::pos2(x + 150.0, y),
-                Align2::LEFT_TOP,
-                *what,
-                theme::body(),
-                theme::DIM,
-            );
-            y += line;
-        }
-        y += line * 0.6;
-    }
-
-    // A click anywhere closes it; the overlay swallows the click so nothing under it reacts.
-    let response = ui.interact(screen, egui::Id::unique("help_backdrop"), Sense::click());
-    if response.clicked() {
+    if !open {
         out.push(Command::SetHelp(false));
     }
 }

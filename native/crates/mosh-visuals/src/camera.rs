@@ -75,6 +75,10 @@ struct CameraSlot {
     /// right when the render thread runs faster than the camera. Cleared when the capture fails,
     /// so an unplugged camera goes black instead of freezing.
     has_picture: bool,
+    /// Set by [`CameraLayer::stage_frame`] / [`CameraLayer::stage_all`] when the frame slot was
+    /// already staged prior to `FrameRecorder::new`, so `draw` skips a duplicate upload inside the
+    /// open frame.
+    pre_staged: bool,
 }
 
 impl CameraSlot {
@@ -83,6 +87,7 @@ impl CameraSlot {
             capture: CameraCapture::open(device),
             texture: None,
             has_picture: false,
+            pre_staged: false,
         }
     }
 
@@ -138,6 +143,44 @@ impl CameraLayer {
         mosh_video::camera::devices()
     }
 
+    /// Stage any newly captured frame for `layer` into the active GPU upload slot **before**
+    /// `FrameRecorder::new(gpu)` is called.
+    ///
+    /// Wave 2 callers (e.g. `shell/scene.rs`) should call `stage_frame` or [`Self::stage_all`]
+    /// prior to opening a `FrameRecorder`, because `VideoTexture::upload` waits on `gpu`'s
+    /// `next_frame_slot()` timeline; calling `upload` *after* `FrameRecorder::new(gpu)` advances
+    /// `next_frame_slot()` would stall on the other in-flight frame slot instead.
+    ///
+    /// Returns `Ok(true)` if a newly captured frame was staged, `Ok(false)` if no new frame was
+    /// pending (or the layer has no active/healthy camera).
+    pub fn stage_frame(&mut self, gpu: &Gpu, layer: usize) -> Result<bool, RenderError> {
+        let Some(slot) = self.slots.get_mut(layer).and_then(Option::as_mut) else {
+            return Ok(false);
+        };
+        if slot.capture.is_failed() {
+            slot.has_picture = false;
+            slot.pre_staged = false;
+            return Ok(false);
+        }
+        slot.pre_staged = true;
+        if let Some(frame) = slot.capture.take_frame() {
+            let stored = slot.store(gpu, &frame);
+            slot.capture.recycle(frame);
+            stored?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Stage any pending camera frames across every configured layer prior to
+    /// `FrameRecorder::new(gpu)`. See [`Self::stage_frame`] for the frame-slot ordering rule.
+    pub fn stage_all(&mut self, gpu: &Gpu) -> Result<(), RenderError> {
+        for layer in 0..self.slots.len() {
+            self.stage_frame(gpu, layer)?;
+        }
+        Ok(())
+    }
+
     /// Draw `layer`'s newest camera frame into `dst` (cover-scaled, `params` applied). Black
     /// until a frame has arrived; never waits for one.
     pub fn draw(
@@ -150,6 +193,7 @@ impl CameraLayer {
         let Some(slot) = self.slots.get_mut(layer).and_then(Option::as_mut) else {
             return rec.clear(dst);
         };
+        let was_pre_staged = std::mem::take(&mut slot.pre_staged);
 
         // A failed capture has no picture: clear rather than freeze the last frame, and let the
         // capture thread's next attempt bring it back.
@@ -158,7 +202,7 @@ impl CameraLayer {
             return rec.clear(dst);
         }
 
-        if let Some(frame) = slot.capture.take_frame() {
+        if !was_pre_staged && let Some(frame) = slot.capture.take_frame() {
             let stored = slot.store(rec.gpu(), &frame);
             // Hand the buffer back whatever happened: one allocation per failure, not per frame.
             slot.capture.recycle(frame);
@@ -176,4 +220,36 @@ impl CameraLayer {
 /// A device name as [`CameraCapture`] stores it: trimmed, with `""` meaning the default camera.
 fn normalize(device: Option<&str>) -> Option<&str> {
     device.map(str::trim).filter(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::CameraLayer;
+    use mosh_core::ClipParams;
+    use mosh_render::{FrameRecorder, Gpu, GpuPreference, LayerTarget};
+
+    #[test]
+    fn stage_frame_and_stage_all_before_frame_recorder_render_cleanly() {
+        let gpu = Gpu::new(GpuPreference::Integrated).expect("integrated GPU");
+        let mut camera = CameraLayer::new(&gpu).expect("camera layer");
+        let dst = LayerTarget::new(&gpu, 64, 36);
+
+        // Unconfigured layer and empty staged layer both behave cleanly without waiting.
+        assert!(!camera.stage_frame(&gpu, 0).expect("stage empty"));
+        camera.set_source(0, Some("nonexistent-camera-for-staging-test"));
+        assert!(!camera.stage_frame(&gpu, 0).expect("stage slot without frame"));
+        camera.stage_all(&gpu).expect("stage_all before FrameRecorder::new");
+
+        let mut rec = FrameRecorder::new(&gpu);
+        camera
+            .draw(&mut rec, 0, &dst, &ClipParams::default())
+            .expect("draw pre-staged layer");
+        gpu.wait_frame(rec.submit());
+
+        assert!(
+            gpu.validation_messages().is_empty(),
+            "unexpected validation messages: {:?}",
+            gpu.validation_messages()
+        );
+    }
 }

@@ -605,13 +605,7 @@ fn resolve_audio_file(base_dir: Option<&Path>, draft: &FileRefDraft) -> Option<P
         candidates.push(base.join("Samples").join("Imported").join(name));
         candidates.push(base.join(name));
     }
-    candidates.into_iter().find(|p| {
-        let playable = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("wav"));
-        playable && p.is_file()
-    })
+    candidates.into_iter().find(|p| crate::asd::is_playable_audio(p) && p.is_file())
 }
 
 /// Live's "before the arrangement" sentinel becomes beat 0; every real position passes through.
@@ -657,4 +651,39 @@ fn attr_f64(e: &BytesStart<'_>, key: &str) -> Result<Option<f64>, AlsError> {
 
 fn attr_u64(e: &BytesStart<'_>, key: &str) -> Result<Option<u64>, AlsError> {
     Ok(attr_str(e, key)?.and_then(|v| v.trim().parse::<u64>().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_audio_file_supports_flac_ogg_m4a_and_aac() {
+        let dir = std::env::temp_dir().join("mosh_als_resolve_audio_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let imported = dir.join("Samples").join("Imported");
+        std::fs::create_dir_all(&imported).expect("create imported samples dir");
+
+        for ext in ["flac", "ogg", "m4a", "aac", "FLAC"] {
+            let name = format!("stem.{ext}");
+            let file = imported.join(&name);
+            std::fs::write(&file, b"").expect("write audio fixture");
+            let draft = FileRefDraft {
+                name: Some(name),
+                ..Default::default()
+            };
+            assert_eq!(resolve_audio_file(Some(&dir), &draft).as_ref(), Some(&file));
+            let _ = std::fs::remove_file(&file);
+        }
+
+        let ignored = imported.join("notes.txt");
+        std::fs::write(&ignored, b"").expect("write non-audio");
+        let bad = FileRefDraft {
+            name: Some("notes.txt".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_audio_file(Some(&dir), &bad).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

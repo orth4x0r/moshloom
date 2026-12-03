@@ -176,6 +176,12 @@ pub struct AppSettings {
     pub record_dir: Option<String>,
     /// Song Player speaker output volume (`0.0..=1.0`, default `1.0`).
     pub song_volume: f32,
+    /// Global UI zoom scale (`1.0..=1.5`, default `1.0`).
+    pub ui_scale: f32,
+    /// Calm / Reduced Motion mode: disables blinking queued pads & rapid spectrum jitter.
+    pub reduced_motion: bool,
+    /// Global Datamosh FX disable preference (`false` = enabled, `true` = disabled across all clips).
+    pub mosh_disabled: bool,
 }
 
 impl Default for AppSettings {
@@ -191,6 +197,9 @@ impl Default for AppSettings {
             record_audio: true,
             record_dir: None,
             song_volume: 1.0,
+            ui_scale: 1.0,
+            reduced_motion: false,
+            mosh_disabled: false,
         }
     }
 }
@@ -229,6 +238,12 @@ impl AppSettings {
             "song_volume={:.3}\n",
             self.song_volume.clamp(0.0, 1.0)
         ));
+        out.push_str(&format!(
+            "ui_scale={:.2}\n",
+            self.ui_scale.clamp(1.0, 1.5)
+        ));
+        out.push_str(&format!("reduced_motion={}\n", self.reduced_motion));
+        out.push_str(&format!("mosh_disabled={}\n", self.mosh_disabled));
         out
     }
 
@@ -266,6 +281,15 @@ impl AppSettings {
                         s.song_volume = vol.clamp(0.0, 1.0);
                     }
                 }
+                "ui_scale" => {
+                    if let Ok(scale) = v.parse::<f32>()
+                        && scale.is_finite()
+                    {
+                        s.ui_scale = scale.clamp(1.0, 1.5);
+                    }
+                }
+                "reduced_motion" => s.reduced_motion = v == "true" || v == "1",
+                "mosh_disabled" => s.mosh_disabled = v == "true" || v == "1",
                 _ => {}
             }
         }
@@ -425,6 +449,9 @@ mod tests {
             record_audio: false,
             record_dir: Some("D:\\Captures".to_string()),
             song_volume: 0.72,
+            ui_scale: 1.30,
+            reduced_motion: true,
+            mosh_disabled: true,
         };
         let text = original.format_text();
         let parsed = AppSettings::parse_text(&text);
@@ -438,6 +465,9 @@ mod tests {
         assert!(!parsed.record_audio);
         assert_eq!(parsed.record_dir.as_deref(), Some("D:\\Captures"));
         assert!((parsed.song_volume - 0.72).abs() < 0.01);
+        assert!((parsed.ui_scale - 1.30).abs() < 0.01);
+        assert!(parsed.reduced_motion);
+        assert!(parsed.mosh_disabled);
     }
 
     #[test]

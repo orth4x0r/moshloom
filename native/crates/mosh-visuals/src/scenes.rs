@@ -238,7 +238,15 @@ impl Scenes {
         self.update_tables(rec, frame, params, t, scene)?;
 
         let res = [dst.width() as f32, dst.height() as f32];
-        let uniforms = scene_uniforms(frame, params, palette_for(params, scene), t, res);
+        let is_classic = scene.is_some_and(|index| index < DEFPAL.len());
+        let uniforms = scene_uniforms_for(
+            frame,
+            params,
+            palette_for(params, scene),
+            t,
+            res,
+            is_classic,
+        );
         match (scene, custom) {
             (Some(index), _) => {
                 let pipeline = &self.scene[index].1;
@@ -616,8 +624,49 @@ fn palette_for(params: &ClipParams, scene: Option<usize>) -> u16 {
     }
 }
 
-/// The uniform block for one scene draw: engine.c's plan mapping (`o[0..9]`) on top of
-/// [`layer_uniforms`].
+/// Map normalized slider `p[3]` (`0.0..=1.0`) across the 3 discrete classic variants `0, 1, 2`.
+/// Values already above `1.0` preserve explicit integer variant selection (`p3.floor()`).
+fn classic_variant(p3: f32) -> i32 {
+    if !p3.is_finite() || p3 <= 0.0 {
+        0
+    } else if p3 <= 1.0 {
+        ((p3 * 3.0).floor() as i32).min(2)
+    } else {
+        p3.floor() as i32
+    }
+}
+
+/// The uniform block for one scene draw: engine.c's plan mapping (`o[0..9]`) for classic
+/// scenes (`is_classic = true`), or continuous `p[3]` passthrough for Style Pack / custom scenes.
+fn scene_uniforms_for(
+    frame: &AnalysisFrame,
+    params: &ClipParams,
+    palette: u16,
+    t: f32,
+    res: [f32; 2],
+    is_classic: bool,
+) -> LayerUniforms {
+    let mut adjusted = *params;
+    adjusted.palette = palette;
+    let clock = if is_classic {
+        // engine.c: `int v = (int)b->var` across 3 variants.
+        let variant = classic_variant(params.p[3]);
+        // o[3] = fHue[f] + v * 0.137 + hueo (the native port has no analysis hue drift yet).
+        adjusted.p[2] = params.p[2] + variant as f32 * 0.137;
+        adjusted.p[3] = variant as f32;
+        // o[2] = fTT[f] * speed + v * 7.3: `p0` is the scene's clock rate, `t` is the app's.
+        t * params.p[0].max(0.0) + variant as f32 * 7.3
+    } else {
+        // Style Pack and custom WGSL shaders sample `P(3)` / `U.vari` continuously in `0.0..=1.0`.
+        t * params.p[0].max(0.0)
+    };
+    let mut uniforms = layer_uniforms(frame, &adjusted, clock, res);
+    // gpu.js passes the wall frame counter, not the scene clock.
+    uniforms.frame = t * 60.0;
+    uniforms
+}
+
+/// Classic-mode uniform block wrapper kept for internal perf harnesses.
 fn scene_uniforms(
     frame: &AnalysisFrame,
     params: &ClipParams,
@@ -625,19 +674,7 @@ fn scene_uniforms(
     t: f32,
     res: [f32; 2],
 ) -> LayerUniforms {
-    // engine.c: `int v = (int)b->var`.
-    let variant = params.p[3] as i32;
-    let mut adjusted = *params;
-    adjusted.palette = palette;
-    // o[3] = fHue[f] + v * 0.137 + hueo (the native port has no analysis hue drift yet).
-    adjusted.p[2] = params.p[2] + variant as f32 * 0.137;
-    adjusted.p[3] = variant as f32;
-    // o[2] = fTT[f] * speed + v * 7.3: `p0` is the scene's clock rate, `t` is the app's.
-    let clock = t * params.p[0].max(0.0) + variant as f32 * 7.3;
-    let mut uniforms = layer_uniforms(frame, &adjusted, clock, res);
-    // gpu.js passes the wall frame counter, not the scene clock.
-    uniforms.frame = t * 60.0;
-    uniforms
+    scene_uniforms_for(frame, params, palette, t, res, true)
 }
 
 /// `fract(sin(x) * 43758.5453)` into 0..1, as gpu.js writes the kick seed. The literal is the web
@@ -781,5 +818,50 @@ mod tests {
             3,
             "a Location decoration is left alone"
         );
+    }
+
+    #[test]
+    fn classic_scene_uniforms_map_unit_p3_across_three_variants() {
+        let frame = mosh_core::AnalysisFrame::default();
+        let make = |p3: f32| {
+            let mut params = mosh_core::ClipParams::default();
+            params.p[0] = 1.0;
+            params.p[2] = 0.25;
+            params.p[3] = p3;
+            super::scene_uniforms_for(&frame, &params, 1, 2.0, [160.0, 90.0], true)
+        };
+
+        assert_eq!(super::classic_variant(0.0), 0);
+        assert_eq!(super::classic_variant(0.33), 0);
+        assert_eq!(super::classic_variant(0.34), 1);
+        assert_eq!(super::classic_variant(0.5), 1);
+        assert_eq!(super::classic_variant(0.67), 2);
+        assert_eq!(super::classic_variant(1.0), 2);
+
+        let v0 = make(0.0);
+        let v1 = make(0.5);
+        let v2 = make(1.0);
+        assert_eq!(v0.vari, 0.0);
+        assert_eq!(v1.vari, 1.0);
+        assert_eq!(v2.vari, 2.0);
+        assert!((v1.hue - (0.25 + 0.137)).abs() < 1e-6);
+        assert!((v2.hue - (0.25 + 0.274)).abs() < 1e-6);
+        assert!((v1.t - (2.0 + 7.3)).abs() < 1e-5);
+        assert!((v2.t - (2.0 + 14.6)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn style_scene_uniforms_preserve_continuous_p3() {
+        let frame = mosh_core::AnalysisFrame::default();
+        let mut params = mosh_core::ClipParams::default();
+        params.p[0] = 1.5;
+        params.p[2] = 0.4;
+        params.p[3] = 0.37;
+
+        let u = super::scene_uniforms_for(&frame, &params, 1, 2.0, [160.0, 90.0], false);
+        assert!((u.p[3] - 0.37).abs() < 1e-6);
+        assert!((u.vari - 0.37).abs() < 1e-6);
+        assert!((u.hue - 0.4).abs() < 1e-6);
+        assert!((u.t - 3.0).abs() < 1e-6);
     }
 }

@@ -42,24 +42,25 @@ fn hh(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let px = vec2i(pos.xy);
   let p = smoothstep01(T.progress);
-  let b = textureLoad(srcT, px, 0).rgb;
-  var c: vec3f;
+  let b = textureLoad(srcT, px, 0);
+  var a: vec4f;
 
   if (T.mode == 2.) {
     // Melt: the old picture sags by a per-column drip while the new one fades in over it.
     let uv = pos.xy / T.res;
     let cols = 24.;
     let drip = ((hh(vec2f(floor(uv.x * cols), 7.)) - 0.5) * 0.12 + 0.06) * p;
-    c = textureSampleLevel(fromT, smp, uv + vec2f(0., -drip), 0.).rgb;
+    a = textureSampleLevel(fromT, smp, uv + vec2f(0., -drip), 0.);
   } else {
-    c = textureLoad(fromT, px, 0).rgb;
+    a = textureLoad(fromT, px, 0);
   }
 
-  c = mix(c, b, p);
+  var c = mix(a.rgb, b.rgb, p);
+  let alpha = clamp(mix(a.a, b.a, p), 0., 1.);
   if (T.flash == 1.) {
-    c = vec3f(1.) - c;
+    c = vec3f(alpha) - c;
   } else if (T.flash == 2.) {
     c = c * vec3f(1.6, 0.24, 0.16);
   }
-  return vec4f(clamp(c, vec3f(0.), vec3f(1.)), 1.);
+  return vec4f(clamp(c, vec3f(0.), vec3f(1.)), alpha);
 }

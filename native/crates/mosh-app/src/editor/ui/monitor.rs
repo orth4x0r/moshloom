@@ -11,7 +11,7 @@ use mosh_core::{ControlEvent, TransitionKind};
 
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
-use crate::editor::ui::widgets::{self, caption, clipped_text};
+use crate::editor::ui::widgets::{self, clipped_text};
 use crate::editor::ui::{EditorUi, UiAction, midi_learn_overlay};
 use crate::monitor::{MonitorSource, OutputMode};
 use crate::preview::fit;
@@ -59,40 +59,45 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     };
     let vp_h = (inner_w * 9.0 / 16.0).round().min(max_vp_h);
 
-    // Compute total natural height: if the dock has room, the audio spectrum absorbs spare space;
-    // if the window is short or detail was dragged tall, the scroll area prevents any clipping.
-    let fixed_h = 8.0 + 24.0 + (vp_h + 6.0) + 28.0 + 26.0 + 28.0 + 64.0 + 76.0 + 8.0;
-    let audio_h = (avail_h - fixed_h).clamp(84.0, 140.0);
-    let total_h = (fixed_h + audio_h).max(avail_h);
+    // Compute total natural height: when Audio Reactivity is collapsed (default), Stage Output,
+    // REC MP4, and OBS Stream fit cleanly inside 1280x800 without scrolling.
+    let fixed_h = 6.0 + 26.0 + (vp_h + 5.0) + 30.0 + 24.0 + 25.0 + 26.0 + 59.0 + 58.0 + 18.0;
+    let audio_body_h = if state.monitor_audio_open {
+        let spare = (avail_h - fixed_h).max(0.0);
+        spare.clamp(98.0, 136.0)
+    } else {
+        0.0
+    };
+    let total_h = (fixed_h + audio_body_h).max(avail_h);
 
     egui::ScrollArea::vertical()
         .id_salt("monitor_scroll")
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
             let painter = ui.painter().clone();
             let status = *model.status();
-            let mut y = rect.top() + 8.0;
+            let mut y = rect.top() + 6.0;
             let inner_left = rect.left() + pad;
 
             // 1. Header: title, live GPU ms readout, one-click Big/Norm preview toggle, close button.
-            let header_h = 18.0;
-            caption(&painter, Pos2::new(inner_left, y + 2.0), "OUTPUT MONITOR");
+            let header_h = 22.0;
             let close_rect = Rect::from_min_size(
-                Pos2::new(inner_left + inner_w - 18.0, y),
-                Vec2::new(18.0, 18.0),
+                Pos2::new(inner_left + inner_w - 22.0, y),
+                Vec2::new(22.0, 22.0),
             );
-            if widgets::flat_button(ui, close_rect, "close_monitor", "x", false)
-                .on_hover_text("Hide Output Monitor dock")
+            if widgets::flat_button(ui, close_rect, "close_monitor", "×", false)
+                .on_hover_text("Hide Stage Preview dock")
                 .clicked()
             {
                 out.push(Command::SetMonitor(false));
             }
-            let expand_w = 34.0;
+            let expand_w = 42.0;
             let expand_rect = Rect::from_min_size(
                 Pos2::new(close_rect.left() - expand_w - 4.0, y),
-                Vec2::new(expand_w, 18.0),
+                Vec2::new(expand_w, 22.0),
             );
             let expand_resp = ui
                 .interact(
@@ -102,7 +107,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if state.preview_expanded {
-                    "Return Output Monitor to normal width (you can also drag its left border)"
+                    "Return Stage Preview to normal width (you can also drag its left border)"
                 } else {
                     "Expand visual preview wide (you can also drag the panel's left border)"
                 });
@@ -128,8 +133,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             painter.text(
                 expand_rect.center(),
                 Align2::CENTER_CENTER,
-                if state.preview_expanded { "Norm" } else { "Big" },
-                egui::FontId::proportional(9.5),
+                if state.preview_expanded { "Norm" } else { "Wide" },
+                theme::small(),
                 if state.preview_expanded {
                     theme::ACCENT
                 } else {
@@ -139,10 +144,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if expand_resp.clicked() {
                 state.preview_expanded = !state.preview_expanded;
             }
-            let pause_w = 34.0;
+            let pause_w = 32.0;
             let pause_rect = Rect::from_min_size(
                 Pos2::new(expand_rect.left() - pause_w - 4.0, y),
-                Vec2::new(pause_w, 18.0),
+                Vec2::new(pause_w, 22.0),
             );
             let on_hdr = state.preview_enabled();
             let pause_resp = ui
@@ -172,23 +177,37 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 pause_rect.center(),
                 Align2::CENTER_CENTER,
                 if on_hdr { "||" } else { ">" },
-                egui::FontId::proportional(9.5),
+                theme::small(),
                 if !on_hdr { theme::AMBER } else { theme::TEXT },
             );
             if pause_resp.clicked() {
                 state.preview_on = Some(!on_hdr);
             }
-            let perf = format!("GPU {:.1}ms", status.gpu_ms);
-            if inner_w >= 250.0 {
+            let perf = format!("{:.1}ms", status.gpu_ms);
+            let mut title_right = pause_rect.left() - 4.0;
+            if inner_w >= 260.0 {
+                let perf_w = 42.0;
                 painter.text(
-                    Pos2::new(pause_rect.left() - 6.0, y + 9.0),
+                    Pos2::new(pause_rect.left() - 6.0, y + 11.0),
                     Align2::RIGHT_CENTER,
                     perf,
                     theme::small(),
                     theme::FAINT,
                 );
+                title_right -= perf_w + 4.0;
             }
-            y += header_h + 6.0;
+            clipped_text(
+                &painter,
+                Rect::from_min_max(
+                    Pos2::new(inner_left, y + 2.0),
+                    Pos2::new(title_right.max(inner_left + 40.0), y + 20.0),
+                ),
+                Align2::LEFT_CENTER,
+                "STAGE PREVIEW",
+                egui::FontId::proportional(11.5),
+                theme::DIM,
+            );
+            y += header_h + 4.0;
 
             // 2. 16:9 Live Preview Viewport (grows smoothly when monitor dock is widened or Big).
             let vp = Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, vp_h));
@@ -253,83 +272,103 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let selected_is_live = model
                 .selected()
                 .is_some_and(|id| status.playing.contains(&Some(id)));
-            let src_text = match state.master.monitor_source {
-                MonitorSource::Program => "PROGRAM",
-                MonitorSource::SelectedClip if selected_is_live => "CLIP LIVE",
-                MonitorSource::SelectedClip => "CLIP PREVIEW",
+            let src_text = if state.recording || state.virtual_out {
+                "STAGE (REC/OBS)"
+            } else {
+                match state.master.monitor_source {
+                    MonitorSource::Program => "STAGE",
+                    MonitorSource::SelectedClip if selected_is_live => "CLIP LIVE",
+                    MonitorSource::SelectedClip => "CLIP PREVIEW",
+                }
             };
-            let src_w = if src_text.len() > 9 { 82.0 } else { 66.0 };
-            let src_pill =
-                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(src_w, 16.0));
-            painter.rect_filled(src_pill, 3.0, theme::alpha(Color32::BLACK, 0.72));
-            painter.text(
-                src_pill.center(),
-                Align2::CENTER_CENTER,
-                src_text,
-                egui::FontId::proportional(9.5),
-                if state.master.monitor_source == MonitorSource::Program {
-                    theme::ACCENT
-                } else {
-                    theme::PURPLE
-                },
-            );
+            let src_color = if state.recording
+                || state.virtual_out
+                || state.master.monitor_source == MonitorSource::Program
+            {
+                theme::ACCENT
+            } else {
+                theme::PURPLE
+            };
 
             let (badge_text, badge_color) = if state.master.blackout {
-                ("BO", theme::DANGER)
+                ("BLACKOUT", theme::DANGER)
             } else if state.master.hold {
-                ("HOLD", theme::AMBER)
+                ("FROZEN", theme::AMBER)
             } else if state.stage.output_mode.is_active() {
                 ("STAGE LIVE", theme::ACCENT)
             } else {
-                ("INTERNAL", theme::DIM)
+                ("PREVIEW", theme::DIM)
             };
-            let badge_w = if badge_text.len() > 4 { 66.0 } else { 42.0 };
+            let src_text_w = painter
+                .layout_no_wrap(src_text.to_string(), theme::small(), src_color)
+                .size()
+                .x;
+            let badge_text_w = painter
+                .layout_no_wrap(badge_text.to_string(), theme::small(), badge_color)
+                .size()
+                .x;
+            let max_pills_w = (vp.width() - 16.0).max(40.0);
+            let badge_w = (badge_text_w + 12.0).min(max_pills_w * 0.45);
+            let src_w = (src_text_w + 12.0).min((max_pills_w - badge_w).max(40.0));
+            let src_pill =
+                Rect::from_min_size(vp.min + Vec2::new(6.0, 6.0), Vec2::new(src_w, 20.0));
+            painter.rect_filled(src_pill, 4.0, theme::alpha(Color32::BLACK, 0.78));
+            clipped_text(
+                &painter,
+                src_pill.shrink2(Vec2::new(4.0, 0.0)),
+                Align2::CENTER_CENTER,
+                src_text,
+                theme::small(),
+                src_color,
+            );
+
             let badge_pill = Rect::from_min_size(
                 Pos2::new(vp.right() - badge_w - 6.0, vp.top() + 6.0),
-                Vec2::new(badge_w, 16.0),
+                Vec2::new(badge_w, 20.0),
             );
-            painter.rect_filled(badge_pill, 3.0, theme::alpha(Color32::BLACK, 0.72));
-            painter.text(
-                badge_pill.center(),
+            painter.rect_filled(badge_pill, 4.0, theme::alpha(Color32::BLACK, 0.78));
+            clipped_text(
+                &painter,
+                badge_pill.shrink2(Vec2::new(4.0, 0.0)),
                 Align2::CENTER_CENTER,
                 badge_text,
-                egui::FontId::proportional(9.5),
+                theme::small(),
                 badge_color,
             );
 
-            // Bottom viewport pills when recording or streaming SHM virtual output.
+            // Bottom viewport pills when recording, streaming OBS, or mosh disabled.
             if state.recording {
                 let secs = state.record_elapsed_s as u32;
                 let rec_txt = format!("REC {:02}:{:02}", secs / 60, secs % 60);
                 let rec_pill = Rect::from_min_size(
-                    Pos2::new(vp.left() + 6.0, vp.bottom() - 22.0),
-                    Vec2::new(66.0, 16.0),
+                    Pos2::new(vp.left() + 6.0, vp.bottom() - 26.0),
+                    Vec2::new(82.0, 20.0),
                 );
-                painter.rect_filled(rec_pill, 3.0, theme::alpha(theme::DANGER_DIM, 0.92));
+                painter.rect_filled(rec_pill, 4.0, theme::alpha(theme::DANGER_DIM, 0.92));
                 painter.circle_filled(
-                    Pos2::new(rec_pill.left() + 8.0, rec_pill.center().y),
-                    3.0,
+                    Pos2::new(rec_pill.left() + 9.0, rec_pill.center().y),
+                    3.5,
                     theme::DANGER,
                 );
                 painter.text(
-                    Pos2::new(rec_pill.left() + 15.0, rec_pill.center().y),
+                    Pos2::new(rec_pill.left() + 17.0, rec_pill.center().y),
                     Align2::LEFT_CENTER,
                     rec_txt,
-                    egui::FontId::proportional(9.5),
+                    theme::small(),
                     theme::TEXT,
                 );
             }
             if state.virtual_out {
-                let shm_pill = Rect::from_min_size(
-                    Pos2::new(vp.right() - 56.0, vp.bottom() - 22.0),
-                    Vec2::new(50.0, 16.0),
+                let obs_pill = Rect::from_min_size(
+                    Pos2::new(vp.right() - 74.0, vp.bottom() - 26.0),
+                    Vec2::new(68.0, 20.0),
                 );
-                painter.rect_filled(shm_pill, 3.0, theme::alpha(Color32::BLACK, 0.76));
+                painter.rect_filled(obs_pill, 4.0, theme::alpha(Color32::BLACK, 0.80));
                 painter.text(
-                    shm_pill.center(),
+                    obs_pill.center(),
                     Align2::CENTER_CENTER,
-                    "SHM LIVE",
-                    egui::FontId::proportional(9.0),
+                    "OBS LIVE",
+                    theme::small(),
                     theme::ACCENT,
                 );
             }
@@ -351,15 +390,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.preview_on = Some(true);
             }
             state.preview_shown = on;
-            y += vp_h + 6.0;
+            y += vp_h + 5.0;
 
-            // 3. Controls row: [Prog | Clip]  [BO]  [HOLD]
+            // 3. Controls row: [Stage | Clip]  [Blackout]  [Freeze]
             let mut master_changed = false;
-            let ctrl_h = 22.0;
-            let bo_w = 40.0;
-            let hold_w = 48.0;
-            let gap = 6.0;
-            let src_w = (inner_w - bo_w - hold_w - gap * 2.0).max(80.0);
+            let ctrl_h = 26.0;
+            let gap = 4.0;
+            let bo_w = if inner_w < 220.0 { 58.0 } else { 64.0 };
+            let hold_w = if inner_w < 220.0 { 50.0 } else { 56.0 };
+            let src_w = (inner_w - bo_w - hold_w - gap * 2.0).max(60.0);
 
             let src_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(src_w, ctrl_h));
@@ -368,7 +407,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui,
                 src_rect,
                 "monitor_source",
-                &["Prog", "Clip"],
+                &["Stage", "Clip"],
                 sources
                     .iter()
                     .position(|s| *s == state.master.monitor_source),
@@ -389,7 +428,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui,
                 bo_rect,
                 "master_bo",
-                "BO",
+                "Blackout",
                 state.master.blackout,
                 theme::DANGER,
                 theme::ON_ACCENT,
@@ -417,7 +456,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui,
                 hold_rect,
                 "master_hold",
-                "HOLD",
+                "Freeze",
                 state.master.hold,
                 theme::AMBER,
                 theme::ON_ACCENT,
@@ -436,10 +475,43 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.master.hold = !state.master.hold;
                 master_changed = true;
             }
-            y += ctrl_h + 6.0;
+            y += ctrl_h + 4.0;
 
-            // 4. Master Opacity fader bar.
-            let fader_h = 20.0;
+            // 3b. Global Datamosh FX toggle (instant kill-switch across all layers & transitions).
+            let mosh_h = 20.0;
+            let mosh_rect =
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, mosh_h));
+            let mosh_on = !state.master.mosh_disabled;
+            let mosh_label = if inner_w < 236.0 {
+                if mosh_on {
+                    "Datamosh FX: ON"
+                } else {
+                    "Datamosh FX: OFF"
+                }
+            } else if mosh_on {
+                "Datamosh FX: ON (click to disable)"
+            } else {
+                "Datamosh FX: OFF (all mosh bypassed)"
+            };
+            if pill_toggle(
+                ui,
+                mosh_rect,
+                "master_mosh_toggle",
+                mosh_label,
+                mosh_on,
+                theme::AMBER_DIM,
+                theme::AMBER,
+                "Global Datamosh switch — click to turn Datamosh OFF or ON across every layer, clip, and transition immediately.",
+            ) {
+                state.master.mosh_disabled = !state.master.mosh_disabled;
+                state.settings.mosh_disabled = state.master.mosh_disabled;
+                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+                master_changed = true;
+            }
+            y += mosh_h + 4.0;
+
+            // 4. Master Brightness / Opacity fader bar.
+            let fader_h = 21.0;
             let fader_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, fader_h));
             let next_opacity =
@@ -457,10 +529,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.master.opacity = opacity;
                 master_changed = true;
             }
-            y += fader_h + 6.0;
+            y += fader_h + 4.0;
 
             // 4b. Resolume A/B Crossfader bar.
-            let xfade_h = 20.0;
+            let xfade_h = 21.0;
             let xfade_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, xfade_h));
             let next_xfade =
@@ -481,7 +553,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if master_changed {
                 state.actions.push(UiAction::SetMasterMix(state.master));
             }
-            y += xfade_h + 8.0;
+            y += xfade_h + 5.0;
 
             // 5. Resolume-style Auto Scene Transition (default transition type + beat timing).
             let session = &model.project().session;
@@ -490,16 +562,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 .iter()
                 .find(|(k, _)| *k == def.kind)
                 .map_or("Cut", |(_, n)| *n);
-            caption(&painter, Pos2::new(inner_left, y), "SCENE TRANSITION");
             let summary = if def.kind == TransitionKind::Cut || def.beats <= 0.0 {
                 "Cut".to_string()
             } else {
                 format!("{def_name} · {:.2}b", def.beats)
             };
-            painter.text(
-                Pos2::new(inner_left + inner_w, y),
+            let sum_w = 78.0;
+            clipped_text(
+                &painter,
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new((inner_w - sum_w).max(60.0), 13.0)),
+                Align2::LEFT_TOP,
+                "SCENE TRANSITION",
+                egui::FontId::proportional(11.5),
+                theme::DIM,
+            );
+            clipped_text(
+                &painter,
+                Rect::from_min_size(Pos2::new(inner_left + inner_w - sum_w, y), Vec2::new(sum_w, 13.0)),
                 Align2::RIGHT_TOP,
-                summary,
+                &summary,
                 theme::small(),
                 if session.use_default_transition && def.kind != TransitionKind::Cut {
                     theme::ACCENT
@@ -507,7 +588,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     theme::DIM
                 },
             );
-            y += 14.0;
+            y += 13.0;
 
             let kind_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 20.0));
@@ -536,10 +617,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 };
                 out.push(Command::SetDefaultTransition { kind, beats });
             }
-            y += 24.0;
+            y += 23.0;
 
             let time_rect =
-                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 18.0));
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 19.0));
             let next_beats = transition_time_fader(
                 ui,
                 time_rect,
@@ -564,10 +645,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 };
                 out.push(Command::SetDefaultTransition { kind, beats });
             }
-            y += 26.0;
+            y += 23.0;
 
             // 6. Stage Routing + Live Capture / Virtual Out card.
-            let route_h = 70.0;
+            let route_h = 54.0;
             let route_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, route_h));
             painter.rect_filled(route_rect, 4.0, theme::SLOT);
@@ -603,27 +684,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 }
             };
             painter.circle_filled(
-                Pos2::new(route_rect.left() + 12.0, route_rect.top() + 14.0),
-                4.0,
+                Pos2::new(route_rect.left() + 11.0, route_rect.top() + 12.0),
+                3.5,
                 dot,
             );
-            let text_right = route_rect.right() - 72.0;
+            let btn_w = if inner_w < 220.0 { 52.0 } else { 58.0 };
+            let text_right = route_rect.right() - btn_w - 10.0;
             clipped_text(
                 &painter,
                 Rect::from_min_max(
-                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 4.0),
-                    Pos2::new(text_right, route_rect.top() + 22.0),
+                    Pos2::new(route_rect.left() + 20.0, route_rect.top() + 3.0),
+                    Pos2::new(text_right, route_rect.top() + 18.0),
                 ),
                 Align2::LEFT_CENTER,
                 &title,
-                theme::strong(),
+                theme::body(),
                 theme::TEXT,
             );
             clipped_text(
                 &painter,
                 Rect::from_min_max(
-                    Pos2::new(route_rect.left() + 22.0, route_rect.top() + 22.0),
-                    Pos2::new(text_right, route_rect.top() + 38.0),
+                    Pos2::new(route_rect.left() + 20.0, route_rect.top() + 17.0),
+                    Pos2::new(text_right, route_rect.top() + 30.0),
                 ),
                 Align2::LEFT_CENTER,
                 &subtitle,
@@ -632,8 +714,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             );
 
             let btn_rect = Rect::from_min_size(
-                Pos2::new(route_rect.right() - 66.0, route_rect.top() + 9.0),
-                Vec2::new(58.0, 22.0),
+                Pos2::new(route_rect.right() - btn_w - 6.0, route_rect.top() + 6.0),
+                Vec2::new(btn_w, 20.0),
             );
             let (btn_label, btn_action, btn_tip) = if mode.is_active() {
                 (
@@ -673,11 +755,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
 
             // Capture & Virtual Output bar along the bottom of the routing card.
-            let cap_y = route_rect.bottom() - 25.0;
-            let cap_w = ((route_rect.width() - 20.0) * 0.5).max(60.0);
+            let cap_y = route_rect.bottom() - 21.0;
+            let cap_w = ((route_rect.width() - 16.0) * 0.5).max(56.0);
             let rec_rect = Rect::from_min_size(
-                Pos2::new(route_rect.left() + 8.0, cap_y),
-                Vec2::new(cap_w, 19.0),
+                Pos2::new(route_rect.left() + 6.0, cap_y),
+                Vec2::new(cap_w, 18.0),
             );
             let rec_label = if state.recording {
                 format!("REC {:.0}s", state.record_elapsed_s)
@@ -698,88 +780,132 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             let shm_rect = Rect::from_min_size(
                 Pos2::new(rec_rect.right() + 4.0, cap_y),
-                Vec2::new(cap_w, 19.0),
+                Vec2::new(cap_w, 18.0),
             );
             if pill_toggle(
                 ui,
                 shm_rect,
                 "monitor_shm_out",
-                if state.virtual_out { "SHM LIVE" } else { "SHM OUT" },
+                if state.virtual_out { "OBS: LIVE" } else { "OBS Stream" },
                 state.virtual_out,
                 theme::ACCENT,
                 theme::ON_ACCENT,
-                "Publish live RGBA frames to Local\\ilanaVisual_Output shared memory",
+                "Broadcast live video via Spout2 (\"ilanaVisual\") to OBS, Resolume, or TouchDesigner",
             ) {
                 state.actions.push(UiAction::ToggleVirtualOut);
             }
-            y += route_h + 8.0;
+            y += route_h + 4.0;
 
-            // 7. Audio Reactivity: 24-band Mel spectrum + event lamps.
-            caption(&painter, Pos2::new(inner_left, y), "AUDIO REACTIVITY");
+            // 7. Collapsible Audio Reactivity: 24-band Mel spectrum + event lamps.
+            let audio_hdr = Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, 18.0));
+            let audio_resp = ui
+                .interact(
+                    audio_hdr,
+                    ui.scope_id().with("monitor_audio_toggle"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to expand or collapse the 24-band audio spectrum and event lamps");
+            if audio_resp.hovered() {
+                painter.rect_filled(audio_hdr, 3.0, theme::RAISED);
+            }
+            let tri_c = Pos2::new(audio_hdr.left() + 6.0, audio_hdr.center().y);
+            let tri = if state.monitor_audio_open {
+                vec![
+                    tri_c + Vec2::new(-3.5, -2.0),
+                    tri_c + Vec2::new(3.5, -2.0),
+                    tri_c + Vec2::new(0.0, 2.5),
+                ]
+            } else {
+                vec![
+                    tri_c + Vec2::new(-2.0, -3.5),
+                    tri_c + Vec2::new(2.5, 0.0),
+                    tri_c + Vec2::new(-2.0, 3.5),
+                ]
+            };
+            painter.add(egui::Shape::convex_polygon(tri, theme::FAINT, Stroke::NONE));
+            clipped_text(
+                &painter,
+                Rect::from_min_max(
+                    Pos2::new(audio_hdr.left() + 14.0, audio_hdr.top()),
+                    Pos2::new((audio_hdr.right() - 42.0).max(audio_hdr.left() + 14.0), audio_hdr.bottom()),
+                ),
+                Align2::LEFT_CENTER,
+                "AUDIO REACTIVITY",
+                egui::FontId::proportional(11.5),
+                if audio_resp.hovered() { theme::TEXT } else { theme::DIM },
+            );
             painter.text(
-                Pos2::new(inner_left + inner_w, y),
-                Align2::RIGHT_TOP,
+                Pos2::new(audio_hdr.right() - 2.0, audio_hdr.center().y),
+                Align2::RIGHT_CENTER,
                 format!("LVL {}", status.level.clamp(1, 4)),
                 theme::small(),
                 theme::ACCENT,
             );
-            y += 15.0;
-
-            let lamp_h = 18.0;
-            let spec_h = (rect.bottom() - y - lamp_h - 14.0).clamp(36.0, 96.0);
-            let spec_rect =
-                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, spec_h));
-            painter.rect_filled(spec_rect, 4.0, theme::SLOT);
-
-            let bands = status.mel.len();
-            let bar_gap = 2.0;
-            let bar_w =
-                ((spec_rect.width() - 8.0 - bar_gap * (bands as f32 - 1.0)) / bands as f32)
-                    .max(2.0);
-            for (i, &val) in status.mel.iter().enumerate() {
-                let norm = (f32::from(val) / 255.0).clamp(0.0, 1.0);
-                let h = (norm * (spec_rect.height() - 8.0)).max(2.0);
-                let x0 = spec_rect.left() + 4.0 + i as f32 * (bar_w + bar_gap);
-                let bar = Rect::from_min_max(
-                    Pos2::new(x0, spec_rect.bottom() - 4.0 - h),
-                    Pos2::new(x0 + bar_w, spec_rect.bottom() - 4.0),
-                );
-                let color = if norm > 0.78 {
-                    theme::AMBER
-                } else if norm > 0.42 {
-                    theme::ACCENT
-                } else {
-                    theme::ACCENT_DIM
-                };
-                painter.rect_filled(bar, 1.0, color);
+            if audio_resp.clicked() {
+                state.monitor_audio_open = !state.monitor_audio_open;
             }
-            painter.rect_stroke(spec_rect, 4.0, theme::line(), StrokeKind::Inside);
-            y += spec_h + 6.0;
+            y += 18.0;
 
-            let lamp_names = ["BUILD", "DROP", "BREAK"];
-            let lw = (inner_w - 8.0) / 3.0;
-            for (i, name) in lamp_names.iter().enumerate() {
-                let cell = Rect::from_min_size(
-                    Pos2::new(inner_left + (lw + 4.0) * i as f32, y),
-                    Vec2::new(lw, lamp_h),
-                );
-                let level = status.lamps[i].clamp(0.0, 1.0);
-                painter.rect_filled(cell, theme::RADIUS, theme::RAISED);
-                if level > 0.0 {
-                    let tint = if i == 1 { theme::AMBER } else { theme::ACCENT };
-                    painter.rect_filled(cell, theme::RADIUS, theme::alpha(tint, level));
-                }
-                painter.text(
-                    cell.center(),
-                    Align2::CENTER_CENTER,
-                    *name,
-                    egui::FontId::proportional(9.5),
-                    if level > 0.5 {
-                        theme::ON_ACCENT
+            if state.monitor_audio_open {
+                y += 3.0;
+                let lamp_h = 20.0;
+                let spec_h = (rect.bottom() - y - lamp_h - 8.0).clamp(48.0, 96.0);
+                let spec_rect =
+                    Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, spec_h));
+                painter.rect_filled(spec_rect, 4.0, theme::SLOT);
+
+                let bands = status.mel.len();
+                let bar_gap = 2.0;
+                let bar_w =
+                    ((spec_rect.width() - 8.0 - bar_gap * (bands as f32 - 1.0)) / bands as f32)
+                        .max(2.0);
+                for (i, &val) in status.mel.iter().enumerate() {
+                    let norm = (f32::from(val) / 255.0).clamp(0.0, 1.0);
+                    let h = (norm * (spec_rect.height() - 8.0)).max(2.0);
+                    let x0 = spec_rect.left() + 4.0 + i as f32 * (bar_w + bar_gap);
+                    let bar = Rect::from_min_max(
+                        Pos2::new(x0, spec_rect.bottom() - 4.0 - h),
+                        Pos2::new(x0 + bar_w, spec_rect.bottom() - 4.0),
+                    );
+                    let color = if norm > 0.78 {
+                        theme::AMBER
+                    } else if norm > 0.42 {
+                        theme::ACCENT
                     } else {
-                        theme::DIM
-                    },
-                );
+                        theme::ACCENT_DIM
+                    };
+                    painter.rect_filled(bar, 1.0, color);
+                }
+                painter.rect_stroke(spec_rect, 4.0, theme::line(), StrokeKind::Inside);
+                y += spec_h + 4.0;
+
+                let lamp_names = ["BUILD", "DROP", "BREAK"];
+                let lw = (inner_w - 8.0) / 3.0;
+                for (i, name) in lamp_names.iter().enumerate() {
+                    let cell = Rect::from_min_size(
+                        Pos2::new(inner_left + (lw + 4.0) * i as f32, y),
+                        Vec2::new(lw, lamp_h),
+                    );
+                    let level = status.lamps[i].clamp(0.0, 1.0);
+                    painter.rect_filled(cell, theme::RADIUS, theme::RAISED);
+                    if level > 0.0 {
+                        let tint = if i == 1 { theme::AMBER } else { theme::ACCENT };
+                        painter.rect_filled(cell, theme::RADIUS, theme::alpha(tint, level));
+                    }
+                    clipped_text(
+                        &painter,
+                        cell.shrink2(Vec2::new(2.0, 0.0)),
+                        Align2::CENTER_CENTER,
+                        name,
+                        theme::small(),
+                        if level > 0.5 {
+                            theme::ON_ACCENT
+                        } else {
+                            theme::DIM
+                        },
+                    );
+                }
             }
         });
 }
@@ -912,10 +1038,10 @@ pub fn transition_time_fader(
         StrokeKind::Inside,
     );
     painter.text(
-        Pos2::new(rect.left() + 7.0, rect.center().y),
+        Pos2::new(rect.left() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "TIME",
-        egui::FontId::proportional(9.5),
+        "Duration",
+        theme::small(),
         theme::DIM,
     );
     let readout = if is_cut || beats <= 0.0 {
@@ -969,11 +1095,17 @@ fn pill_toggle(
         theme::RAISED
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
-    ui.painter().text(
-        rect.center(),
+    let font = if rect.height() <= 22.0 || rect.width() < 90.0 {
+        theme::small()
+    } else {
+        theme::body()
+    };
+    clipped_text(
+        ui.painter(),
+        rect.shrink2(Vec2::new(4.0, 0.0)),
         Align2::CENTER_CENTER,
         label,
-        theme::strong(),
+        font,
         if active { active_fg } else { theme::TEXT },
     );
     response.clicked()

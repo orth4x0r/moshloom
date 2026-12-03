@@ -100,6 +100,9 @@ impl EditorWindow {
         let window = window.ok_or("the platform created no control window")?;
 
         let raw = window.window_handle()?.as_raw();
+        if let Some(win_handle) = crate::win::WindowHandle::from_raw(raw) {
+            crate::win::enable_dark_titlebar(win_handle.hwnd);
+        }
         let context_attributes = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
             .build(Some(raw));

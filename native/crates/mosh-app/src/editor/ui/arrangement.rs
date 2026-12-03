@@ -21,7 +21,8 @@ use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::{ArrClip, LayerKind};
 
 use crate::editor::model::{
-    ClipSource, Command, EditorModel, MAX_LAYERS, SpanRef, bars_at, ppq_at_bar, snap_to_bar,
+    ClipSource, Command, EditorModel, MAX_LAYERS, SpanRef, bar_len_at, bars_at, ppq_at_bar,
+    snap_to_bar,
 };
 use crate::editor::theme;
 use crate::editor::ui::session::layer_header;
@@ -31,8 +32,8 @@ use crate::editor::ui::{DragPayload, EditorUi, clip_slot, thumb_params};
 const HEADER: f32 = 178.0;
 const RULER: f32 = 22.0;
 const MARKERS: f32 = 22.0;
-const LANE: f32 = 62.0;
-const TITLE: f32 = 16.0;
+const LANE: f32 = 70.0;
+const TITLE: f32 = 20.0;
 /// How close to a block's end the pointer grabs the edge instead of the block, in pixels.
 const EDGE_PX: f32 = 7.0;
 const MIN_ZOOM: f32 = 1.5;
@@ -176,17 +177,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let timeline_left = area.left() + HEADER;
     let timeline_width = (area.width() - HEADER).max(40.0);
     let content = content_beats(arrangement);
-    let (alt, zoom, scroll_x, pointer) = ui.input(|input| {
+    let (alt, shift, ctrl, zoom, scroll_delta, pointer) = ui.input(|input| {
         (
             input.modifiers.alt,
+            input.modifiers.shift,
+            input.modifiers.command,
             input.zoom_delta(),
-            input.smooth_scroll_delta.x,
+            input.smooth_scroll_delta,
             input.pointer.latest_pos(),
         )
     });
     let snap = !alt;
+    let lanes = model.lane_count();
+    let lanes_content_h = LANE * lanes as f32 + 40.0;
+    let lanes_viewport_h = (area.height() - (RULER + MARKERS)).max(0.0);
+    let lanes_overflow_y = lanes_content_h > lanes_viewport_h + 1.0;
+    let over_ruler = pointer.is_some_and(|pos| {
+        pos.x >= timeline_left
+            && pos.y >= area.top()
+            && pos.y < area.top() + RULER + MARKERS
+            && area.contains(pos)
+    });
 
-    // Zoom at the pointer, scroll sideways with the wheel, keep the playhead in view.
+    // Zoom at the pointer, scroll sideways with the wheel (or Shift+wheel / ruler wheel), keep the playhead in view.
     let mut axis = TimeAxis {
         left: timeline_left,
         px_per_beat: state.px_per_beat.clamp(MIN_ZOOM, MAX_ZOOM),
@@ -196,9 +209,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     if over_timeline {
         if (zoom - 1.0).abs() > 1e-3 {
             axis = axis.zoomed(zoom, pointer.map_or(timeline_left, |pos| pos.x));
-        }
-        if scroll_x != 0.0 {
-            axis.scroll_beats -= f64::from(scroll_x / axis.px_per_beat);
+        } else if !ctrl {
+            let h_delta = if scroll_delta.x.abs() > 1e-4 {
+                scroll_delta.x
+            } else if scroll_delta.y.abs() > 1e-4 && (shift || over_ruler || !lanes_overflow_y) {
+                scroll_delta.y
+            } else {
+                0.0
+            };
+            if h_delta != 0.0 {
+                axis.scroll_beats -= f64::from(h_delta / axis.px_per_beat);
+                state.follow = false;
+            }
         }
     }
     let visible_beats = f64::from(timeline_width / axis.px_per_beat);
@@ -224,31 +246,38 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         )
     };
     let centre = timeline_left + timeline_width * 0.5;
-    if widgets::flat_button(ui, tool(6.0, 26.0), "zoom_out", "-", false)
-        .on_hover_text("zoom out (Ctrl+wheel)")
+    if widgets::flat_button(ui, tool(4.0, 24.0), "rewind_start", "|<", false)
+        .on_hover_text("Jump playhead back to Bar 1")
+        .clicked()
+    {
+        state.scroll_beats = 0.0;
+        state.actions.push(crate::editor::ui::UiAction::ScrubArrangement(0.0));
+    }
+    if widgets::flat_button(ui, tool(31.0, 24.0), "zoom_out", "-", false)
+        .on_hover_text("Zoom out (Ctrl+wheel)")
         .clicked()
     {
         let next = axis.zoomed(1.0 / 1.4, centre);
         state.px_per_beat = next.px_per_beat;
         state.scroll_beats = next.scroll_beats;
     }
-    if widgets::flat_button(ui, tool(36.0, 26.0), "zoom_in", "+", false)
-        .on_hover_text("zoom in (Ctrl+wheel)")
+    if widgets::flat_button(ui, tool(58.0, 24.0), "zoom_in", "+", false)
+        .on_hover_text("Zoom in (Ctrl+wheel)")
         .clicked()
     {
         let next = axis.zoomed(1.4, centre);
         state.px_per_beat = next.px_per_beat;
         state.scroll_beats = next.scroll_beats;
     }
-    if widgets::flat_button(ui, tool(66.0, 40.0), "zoom_fit", "Fit", false)
-        .on_hover_text("show the whole arrangement")
+    if widgets::flat_button(ui, tool(85.0, 36.0), "zoom_fit", "Fit", false)
+        .on_hover_text("Show the entire timeline")
         .clicked()
     {
         state.px_per_beat = (timeline_width / (content as f32 + 8.0)).clamp(MIN_ZOOM, MAX_ZOOM);
         state.scroll_beats = 0.0;
     }
-    if widgets::flat_button(ui, tool(110.0, 60.0), "follow", "Follow", state.follow)
-        .on_hover_text("keep the playhead in view while Live plays (F)")
+    if widgets::flat_button(ui, tool(124.0, 50.0), "follow", "Follow", state.follow)
+        .on_hover_text("Keep the playhead in view while playing (F)")
         .clicked()
     {
         state.follow = !state.follow;
@@ -266,7 +295,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let ruler_response = ui
         .interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag())
         .on_hover_text("click or Shift+drag to scrub playhead · drag to scroll · double-click to add a song marker");
-    let shift = ui.input(|i| i.modifiers.shift);
     if (ruler_response.clicked() || (ruler_response.dragged() && shift))
         && let Some(pos) = ruler_response.interact_pointer_pos()
     {
@@ -299,6 +327,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     ));
     painter.rect_filled(ruler.union(marker_row), 0.0, theme::PANEL);
 
+    let playhead_x = axis.x(status.ppq);
+    let playhead_visible = playhead_x >= timeline_left
+        && playhead_x <= area.right()
+        && (status.transport || status.ppq > 0.0);
+    let playhead_pill = playhead_visible.then(|| {
+        let ppq = status.ppq.max(0.0);
+        let bars_f = bars_at(sig_map, ppq);
+        let bar_num = bars_f.floor() as i64 + 1;
+        let beats_in_bar = bar_len_at(sig_map, ppq).max(1.0);
+        let max_beat = (beats_in_bar.ceil() as i64).max(1);
+        let beat_num = ((bars_f.fract() * beats_in_bar).floor() as i64).clamp(0, max_beat - 1) + 1;
+        let tag = format!("{bar_num}.{beat_num}");
+        let text_w = painter
+            .layout_no_wrap(tag.clone(), theme::small(), theme::ON_ACCENT)
+            .size()
+            .x;
+        let pill_w = (text_w + 10.0).max(34.0);
+        let pill_left = (playhead_x - pill_w * 0.5).clamp(
+            timeline_left + 2.0,
+            (area.right() - pill_w - 2.0).max(timeline_left + 2.0),
+        );
+        let pill = Rect::from_min_size(
+            Pos2::new(pill_left, top.top() + 2.0),
+            Vec2::new(pill_w, 16.0),
+        );
+        (pill, tag)
+    });
+
     let px_per_bar = axis.px_per_beat * 4.0;
     let step = label_step(px_per_bar);
     let first_bar = bars_at(sig_map, axis.scroll_beats).floor() as i64;
@@ -309,13 +365,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     for (bar, x) in &bar_lines {
         if bar % step == 0 {
             painter.vline(*x, ruler.y_range(), Stroke::new(1.0, theme::FAINT));
-            painter.text(
-                Pos2::new(x + 4.0, ruler.center().y),
-                Align2::LEFT_CENTER,
-                bar + 1,
-                theme::small(),
-                theme::DIM,
-            );
+            let galley = painter.layout_no_wrap((bar + 1).to_string(), theme::small(), theme::DIM);
+            let label_pos = Pos2::new(x + 4.0, ruler.center().y - galley.size().y * 0.5);
+            let label_rect = Rect::from_min_size(label_pos, galley.size());
+            if !playhead_pill
+                .as_ref()
+                .is_some_and(|(pill, _)| pill.expand2(Vec2::new(4.0, 2.0)).intersects(label_rect))
+            {
+                painter.galley(label_pos, galley, theme::DIM);
+            }
         } else if px_per_bar >= 10.0 {
             painter.vline(
                 *x,
@@ -403,7 +461,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .hline(area.x_range(), top.bottom() - 0.5, theme::line());
 
     // The lanes.
-    let lanes = model.lane_count();
     let layers = &project.session.layers;
     let lanes_top = top.bottom();
     let mut lanes_bottom = lanes_top;
@@ -443,7 +500,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         lane,
                         layer,
                         model,
-                        &mut state.header_probe,
+                        state,
                         out,
                     ),
                     None => {
@@ -511,6 +568,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         selected,
                         live,
                     );
+                    if let Some((hover_idx, zone)) = hover
+                        && hover_idx == index
+                    {
+                        match zone {
+                            SpanZone::Start => {
+                                let handle = Rect::from_min_size(
+                                    block.min,
+                                    Vec2::new(4.0, block.height()),
+                                );
+                                painter.rect_filled(handle, 1.0, theme::TEXT);
+                            }
+                            SpanZone::End => {
+                                let handle = Rect::from_min_size(
+                                    Pos2::new(block.right() - 4.0, block.top()),
+                                    Vec2::new(4.0, block.height()),
+                                );
+                                painter.rect_filled(handle, 1.0, theme::TEXT);
+                            }
+                            SpanZone::Body => {}
+                        }
+                    }
                 }
 
                 match hover {
@@ -536,6 +614,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     && let Some((index, zone)) = hit_span(spans, ppq, edge)
                 {
                     let span = SpanRef { lane, index };
+                    state.selected_layer = lane;
                     out.push(Command::SelectSpan(span));
                     state.drag = Some(SpanDrag {
                         span,
@@ -572,6 +651,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 if response.drag_stopped()
                     && let Some(drag) = state.drag.take()
                 {
+                    state.selected_layer = drag.lane;
                     let moved = (drag.start_ppq - drag.original.start_ppq).abs() > 1e-6
                         || (drag.end_ppq - drag.original.end_ppq).abs() > 1e-6
                         || drag.lane != drag.span.lane;
@@ -596,6 +676,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     && let Some(ppq) = pressed_at
                     && let Some((index, _)) = hit_span(spans, ppq, edge)
                 {
+                    state.selected_layer = lane;
                     out.push(Command::SelectSpan(SpanRef { lane, index }));
                 }
                 if response.double_clicked()
@@ -604,6 +685,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 {
                     // A new block of whatever is being worked on: the selected clip's
                     // visualizer, or the first one in the catalog.
+                    state.selected_layer = lane;
                     let visualizer = model
                         .selected_clip()
                         .map(|clip| clip.visualizer.clone())
@@ -627,25 +709,67 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         });
                     }
                 }
-                if response.secondary_clicked()
-                    && let Some(ppq) = pressed_at
-                    && let Some((index, _)) = hit_span(spans, ppq, edge)
-                {
-                    out.push(Command::SelectSpan(SpanRef { lane, index }));
+                if response.secondary_clicked() {
+                    state.selected_layer = lane;
+                    let ctx_ppq = pressed_at.or_else(|| pointer.map(|p| axis.ppq(p.x).max(0.0)));
+                    state.timeline_ctx_ppq = ctx_ppq;
+                    if let Some(ppq) = ctx_ppq
+                        && let Some((index, _)) = hit_span(spans, ppq, edge)
+                    {
+                        out.push(Command::SelectSpan(SpanRef { lane, index }));
+                    }
                 }
-                response.context_menu(|ui| match model.selected_span() {
-                    Some(span) if span.lane == lane => {
+                let ctx_span = state
+                    .timeline_ctx_ppq
+                    .and_then(|ppq| hit_span(spans, ppq, edge))
+                    .map(|(index, _)| SpanRef { lane, index });
+                response.context_menu(|ui| match ctx_span {
+                    Some(span) => {
                         if ui.button("Duplicate   Ctrl+D").clicked() {
                             out.push(Command::DuplicateSpan(span));
+                            state.timeline_ctx_ppq = None;
                             ui.close();
                         }
                         if ui.button("Delete   Del").clicked() {
                             out.push(Command::RemoveSpan(span));
+                            state.timeline_ctx_ppq = None;
                             ui.close();
                         }
                     }
-                    _ => {
-                        ui.label("double-click a lane for a new block");
+                    None => {
+                        let insert_ppq = state.timeline_ctx_ppq.or(pressed_at).unwrap_or(0.0);
+                        let start_ppq = if snap {
+                            ppq_at_bar(sig_map, bars_at(sig_map, insert_ppq).floor())
+                        } else {
+                            insert_ppq
+                        };
+                        ui.label(
+                            egui::RichText::new("ADD CLIP TO TIMELINE LANE")
+                                .font(theme::small())
+                                .color(theme::DIM),
+                        );
+                        for (id, label) in [
+                            ("tunnel", "Tunnel"),
+                            ("fluid", "Fluid"),
+                            ("spectrum", "Spectrum"),
+                            ("kaleido", "Kaleido"),
+                            ("overlay", "Video Overlay"),
+                            ("text", "Text"),
+                            ("camera", "Camera"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                state.selected_layer = lane;
+                                out.push(Command::AddSpan {
+                                    lane,
+                                    source: ClipSource::Visualizer(id.to_string()),
+                                    start_ppq,
+                                    len_ppq: None,
+                                    snap: false,
+                                });
+                                state.timeline_ctx_ppq = None;
+                                ui.close();
+                            }
+                        }
                     }
                 });
 
@@ -702,6 +826,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     let ppq = axis.ppq(pos.x).max(0.0);
                     match payload.as_ref() {
                         DragPayload::Source(source, _) => {
+                            state.selected_layer = lane;
                             out.push(Command::AddSpan {
                                 lane,
                                 source: source.clone(),
@@ -717,6 +842,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         DragPayload::Effect(kind) => {
                             if let Some((index, _)) = hit_span(spans, ppq, edge) {
                                 let clip = spans[index].clip;
+                                state.selected_layer = lane;
                                 out.push(Command::SelectSpan(SpanRef { lane, index }));
                                 out.push(Command::AddEffect { clip, kind: *kind });
                             }
@@ -762,45 +888,83 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 );
             }
 
-            // Under the lanes: a new layer, and how to start.
+            // Under the lanes: + Layer, + Song Marker, and a clear Snap/Stack hint.
             let below = rect.top() + LANE * lanes as f32 + 6.0;
+            let mut bx = area.left() + 6.0;
             if layers.len() < MAX_LAYERS {
-                let add = Rect::from_min_size(
-                    Pos2::new(area.left() + 6.0, below),
-                    Vec2::new(84.0, 24.0),
-                );
+                let add = Rect::from_min_size(Pos2::new(bx, below), Vec2::new(82.0, 26.0));
                 if widgets::flat_button(ui, add, "add_lane", "+ Layer", false)
-                    .on_hover_text("add a layer on top")
+                    .on_hover_text("Add a new compositing layer on top of the stack")
                     .clicked()
                 {
                     out.push(Command::AddLayer);
                 }
+                bx = add.right() + 6.0;
+            }
+            let add_mk = Rect::from_min_size(Pos2::new(bx, below), Vec2::new(84.0, 26.0));
+            if widgets::flat_button(ui, add_mk, "add_marker_btn", "+ Marker", false)
+                .on_hover_text("Add a Song Marker at the current playhead bar (or double-click the ruler)")
+                .clicked()
+            {
+                let ppq = if snap {
+                    snap_to_bar(sig_map, status.ppq.max(0.0))
+                } else {
+                    status.ppq.max(0.0)
+                };
+                out.push(Command::AddMarker {
+                    name: String::new(),
+                    ppq,
+                });
             }
             if arrangement.lanes.iter().all(Vec::is_empty) {
                 ui.painter().text(
-                    Pos2::new(timeline_left + 12.0, below + 4.0),
+                    Pos2::new(timeline_left + 12.0, below + 5.0),
                     Align2::LEFT_TOP,
-                    "Drag a visualizer from the browser onto a lane, or double-click a lane.",
+                    "Right-click or double-click any lane to add a visual block, or drag from the Browser.",
                     theme::body(),
+                    theme::DIM,
+                );
+            } else {
+                let snap_hint = if snap {
+                    "Snap: Bar (hold Alt for free) · Layers composite top-to-bottom (higher layer number sits on top)"
+                } else {
+                    "Snap: Free (Alt held) · Click ruler to scrub · Right-click lane to add clip"
+                };
+                ui.painter().text(
+                    Pos2::new(timeline_left + 12.0, below + 6.0),
+                    Align2::LEFT_TOP,
+                    snap_hint,
+                    theme::small(),
                     theme::DIM,
                 );
             }
         });
 
     // The playhead, over the ruler and every lane.
-    let x = axis.x(status.ppq);
-    if x >= timeline_left && x <= area.right() && (status.transport || status.ppq > 0.0) {
+    if let Some((pill, tag)) = playhead_pill {
         let painter = ui.painter().with_clip_rect(Rect::from_min_max(
             Pos2::new(timeline_left, area.top()),
             area.max,
         ));
         let bottom = lanes_bottom.min(area.bottom());
-        painter.vline(x, top.top()..=bottom, Stroke::new(1.5, theme::ACCENT));
+        painter.vline(
+            playhead_x,
+            pill.bottom()..=bottom,
+            Stroke::new(1.5, theme::ACCENT),
+        );
+        painter.rect_filled(pill, 3.0, theme::ACCENT);
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            tag,
+            theme::small(),
+            theme::ON_ACCENT,
+        );
         painter.add(egui::Shape::convex_polygon(
             vec![
-                Pos2::new(x - 5.0, top.top()),
-                Pos2::new(x + 5.0, top.top()),
-                Pos2::new(x, top.top() + 7.0),
+                Pos2::new(playhead_x - 4.0, pill.bottom()),
+                Pos2::new(playhead_x + 4.0, pill.bottom()),
+                Pos2::new(playhead_x, pill.bottom() + 4.0),
             ],
             theme::ACCENT,
             Stroke::NONE,

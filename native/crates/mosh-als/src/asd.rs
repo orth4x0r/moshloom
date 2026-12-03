@@ -121,25 +121,31 @@ impl std::error::Error for AsdError {
     }
 }
 
-/// Find the playable `.wav` / `.mp3` companion audio file for an `.asd` path.
+/// Playable companion audio extensions supported alongside `.asd` sidecars and `.als` references.
+const PLAYABLE_AUDIO_EXTS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a", "aac"];
+
+/// Find the playable companion audio file (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`, `.aac`) for
+/// an `.asd` path.
 ///
-/// Handles both Ableton's standard `<name>.wav.asd` / `<name>.mp3.asd` naming and `<name>.asd`.
+/// Handles both Ableton's standard `<name>.<ext>.asd` naming and `<name>.asd`.
 pub fn find_companion_audio(asd_path: &Path) -> Option<PathBuf> {
     let file_name = asd_path.file_name()?.to_str()?;
     let dir = asd_path.parent().unwrap_or_else(|| Path::new(""));
     let stripped = strip_suffix_ignore_ascii_case(file_name, ".asd")?;
 
-    // 1. Standard Ableton naming: `Track.wav.asd` -> `Track.wav` or `Track.mp3.asd` -> `Track.mp3`.
+    // 1. Standard Ableton naming: `Track.wav.asd` -> `Track.wav`, etc.
     let direct = dir.join(stripped);
     if is_playable_audio(&direct) && direct.is_file() {
         return Some(direct);
     }
 
-    // 2. Fallback: `Track.asd` -> check `Track.wav` and `Track.mp3` in the same folder.
-    for ext in ["wav", "mp3", "WAV", "MP3"] {
-        let candidate = dir.join(format!("{stripped}.{ext}"));
-        if candidate.is_file() {
-            return Some(candidate);
+    // 2. Fallback: `Track.asd` -> check supported audio extensions in the same folder.
+    for ext in PLAYABLE_AUDIO_EXTS {
+        for candidate_ext in [*ext, &ext.to_ascii_uppercase()] {
+            let candidate = dir.join(format!("{stripped}.{candidate_ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -454,10 +460,10 @@ fn find_all_subslices(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     out
 }
 
-fn is_playable_audio(path: &Path) -> bool {
+pub(crate) fn is_playable_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("mp3"))
+        .is_some_and(|ext| PLAYABLE_AUDIO_EXTS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
 }
 
 fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
@@ -477,4 +483,50 @@ pub fn is_asd_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("asd"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_playable_audio_accepts_extended_formats_case_insensitively() {
+        for ext in ["wav", "mp3", "flac", "ogg", "m4a", "aac", "FLAC", "M4A", "Ogg"] {
+            assert!(
+                is_playable_audio(Path::new(&format!("track.{ext}"))),
+                "expected .{ext} to be playable"
+            );
+        }
+        for bad in ["asd", "txt", "mp4", "als"] {
+            assert!(
+                !is_playable_audio(Path::new(&format!("track.{bad}"))),
+                "did not expect .{bad} to be playable"
+            );
+        }
+    }
+
+    #[test]
+    fn find_companion_audio_finds_flac_ogg_m4a_and_aac() {
+        let dir = std::env::temp_dir().join("mosh_als_ext_companion_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        for (i, ext) in ["flac", "ogg", "m4a", "aac"].iter().enumerate() {
+            // Standard `<name>.<ext>.asd` -> `<name>.<ext>`.
+            let direct_audio = dir.join(format!("direct_{i}.{ext}"));
+            let direct_asd = dir.join(format!("direct_{i}.{ext}.asd"));
+            std::fs::write(&direct_audio, b"").expect("write direct audio");
+            std::fs::write(&direct_asd, b"").expect("write direct asd");
+            assert_eq!(find_companion_audio(&direct_asd).as_ref(), Some(&direct_audio));
+
+            // Fallback `<name>.asd` -> `<name>.<ext>`.
+            let fallback_audio = dir.join(format!("fallback_{i}.{ext}"));
+            let fallback_asd = dir.join(format!("fallback_{i}.asd"));
+            std::fs::write(&fallback_audio, b"").expect("write fallback audio");
+            std::fs::write(&fallback_asd, b"").expect("write fallback asd");
+            assert_eq!(find_companion_audio(&fallback_asd).as_ref(), Some(&fallback_audio));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

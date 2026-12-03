@@ -176,8 +176,6 @@ const COPY_UNIFORM_BYTES: usize = 16;
 const GRID_UNIFORM_BYTES: usize = 16;
 
 pub struct MoshPass {
-    width: u32,
-    height: u32,
     copy: Pipeline,
     grid: Pipeline,
     motion: Pipeline,
@@ -189,6 +187,10 @@ pub struct MoshPass {
 
 /// One layer's feedback state. Created on the first `apply` for that layer.
 struct LayerState {
+    /// Output dimensions `(width, height)` these per-layer buffers were populated at. When the
+    /// layer's `Render Resolution` (`internal_scale`) changes, targets at the old size are dropped
+    /// and the layer restarts cleanly on an I-frame.
+    last_size: (u32, u32),
     /// The analysis-grid picture, this frame and last frame (see `grid_front`).
     grids: [LayerTarget; 2],
     /// Which of `grids` holds last frame's picture.
@@ -198,11 +200,15 @@ struct LayerState {
     /// True once `motion` has been written at least once since creation / `invalidate`, so a
     /// freeze pass never reads an uninitialized motion texture.
     has_motion: bool,
-    /// Fallback copy of last frame's source picture, allocated lazily only when `src` is a
-    /// single-image target (`LayerTarget::new_single`). A ping-pong `src` (such as
-    /// `LayerSlot::scene`) already keeps last frame's image in its back half, so no copy pass
-    /// or extra target is needed.
+    /// Fallback copy of last frame's source picture at the layer's current `(width, height)`,
+    /// allocated lazily only when `src` is a single-image target (`LayerTarget::new_single`) or
+    /// when `src` has different dimensions than `dst`. A matching ping-pong `src` already keeps
+    /// last frame's image in its back half, so no copy pass or extra target is needed.
     prev_src: Option<LayerTarget>,
+    /// Resampled copy of this frame's `src` at `dst` dimensions when `src` and `dst` differ in
+    /// size (`mosh_feedback.wgsl` uses `textureLoad`, so current and previous sources must match
+    /// `dst`'s pixel grid).
+    scaled_src: Option<LayerTarget>,
     /// Identity and write counter of `src` on the last `apply`, to verify its back image is
     /// still last frame's picture.
     last_src_id: u64,
@@ -221,6 +227,7 @@ struct LayerState {
 impl LayerState {
     fn new(gpu: &Gpu) -> LayerState {
         LayerState {
+            last_size: (0, 0),
             grids: [
                 LayerTarget::new(gpu, GRID[0] as u32, GRID[1] as u32),
                 LayerTarget::new(gpu, GRID[0] as u32, GRID[1] as u32),
@@ -229,6 +236,7 @@ impl LayerState {
             motion: LayerTarget::new(gpu, MOTION_WIDTH, MOTION_HEIGHT),
             has_motion: false,
             prev_src: None,
+            scaled_src: None,
             last_src_id: 0,
             last_src_writes: 0,
             last_time_s: f64::NAN,
@@ -262,8 +270,6 @@ impl MoshPass {
         let copy_shader = spirv("mosh_copy").ok_or(RenderError::EmptyShader)?;
         let grid_shader = spirv("mosh_grid").ok_or(RenderError::EmptyShader)?;
         Ok(MoshPass {
-            width,
-            height,
             copy: Pipeline::fullscreen(gpu, copy_shader, COPY_UNIFORM_BYTES, 1)?
                 .with_name("mosh copy"),
             grid: Pipeline::fullscreen(gpu, grid_shader, GRID_UNIFORM_BYTES, 1)?
@@ -298,15 +304,10 @@ impl MoshPass {
         if self.layers.len() <= layer {
             self.layers.resize_with(layer + 1, || None);
         }
-        let (width, height) = (self.width, self.height);
+        let (width, height) = (dst.width(), dst.height());
         if self.layers[layer].is_none() {
             self.layers[layer] = Some(LayerState::new(rec.gpu()));
         }
-        debug_assert_eq!(
-            (dst.width(), dst.height()),
-            (width, height),
-            "mosh output must be at the internal size"
-        );
 
         // Fields are borrowed one by one: the pipelines are immutable and the layer state is
         // mutable, and the recorder needs `&mut` for the duration.
@@ -315,7 +316,17 @@ impl MoshPass {
         let state = self.layers[layer]
             .as_mut()
             .expect("layer state just created");
+        if state.last_size != (width, height) {
+            state.last_size = (width, height);
+            state.prev_src = None;
+            state.scaled_src = None;
+            state.valid = false;
+            state.has_motion = false;
+            state.skipres_frames = 0;
+            state.mv_scale = 1.0;
+        }
         let res = [width as f32, height as f32];
+        let size_mismatch = (src.width(), src.height()) != (width, height);
         let iframe = iframe_due(state.valid, state.last_time_s, frame);
         let copy_uniform = copy_uniform(res);
         let grid_uniform = motion_uniform(GRID);
@@ -366,27 +377,45 @@ impl MoshPass {
             let feedback_uniform =
                 feedback_uniform(res, amount, state.mv_scale, GRID, skipres);
             let flow = extra_flow.unwrap_or(no_flow);
-            // When `src` is a ping-pong target written once since our last call, its back image
-            // *is* last frame's source (zero copy). When `src` was not redrawn since last call,
-            // its current image is unchanged. Single-image targets fall back to `state.prev_src`.
-            let previous = if !src.is_single()
+            // `mosh_feedback.wgsl` loads texels directly via `textureLoad`, so when `src` and
+            // `dst` dimensions differ (for example an adjustment layer at a different internal
+            // scale than its target), resample `src` onto a `dst`-sized helper first.
+            if size_mismatch {
+                let scaled = state
+                    .scaled_src
+                    .get_or_insert_with(|| LayerTarget::new_single(rec.gpu(), width, height));
+                rec.draw(copy, scaled, &copy_uniform, &[src])?;
+            }
+            let src_sample = if size_mismatch {
+                state
+                    .scaled_src
+                    .as_ref()
+                    .expect("scaled src just populated")
+            } else {
+                src
+            };
+            // When `src` is a same-size ping-pong target written once since our last call, its
+            // back image *is* last frame's picture (zero copy). Unchanged `src` reuses `src_sample`.
+            // Single-image and mismatched-size sources fall back to `state.prev_src`.
+            let previous = if !size_mismatch
+                && !src.is_single()
                 && src_id == state.last_src_id
                 && src_writes == state.last_src_writes.wrapping_add(1)
             {
                 TargetSample::Previous(src)
             } else if src_id == state.last_src_id && src_writes == state.last_src_writes {
-                TargetSample::Current(src)
+                TargetSample::Current(src_sample)
             } else if let Some(prev) = state.prev_src.as_ref() {
                 TargetSample::Current(prev)
             } else {
-                TargetSample::Current(src)
+                TargetSample::Current(src_sample)
             };
             rec.draw_samples(
                 feedback,
                 dst,
                 &feedback_uniform,
                 &[
-                    TargetSample::Current(src),
+                    TargetSample::Current(src_sample),
                     TargetSample::Current(dst),
                     previous,
                     TargetSample::Current(&state.motion),
@@ -394,13 +423,16 @@ impl MoshPass {
                 ],
             )?;
         }
-        // Only single-image sources need an explicit `prev_src` copy: ping-pong sources keep last
-        // frame's picture in their other half for free.
-        if src.is_single() {
+        // Keep `prev_src` at `dst` dimensions whenever `src` is single-image or differently sized;
+        // same-size ping-pong sources keep last frame's picture in their back half for free.
+        if src.is_single() || size_mismatch {
             let prev = state
                 .prev_src
                 .get_or_insert_with(|| LayerTarget::new_single(rec.gpu(), width, height));
             rec.draw(copy, prev, &copy_uniform, &[src])?;
+        } else {
+            state.prev_src = None;
+            state.scaled_src = None;
         }
         state.grid_front = next_grid;
         state.last_src_id = src_id;

@@ -303,15 +303,19 @@ impl FeatureExtractor {
         let warm = ((ONSET_MEAN_SECONDS * sample_rate as f32) / hop as f32).round() as usize;
         let warm = warm.clamp(4, cap);
 
-        if self.flux_count == warm {
-            self.flux_sum -= self.flux_ring[self.flux_pos];
-        } else {
+        self.flux_ring[self.flux_pos] = flux_mean;
+        self.flux_pos = (self.flux_pos + 1) % cap;
+        if self.flux_count < cap {
             self.flux_count += 1;
         }
-        self.flux_ring[self.flux_pos] = flux_mean;
-        self.flux_sum += flux_mean;
-        self.flux_pos = (self.flux_pos + 1) % warm;
-        let mean = self.flux_sum / self.flux_count as f32;
+        let window = self.flux_count.min(warm);
+        let mut sum = 0.0f32;
+        for i in 0..window {
+            let idx = (self.flux_pos + cap - 1 - i) % cap;
+            sum += self.flux_ring[idx];
+        }
+        self.flux_sum = sum;
+        let mean = sum / window as f32;
         if self.flux_count >= warm {
             (flux_mean - mean).max(0.0)
         } else {
@@ -360,5 +364,42 @@ mod tests {
     fn fft_size_stays_even() {
         assert_eq!(FeatureExtractor::new(2047).fft_size(), 2048);
         assert_eq!(FeatureExtractor::new(1).fft_size(), 64);
+    }
+
+    #[test]
+    fn onset_report_handles_shrinking_and_growing_hop() {
+        let mut fx = FeatureExtractor::new(2048);
+        let sr = 48_000;
+
+        // Warm up at hop 256 (`warm` ≈ 28) with steady flux = 1.0 -> onset settles to 0.
+        for _ in 0..32 {
+            let onset = fx.onset_report(1.0, sr, 256);
+            assert!(onset <= 1e-5, "steady flux onset at hop 256: {onset}");
+        }
+
+        // Switch to hop 1024 (`warm` shrinks to ≈ 7): mean must stay ~1.0 (zero onset), and a
+        // sudden spike must register cleanly without reading stale corrupted sums.
+        for _ in 0..6 {
+            let onset = fx.onset_report(1.0, sr, 1024);
+            assert!(
+                onset.abs() <= 1e-5,
+                "shrinking hop should keep steady mean 1.0 (onset {onset})"
+            );
+        }
+        let spike = fx.onset_report(2.0, sr, 1024);
+        assert!(spike > 0.5, "transient spike at shrunk hop: {spike}");
+
+        // Settle back to 1.0 then grow hop back to 128 (`warm` ≈ 56, capped cleanly).
+        for _ in 0..10 {
+            let _ = fx.onset_report(1.0, sr, 1024);
+        }
+        for _ in 0..64 {
+            let _ = fx.onset_report(1.0, sr, 128);
+        }
+        let settled = fx.onset_report(1.0, sr, 128);
+        assert!(
+            settled.abs() <= 1e-5,
+            "growing hop should reconverge to zero onset: {settled}"
+        );
     }
 }

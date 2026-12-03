@@ -388,3 +388,61 @@ fn scene_gpu_times_at_960x540() {
     );
     assert_no_validation(&gpu);
 }
+
+/// Slider #4 (`p[3]`) in `0.0..=1.0` must move both Classic scenes (across variants 0, 1, 2) and
+/// Style Pack scenes (`y2k-chrome`, `sigil_thorn`, `hyper_poincare`).
+#[test]
+fn p3_midrange_moves_classic_and_style_scenes() {
+    let gpu = gpu();
+    let mut scenes = Scenes::new(&gpu).expect("scenes");
+    let frame = frame_at(1);
+    let targets = [
+        LayerTarget::new(&gpu, W, H),
+        LayerTarget::new(&gpu, W, H),
+        LayerTarget::new(&gpu, W, H),
+    ];
+
+    let render_p3 = |scenes: &mut Scenes, id: &str, p3: f32, target: &LayerTarget| -> Vec<u8> {
+        let mut params = ClipParams::default();
+        params.p[0] = 0.8;
+        params.p[1] = 0.6;
+        params.p[2] = 0.35;
+        params.p[3] = p3;
+        params.p[4] = 0.5;
+        params.p[5] = 0.5;
+        params.p[6] = 0.5;
+        params.p[7] = 0.5;
+        draw(scenes, &gpu, target, id, &frame, &params, 2.5);
+        gpu.read_back(target)
+    };
+
+    for id in ["tunnel", "loom", "spectrum", "numogram"] {
+        let p0 = render_p3(&mut scenes, id, 0.0, &targets[0]);
+        let p5 = render_p3(&mut scenes, id, 0.5, &targets[1]);
+        let p10 = render_p3(&mut scenes, id, 1.0, &targets[2]);
+        assert!(
+            differing_pixels(&p0, &p5, 2) > 50,
+            "{id}: p[3]=0.5 must differ from p[3]=0.0"
+        );
+        assert!(
+            differing_pixels(&p5, &p10, 2) > 50,
+            "{id}: p[3]=1.0 must reach variant 2 and differ from p[3]=0.5"
+        );
+    }
+
+    for id in ["y2k-chrome", "sigil_thorn", "hyper_poincare"] {
+        let p0 = render_p3(&mut scenes, id, 0.0, &targets[0]);
+        let p25 = render_p3(&mut scenes, id, 0.25, &targets[1]);
+        let p50 = render_p3(&mut scenes, id, 0.5, &targets[2]);
+        assert!(
+            differing_pixels(&p0, &p25, 1) > 20,
+            "{id}: p[3]=0.25 must continuously differ from p[3]=0.0"
+        );
+        assert!(
+            differing_pixels(&p25, &p50, 1) > 20,
+            "{id}: p[3]=0.5 must continuously differ from p[3]=0.25"
+        );
+    }
+
+    assert_no_validation(&gpu);
+}

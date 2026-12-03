@@ -110,6 +110,25 @@ struct HapTexture {
     display: (u32, u32),
 }
 
+struct OverlaySlot {
+    texture: LayerTexture,
+    /// True once at least one frame for the current clip has been uploaded; cleared on
+    /// `clear_layer` or when a clip changes without receiving a new frame (`clear_if_stale`).
+    active: bool,
+    /// Set by `set_frame`/`set_hap_frame` and consumed by `clear_if_stale` / `draw_transformed`.
+    fresh: bool,
+}
+
+impl OverlaySlot {
+    fn new(texture: LayerTexture) -> Self {
+        Self {
+            texture,
+            active: true,
+            fresh: true,
+        }
+    }
+}
+
 pub struct OverlayLayer {
     /// One cover pass for every BGRA layer: it only holds the pipeline, which is per-draw state,
     /// not per-layer state.
@@ -118,8 +137,8 @@ pub struct OverlayLayer {
     /// leaves BGRA overlays working on a device without `textureCompressionBC`; a HAP frame then
     /// returns an error instead of drawing.
     hap: Option<HapCoverPass>,
-    /// One texture set per layer index, created by that layer's first frame.
-    layers: Vec<Option<LayerTexture>>,
+    /// One texture slot per layer index, created by that layer's first frame.
+    layers: Vec<Option<OverlaySlot>>,
 }
 
 impl OverlayLayer {
@@ -136,6 +155,27 @@ impl OverlayLayer {
     /// True when this device can draw HAP overlays (block-compressed textures).
     pub fn hap_supported(&self) -> bool {
         self.hap.is_some()
+    }
+
+    /// Marks `layer` inactive without freeing its GPU texture allocation so subsequent draws emit
+    /// transparent black until another frame is uploaded.
+    pub fn clear_layer(&mut self, layer: usize) {
+        if let Some(Some(slot)) = self.layers.get_mut(layer) {
+            slot.active = false;
+            slot.fresh = false;
+        }
+    }
+
+    /// On clip entry inside `Visuals::draw_layer`: keeps the slot active if a new frame was just
+    /// uploaded for the incoming clip, otherwise deactivates the stale frame from the old clip.
+    pub(crate) fn clear_if_stale(&mut self, layer: usize) {
+        if let Some(Some(slot)) = self.layers.get_mut(layer) {
+            if slot.fresh {
+                slot.fresh = false;
+            } else {
+                slot.active = false;
+            }
+        }
     }
 
     /// Hand over this frame's video picture for `layer` (BGRA8, `width * height * 4` bytes,
@@ -160,13 +200,27 @@ impl OverlayLayer {
         if self.layers.len() <= layer {
             self.layers.resize_with(layer + 1, || None);
         }
-        if !matches!(self.layers[layer], Some(LayerTexture::Bgra(_))) {
-            self.layers[layer] = Some(LayerTexture::Bgra(Box::new(VideoTexture::new(gpu, width, height)?)));
+        if !matches!(
+            self.layers[layer],
+            Some(OverlaySlot {
+                texture: LayerTexture::Bgra(_),
+                ..
+            })
+        ) {
+            self.layers[layer] = Some(OverlaySlot::new(LayerTexture::Bgra(Box::new(
+                VideoTexture::new(gpu, width, height)?,
+            ))));
         }
-        let Some(LayerTexture::Bgra(video)) = self.layers[layer].as_mut() else {
+        let Some(slot) = self.layers[layer].as_mut() else {
             unreachable!("the texture was created just above");
         };
-        video.upload(gpu, width, height, bgra)
+        let LayerTexture::Bgra(video) = &mut slot.texture else {
+            unreachable!("the texture was created as Bgra just above");
+        };
+        video.upload(gpu, width, height, bgra)?;
+        slot.active = true;
+        slot.fresh = true;
+        Ok(())
     }
 
     /// Hand over this frame's HAP picture for `layer`: `data` is the colour plane's BCn block
@@ -208,7 +262,7 @@ impl OverlayLayer {
         if self.layers.len() <= layer {
             self.layers.resize_with(layer + 1, || None);
         }
-        let same = match self.layers[layer].as_ref() {
+        let same = match self.layers[layer].as_ref().map(|s| &s.texture) {
             Some(LayerTexture::Hap(hap)) => {
                 hap.display == (width, height)
                     && hap.color.plane_format() == Some(format)
@@ -222,14 +276,17 @@ impl OverlayLayer {
                 Some(_) => Some(VideoTexture::new_plane(gpu, BlockFormat::Bc4, width, height)?),
                 None => None,
             };
-            self.layers[layer] = Some(LayerTexture::Hap(Box::new(HapTexture {
+            self.layers[layer] = Some(OverlaySlot::new(LayerTexture::Hap(Box::new(HapTexture {
                 color,
                 alpha: alpha_texture,
                 display: (width, height),
-            })));
+            }))));
         }
-        let Some(LayerTexture::Hap(hap)) = self.layers[layer].as_mut() else {
+        let Some(slot) = self.layers[layer].as_mut() else {
             unreachable!("the textures were created just above");
+        };
+        let LayerTexture::Hap(hap) = &mut slot.texture else {
+            unreachable!("the textures were created as Hap just above");
         };
         hap.color.upload_plane(gpu, format, width, height, data)?;
         match (alpha, hap.alpha.as_mut()) {
@@ -239,6 +296,8 @@ impl OverlayLayer {
             (None, None) => {}
             _ => unreachable!("`same` checked that the alpha plane's presence matches"),
         }
+        slot.active = true;
+        slot.fresh = true;
         Ok(())
     }
 
@@ -273,11 +332,20 @@ impl OverlayLayer {
         dst: &LayerTarget,
         xform: OverlayTransform,
     ) -> Result<(), RenderError> {
-        match self.layers.get_mut(layer).and_then(Option::as_mut) {
-            Some(LayerTexture::Bgra(video)) => {
+        let Some(slot) = self
+            .layers
+            .get_mut(layer)
+            .and_then(Option::as_mut)
+            .filter(|slot| slot.active)
+        else {
+            return rec.clear(dst);
+        };
+        slot.fresh = false;
+        match &mut slot.texture {
+            LayerTexture::Bgra(video) => {
                 self.cover.record_transformed(rec, video.as_mut(), dst, xform)
             }
-            Some(LayerTexture::Hap(hap)) => {
+            LayerTexture::Hap(hap) => {
                 let Some(pass) = self.hap.as_mut() else {
                     return Err(RenderError::MissingFeature("textureCompressionBC"));
                 };
@@ -290,7 +358,6 @@ impl OverlayLayer {
                     xform,
                 )
             }
-            None => rec.clear(dst),
         }
     }
 }

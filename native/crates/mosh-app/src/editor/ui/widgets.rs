@@ -7,15 +7,184 @@ use mosh_core::LayerKind;
 
 use crate::editor::theme;
 
-/// A tiny grey heading over a control group.
+/// A clear section heading over a control group (WCAG AA readable).
 pub fn caption(painter: &egui::Painter, pos: Pos2, text: &str) {
     painter.text(
         pos,
         Align2::LEFT_TOP,
         text,
-        egui::FontId::proportional(9.5),
-        theme::FAINT,
+        egui::FontId::proportional(11.5),
+        theme::DIM,
     );
+}
+
+/// All 15 effect kinds in display order (9 core effects + 6 audio/time-reactive FX).
+pub const ALL_EFFECTS: &[mosh_core::EffectKind] = &[
+    mosh_core::EffectKind::Mosh,
+    mosh_core::EffectKind::Echo,
+    mosh_core::EffectKind::Mirror,
+    mosh_core::EffectKind::Fold,
+    mosh_core::EffectKind::Streak,
+    mosh_core::EffectKind::Crush,
+    mosh_core::EffectKind::Zoom,
+    mosh_core::EffectKind::Spin,
+    mosh_core::EffectKind::Negative,
+    mosh_core::EffectKind::RgbSplit,
+    mosh_core::EffectKind::Bloom,
+    mosh_core::EffectKind::HueGrade,
+    mosh_core::EffectKind::Strobe,
+    mosh_core::EffectKind::Vhs,
+    mosh_core::EffectKind::Ripple,
+];
+
+/// Concise chip label for an effect device (pure ASCII for bundled editor fonts).
+pub fn fx_short_label(kind: mosh_core::EffectKind) -> &'static str {
+    match kind {
+        mosh_core::EffectKind::Mosh => "Mosh",
+        mosh_core::EffectKind::Echo => "Echo",
+        mosh_core::EffectKind::Mirror => "Mirror",
+        mosh_core::EffectKind::Fold => "Fold",
+        mosh_core::EffectKind::Streak => "Streak",
+        mosh_core::EffectKind::Crush => "Crush",
+        mosh_core::EffectKind::Zoom => "Zoom",
+        mosh_core::EffectKind::Spin => "Spin",
+        mosh_core::EffectKind::Negative => "Negative",
+        mosh_core::EffectKind::RgbSplit => "RGB",
+        mosh_core::EffectKind::Bloom => "Bloom",
+        mosh_core::EffectKind::HueGrade => "Hue",
+        mosh_core::EffectKind::Strobe => "Strobe",
+        mosh_core::EffectKind::Vhs => "VHS",
+        mosh_core::EffectKind::Ripple => "Ripple",
+    }
+}
+
+/// Accurate one-line description matching the shader implementation for each effect device.
+pub fn fx_description(kind: mosh_core::EffectKind) -> &'static str {
+    match kind {
+        mosh_core::EffectKind::Mosh => "P-frame block motion smear with end-of-bar bloom freeze",
+        mosh_core::EffectKind::Echo => "Temporal feedback trail from previous frames",
+        mosh_core::EffectKind::Mirror => "Symmetry reflection: horizontal, 4-way quad, or 2x2 tile",
+        mosh_core::EffectKind::Fold => "Radial kaleidoscope folding across 2 to 12 wedges",
+        mosh_core::EffectKind::Streak => "Bright-pixel band smear across quantized strips",
+        mosh_core::EffectKind::Crush => "Pixel mosaic blocks and smooth colour posterization",
+        mosh_core::EffectKind::Zoom => "Beat-reactive radial zoom in or out around centre",
+        mosh_core::EffectKind::Spin => "Continuous time-animated rotation around centre",
+        mosh_core::EffectKind::Negative => {
+            "Smooth colour inversion with optional crimson solarize tint"
+        }
+        mosh_core::EffectKind::RgbSplit => "Onset-boosted chromatic aberration channel separation",
+        mosh_core::EffectKind::Bloom => "Thresholded multi-tap soft glow around bright highlights",
+        mosh_core::EffectKind::HueGrade => {
+            "Full 360-degree hue rotation with vivid saturation and contrast"
+        }
+        mosh_core::EffectKind::Strobe => "Beat-synced flash-safe shutter gate (max 2.5 Hz)",
+        mosh_core::EffectKind::Vhs => {
+            "CRT scanlines, bass-reactive tracking jitter, and analog grain"
+        }
+        mosh_core::EffectKind::Ripple => "Audio-pulsed liquid sine-wave distortion",
+    }
+}
+
+/// Human-readable secondary parameter label, tooltip, and default value for each effect device.
+pub fn fx_param_meta(kind: mosh_core::EffectKind) -> (&'static str, &'static str, f32) {
+    match kind {
+        mosh_core::EffectKind::Mosh => (
+            "Bloom",
+            "Freeze and stretch motion vectors at the end of each bar (0 = off)",
+            0.0,
+        ),
+        mosh_core::EffectKind::Echo => (
+            "Trail Length",
+            "How long echo trails linger before fading out",
+            0.5,
+        ),
+        mosh_core::EffectKind::Mirror => (
+            "Mode",
+            "Symmetry mode: horizontal (<33%), 4-way quad (33-66%), or 2x2 tile (>66%)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Fold => (
+            "Wedges",
+            "Number of kaleidoscope wedges (2 to 12)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Streak => (
+            "Bands",
+            "Number of bright-pixel smear bands across the frame (3 to 16)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Crush => (
+            "Block Size",
+            "Pixel mosaic block size from fine to chunky",
+            0.5,
+        ),
+        mosh_core::EffectKind::Zoom => (
+            "Zoom Dir",
+            "Radial zoom direction and beat pulse (<50% in, 50% beat pulse, >50% out)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Spin => (
+            "Spin Speed",
+            "Rotation direction and speed (<35% CCW, 35% hold, >35% CW)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Negative => (
+            "Invert / Tint",
+            "Blend from pure colour invert (0%) to crimson solarized negative (100%)",
+            0.0,
+        ),
+        mosh_core::EffectKind::RgbSplit => (
+            "Angle / Spread",
+            "Split direction angle (0-55%) to radial lens dispersion (55-100%)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Bloom => (
+            "Threshold",
+            "Luminance threshold above which bright pixels glow",
+            0.5,
+        ),
+        mosh_core::EffectKind::HueGrade => (
+            "Hue Shift",
+            "Full 0 to 360 degree hue rotation around the colour wheel",
+            0.5,
+        ),
+        mosh_core::EffectKind::Strobe => (
+            "Subdivision",
+            "Beat subdivision from 1/bar to flash-safe fast gate (capped at 2.5 Hz)",
+            0.5,
+        ),
+        mosh_core::EffectKind::Vhs => (
+            "Scanlines",
+            "CRT scanline density, tracking wear, and analog noise",
+            0.5,
+        ),
+        mosh_core::EffectKind::Ripple => (
+            "Frequency",
+            "Liquid ripple wave frequency from wide swell to tight ripples",
+            0.5,
+        ),
+    }
+}
+
+/// Human-readable display name for an effect device (never raw Rust `Debug` formatting).
+pub fn fx_name(kind: mosh_core::EffectKind) -> &'static str {
+    match kind {
+        mosh_core::EffectKind::Mosh => "Datamosh",
+        mosh_core::EffectKind::Echo => "Echo Trails",
+        mosh_core::EffectKind::Mirror => "Mirror",
+        mosh_core::EffectKind::Fold => "Kaleidoscope",
+        mosh_core::EffectKind::Streak => "Streak",
+        mosh_core::EffectKind::Crush => "Bit Crush",
+        mosh_core::EffectKind::Zoom => "Zoom Pulse",
+        mosh_core::EffectKind::Spin => "Spin",
+        mosh_core::EffectKind::Negative => "Negative",
+        mosh_core::EffectKind::RgbSplit => "RGB Split",
+        mosh_core::EffectKind::Bloom => "Bloom",
+        mosh_core::EffectKind::HueGrade => "Hue Grade",
+        mosh_core::EffectKind::Strobe => "Strobe",
+        mosh_core::EffectKind::Vhs => "VHS CRT",
+        mosh_core::EffectKind::Ripple => "Ripple",
+    }
 }
 
 /// One line of text in `rect`. Text that is too long for it ends in an ellipsis instead of

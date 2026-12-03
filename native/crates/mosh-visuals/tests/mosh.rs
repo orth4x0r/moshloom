@@ -1541,4 +1541,288 @@ fn visuals_triggers_freeze_bloom_on_melt_and_bar_end_bloom() {
     assert_no_validation_messages(&gpu);
 }
 
+#[test]
+fn mosh_supports_arbitrary_internal_scales_and_mismatched_src_dst() {
+    const QUADRANT_WGSL: &str = r#"
+struct Q {
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> q: Q;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy / q.params.xy;
+    let ripple = 0.8 + 0.2 * step(0.5, fract((uv.x + q.params.z) * 16.0));
+    var col = vec3<f32>(0.0);
+    if (uv.y < 0.5) {
+        col = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), uv.x >= 0.5);
+    } else {
+        col = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 1.0, 0.0), uv.x >= 0.5);
+    }
+    return vec4<f32>(col * ripple, 1.0);
+}
+"#;
+    let gpu = gpu();
+    // Created at 0.5x stage resolution (160x90) while targets vary across 0.35x, 0.75x, 1.0x.
+    let mut mosh = MoshPass::new(&gpu, 160, 90).expect("mosh pass");
+    let spv = compile_wgsl(QUADRANT_WGSL).expect("quadrant shader");
+    let quad_pipe = Pipeline::fullscreen(&gpu, &spv, 16, 0)
+        .expect("quadrant pipeline");
+
+    let run_pair = |mosh: &mut MoshPass,
+                    layer: usize,
+                    src_size: (u32, u32),
+                    dst_size: (u32, u32)| {
+        let src = LayerTarget::new(&gpu, src_size.0, src_size.1);
+        let dst = LayerTarget::new(&gpu, dst_size.0, dst_size.1);
+        for step in 0..3u32 {
+            let frame = AnalysisFrame {
+                time_s: step as f64 / 60.0,
+                playing: true,
+                ..Default::default()
+            };
+            let u = [
+                src_size.0 as f32,
+                src_size.1 as f32,
+                step as f32 * 0.02,
+                0.0,
+            ];
+            let mut rec = FrameRecorder::new(&gpu);
+            rec.draw(&quad_pipe, &src, &bytemuck_bytes_vec4(&u), &[])
+                .expect("draw quadrant");
+            assert!(
+                mosh.apply(&mut rec, layer, &src, &dst, 0.85, &frame, None)
+                    .expect("mosh apply")
+            );
+            gpu.wait_frame(rec.submit());
+        }
+        let px = gpu.read_back(&dst);
+        let sample = |fx: f32, fy: f32| -> [u8; 4] {
+            let x = ((dst_size.0 as f32 * fx) as usize).min(dst_size.0 as usize - 1);
+            let y = ((dst_size.1 as f32 * fy) as usize).min(dst_size.1 as usize - 1);
+            let idx = (y * dst_size.0 as usize + x) * 4;
+            [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]]
+        };
+        let tl = sample(0.25, 0.25);
+        let tr = sample(0.75, 0.25);
+        let bl = sample(0.25, 0.75);
+        let br = sample(0.75, 0.75);
+        assert!(tl[0] > 180 && tl[1] < 60 && tl[2] < 60, "TL red: {tl:?}");
+        assert!(tr[1] > 180 && tr[0] < 60 && tr[2] < 60, "TR green: {tr:?}");
+        assert!(bl[2] > 180 && bl[0] < 60 && bl[1] < 60, "BL blue: {bl:?}");
+        assert!(
+            br[0] > 180 && br[1] > 180 && br[2] < 60,
+            "BR yellow (must not crop or black out): {br:?}"
+        );
+    };
+
+    // Matching sizes across 0.35x, 0.75x, 1.0x.
+    run_pair(&mut mosh, 0, (112, 64), (112, 64));
+    run_pair(&mut mosh, 1, (240, 135), (240, 135));
+    run_pair(&mut mosh, 2, (320, 180), (320, 180));
+
+    // Mismatched 1.0x -> 0.5x and 0.5x -> 1.0x.
+    run_pair(&mut mosh, 3, (320, 180), (160, 90));
+    run_pair(&mut mosh, 4, (160, 90), (320, 180));
+
+    // Runtime target resize on the same layer resets cleanly and renders all quadrants.
+    run_pair(&mut mosh, 3, (240, 135), (240, 135));
+    assert_no_validation_messages(&gpu);
+}
+
+fn bytemuck_bytes_vec4(v: &[f32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, f) in v.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn solid_bgra(w: u32, h: u32, bgra: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        out.extend_from_slice(&bgra);
+    }
+    out
+}
+
+fn center_pixel(pixels: &[u8], w: u32, h: u32) -> [u8; 4] {
+    let idx = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+    [
+        pixels[idx],
+        pixels[idx + 1],
+        pixels[idx + 2],
+        pixels[idx + 3],
+    ]
+}
+
+#[test]
+fn clip_change_clears_echo_history_and_preserves_crossfade_from() {
+    let gpu = gpu();
+    let (w, h) = (160u32, 90u32);
+    let mut visuals = Visuals::new(&gpu, w, h).expect("visuals");
+    let mut slot = LayerSlot::new(&gpu, 0, w, h);
+
+    let overlay_state = |clip: u32, transition: Option<ActiveTransition>| LayerState {
+        layer: 0,
+        clip: Some(clip),
+        visualizer: Some("overlay".to_string()),
+        params: ClipParams::default(),
+        effects: vec![EffectSlot {
+            kind: EffectKind::Echo,
+            amount: 0.95,
+            param: 0.95,
+        }],
+        transition,
+        blend: BlendMode::Normal,
+        opacity: 1.0,
+        seed: 1,
+    };
+
+    let draw_clip = |visuals: &mut Visuals,
+                     slot: &mut LayerSlot,
+                     clip: u32,
+                     bgra: [u8; 4],
+                     transition: Option<ActiveTransition>,
+                     step: u32| {
+        let pixels = solid_bgra(w, h, bgra);
+        visuals
+            .overlay
+            .set_frame(&gpu, 0, w, h, &pixels)
+            .expect("upload overlay frame");
+        let frame = AnalysisFrame {
+            time_s: step as f64 / 60.0,
+            playing: true,
+            ..Default::default()
+        };
+        let mut rec = FrameRecorder::new(&gpu);
+        visuals
+            .draw_layer(
+                &mut rec,
+                slot,
+                &overlay_state(clip, transition),
+                &frame,
+                step as f32 / 60.0,
+            )
+            .expect("draw layer");
+        gpu.wait_frame(rec.submit());
+        center_pixel(&gpu.read_back(slot.output()), w, h)
+    };
+
+    // Clip 1: red with Echo populates slot.post[1].
+    let c1 = draw_clip(&mut visuals, &mut slot, 1, [0, 0, 255, 255], None, 0);
+    assert!(c1[0] > 200, "Clip 1 must be red: {c1:?}");
+
+    // Clip 2: black Cut with Echo — Echo history must have cleared (no red tail).
+    let c2 = draw_clip(&mut visuals, &mut slot, 2, [0, 0, 0, 255], None, 1);
+    assert!(
+        c2[0] < 20,
+        "Cut clip change must clear stale Echo history in post[1]: {c2:?}"
+    );
+
+    // Clip 3: green with Echo populates slot.post[1] again.
+    let c3 = draw_clip(&mut visuals, &mut slot, 3, [0, 255, 0, 255], None, 2);
+    assert!(c3[1] > 200, "Clip 3 must be green: {c3:?}");
+
+    // Clip 4: Crossfade from Clip 3 into black — transitions.begin must snapshot Clip 3's
+    // effected frame BEFORE clearing Echo history.
+    let c4 = draw_clip(
+        &mut visuals,
+        &mut slot,
+        4,
+        [0, 0, 0, 255],
+        Some(ActiveTransition {
+            kind: TransitionKind::Crossfade,
+            progress: 0.5,
+            from: Some(3),
+        }),
+        3,
+    );
+    assert!(
+        c4[1] > 80,
+        "Crossfade must preserve outgoing clip's effected `from` picture: {c4:?}"
+    );
+    assert_no_validation_messages(&gpu);
+}
+
+#[test]
+fn overlay_clear_layer_and_missing_clip_frame_draw_transparent_black() {
+    let gpu = gpu();
+    let (w, h) = (160u32, 90u32);
+    let mut visuals = Visuals::new(&gpu, w, h).expect("visuals");
+    let mut slot = LayerSlot::new(&gpu, 0, w, h);
+
+    let make_state = |clip: Option<u32>, vis: Option<&str>| LayerState {
+        layer: 0,
+        clip,
+        visualizer: vis.map(str::to_string),
+        params: ClipParams::default(),
+        effects: Vec::new(),
+        transition: None,
+        blend: BlendMode::Normal,
+        opacity: 1.0,
+        seed: 1,
+    };
+
+    let step_draw = |visuals: &mut Visuals, slot: &mut LayerSlot, state: &LayerState, step: u32| {
+        let frame = AnalysisFrame {
+            time_s: step as f64 / 60.0,
+            playing: true,
+            ..Default::default()
+        };
+        let mut rec = FrameRecorder::new(&gpu);
+        visuals
+            .draw_layer(&mut rec, slot, state, &frame, step as f32 / 60.0)
+            .expect("draw layer");
+        gpu.wait_frame(rec.submit());
+        center_pixel(&gpu.read_back(slot.output()), w, h)
+    };
+
+    // Clip 1 uploads a blue frame and draws blue.
+    visuals
+        .overlay
+        .set_frame(&gpu, 0, w, h, &solid_bgra(w, h, [255, 0, 0, 255]))
+        .expect("upload blue");
+    let c1 = step_draw(&mut visuals, &mut slot, &make_state(Some(1), Some("overlay")), 0);
+    assert!(c1[2] > 200 && c1[3] > 200, "Clip 1 blue: {c1:?}");
+
+    // Same clip with no new upload still holds Clip 1's texture (24 fps on 60 Hz stage).
+    let held = step_draw(&mut visuals, &mut slot, &make_state(Some(1), Some("overlay")), 1);
+    assert!(held[2] > 200 && held[3] > 200, "held Clip 1 blue: {held:?}");
+
+    // Clip 2 enters with NO upload (missing/unloaded video): must emit transparent black.
+    let c2 = step_draw(&mut visuals, &mut slot, &make_state(Some(2), Some("overlay")), 2);
+    assert_eq!(c2, [0, 0, 0, 0], "stale Clip 1 frame must not leak into Clip 2");
+
+    // Upload green for Clip 2, verify it shows, then stop/clear to None, then start Clip 3 empty.
+    visuals
+        .overlay
+        .set_frame(&gpu, 0, w, h, &solid_bgra(w, h, [0, 255, 0, 255]))
+        .expect("upload green");
+    let c2_lit = step_draw(&mut visuals, &mut slot, &make_state(Some(2), Some("overlay")), 3);
+    assert!(c2_lit[1] > 200, "Clip 2 green: {c2_lit:?}");
+    let _empty = step_draw(&mut visuals, &mut slot, &make_state(None, None), 4);
+    let c3 = step_draw(&mut visuals, &mut slot, &make_state(Some(3), Some("overlay")), 5);
+    assert_eq!(c3, [0, 0, 0, 0], "clearing empty layer prevents reuse on Clip 3");
+
+    // Direct `clear_layer` on `OverlayLayer::draw`.
+    visuals
+        .overlay
+        .set_frame(&gpu, 0, w, h, &solid_bgra(w, h, [0, 0, 255, 255]))
+        .expect("upload red");
+    visuals.overlay.clear_layer(0);
+    let mut rec = FrameRecorder::new(&gpu);
+    visuals
+        .overlay
+        .draw(&mut rec, 0, &slot.scene)
+        .expect("draw cleared overlay");
+    gpu.wait_frame(rec.submit());
+    assert_eq!(
+        center_pixel(&gpu.read_back(&slot.scene), w, h),
+        [0, 0, 0, 0]
+    );
+    assert_no_validation_messages(&gpu);
+}
+
 

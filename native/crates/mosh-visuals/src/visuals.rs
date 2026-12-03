@@ -124,7 +124,11 @@ impl Visuals {
         slot.last_output_stage = slot.output_stage;
         slot.output_stage = Stage::Scene;
         let Some(visualizer) = state.visualizer.as_deref() else {
-            slot.last_clip = None;
+            if slot.last_clip.take().is_some() {
+                self.mosh.invalidate(slot.layer);
+                self.overlay.clear_layer(slot.layer);
+                rec.clear(&slot.post[1])?;
+            }
             return Ok(());
         };
 
@@ -163,6 +167,10 @@ impl Visuals {
                 let from = slot.target(slot.last_output_stage);
                 self.transitions.begin(rec, slot.layer, from)?;
             }
+            // Clear Echo history and stale overlay textures on clip entry (after copying `from`
+            // so Crossfade/Melt/Strobe still sees the previous clip's effected tail).
+            rec.clear(&slot.post[1])?;
+            self.overlay.clear_if_stale(slot.layer);
         }
         slot.last_clip = state.clip;
 
@@ -238,6 +246,8 @@ impl Visuals {
             t,
         )? {
             slot.output_stage = Stage::Effects;
+        } else if slot.last_output_stage == Stage::Effects {
+            rec.clear(&slot.post[1])?;
         }
 
         if let Some(transition) = &state.transition

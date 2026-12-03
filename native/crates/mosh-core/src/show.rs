@@ -40,6 +40,12 @@ pub enum EffectKind {
     Echo,
     Negative,
     Mosh,
+    RgbSplit,
+    Bloom,
+    HueGrade,
+    Strobe,
+    Vhs,
+    Ripple,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

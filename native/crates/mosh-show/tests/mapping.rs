@@ -217,6 +217,51 @@ fn default_transition_applies_and_respects_custom_overrides() {
 }
 
 #[test]
+fn crossfade_advances_via_wall_time_when_ppq_is_paused() {
+    let a = clip(1);
+    let mut b = clip(2);
+    b.transition_in = mosh_core::Transition {
+        kind: mosh_core::TransitionKind::Crossfade,
+        beats: 2.0,
+    };
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![a, b],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::None),
+    ));
+
+    let paused_at = |time_s: f64| mosh_core::AnalysisFrame {
+        time_s,
+        ppq: 0.0,
+        tempo_bpm: 120.0,
+        playing: false,
+        source: mosh_core::TransportSource::None,
+        ..mosh_core::AnalysisFrame::default()
+    };
+
+    show.update(
+        &paused_at(0.0),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 0 }],
+    );
+    let start = show.update(
+        &paused_at(0.1),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 1 }],
+    );
+    let t0 = start.layers[0].transition.expect("crossfade should start");
+    assert_eq!(t0.kind, mosh_core::TransitionKind::Crossfade);
+    assert_eq!(t0.progress, 0.0);
+
+    // At 120 BPM, 2 beats = 1.0 second; after 0.5 s we should be halfway through the fade.
+    let mid = show.update(&paused_at(0.6), &[]);
+    let t_mid = mid.layers[0].transition.expect("crossfade halfway");
+    assert!((t_mid.progress - 0.5).abs() < 1e-4, "progress was {}", t_mid.progress);
+
+    // After another 0.5 s the fade finishes cleanly instead of stalling forever at 0%.
+    let end = show.update(&paused_at(1.1), &[]);
+    assert_eq!(end.layers[0].transition, None, "crossfade should complete via wall clock");
+}
+
+#[test]
 fn per_parameter_audio_modulation_routes_bands_and_envelopes() {
     use mosh_core::{AudioModSource, ParamMod};
 

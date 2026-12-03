@@ -926,6 +926,10 @@ pub struct AppCore {
     clock: ManualClock,
     /// Optional standalone Arrangement playhead scrub position (beats), cleared when Live drives transport.
     manual_ppq: Option<f64>,
+    manual_ppq_last_tick: Option<Instant>,
+    manual_ppq_last_beat: i64,
+    manual_ppq_last_bar: i64,
+    manual_ppq_last_phrase: i64,
     /// True while the built-in Song Player is paused (prevents stale `playing: true` stalling launches).
     song_paused: bool,
     /// Armed MIDI Learn target (`Some(template)` captures the next incoming MIDI Note/CC).
@@ -953,6 +957,8 @@ pub struct AppCore {
     /// The pad LEDs as last sent, and when the whole grid was last sent.
     leds: Option<crate::leds::PadGrid>,
     leds_sent_at: Option<Instant>,
+    /// Monotonic wall clock origin so `analysis.time_s` keeps advancing during silence/pause.
+    wall_start: Option<Instant>,
 }
 
 impl AppCore {
@@ -970,6 +976,10 @@ impl AppCore {
             controls,
             clock: ManualClock::default(),
             manual_ppq: None,
+            manual_ppq_last_tick: None,
+            manual_ppq_last_beat: 0,
+            manual_ppq_last_bar: 0,
+            manual_ppq_last_phrase: 0,
             song_paused: false,
             midi_learn_arm: None,
             blocks: Vec::new(),
@@ -987,6 +997,7 @@ impl AppCore {
             queued_bars: [0; GRID_LAYERS],
             leds: None,
             leds_sent_at: None,
+            wall_start: None,
         }
     }
 
@@ -1023,8 +1034,18 @@ impl AppCore {
     /// Scrub the standalone Arrangement playhead to `ppq` beats (useful when Ableton Live is not playing).
     pub fn scrub_ppq(&mut self, ppq: f64) {
         let clamped = ppq.max(0.0);
+        let beat = clamped.floor() as i64;
+        let bar = beat.div_euclid(4);
+        let phrase = bar.div_euclid(8);
         self.manual_ppq = Some(clamped);
+        self.manual_ppq_last_tick = None;
+        self.manual_ppq_last_beat = beat;
+        self.manual_ppq_last_bar = bar;
+        self.manual_ppq_last_phrase = phrase;
         self.clock.ppq = clamped;
+        self.clock.last_beat = beat;
+        self.clock.last_bar = bar;
+        self.clock.last_phrase = phrase;
         self.note_playhead(clamped);
     }
 
@@ -1158,8 +1179,11 @@ impl AppCore {
             if let Some(transport) = self.blocks[index].transport {
                 if source == SourceKind::Plugin && transport.playing {
                     self.manual_ppq = None;
+                    self.manual_ppq_last_tick = None;
                 }
-                self.note_playhead(transport.ppq);
+                if source == SourceKind::Plugin || self.manual_ppq.is_none() {
+                    self.note_playhead(transport.ppq);
+                }
             }
             // A stem block goes in before the master block it belongs to.
             self.stems.feed(&mut self.analyzer, index);
@@ -1175,6 +1199,14 @@ impl AppCore {
         }
 
         let mut analysis = self.analyzer.take_frame();
+        // Keep `analysis.time_s` advancing monotonically from wall time even when no audio blocks
+        // arrived (silence or paused song), so scene crossfades never stall at 0%.
+        let wall_origin = *self.wall_start.get_or_insert(now);
+        let wall_s = now.saturating_duration_since(wall_origin).as_secs_f64();
+        let prev_time_s = self.last.as_ref().map_or(0.0, |prev| prev.time_s);
+        if analysis.time_s <= prev_time_s {
+            analysis.time_s = prev_time_s.max(wall_s);
+        }
         if source == SourceKind::Song && self.song_paused {
             analysis.playing = false;
         }
@@ -1182,17 +1214,63 @@ impl AppCore {
             self.clock.apply(&mut analysis, now);
             if self.manual_ppq.is_some() {
                 self.manual_ppq = Some(analysis.ppq);
+                self.manual_ppq_last_tick = Some(now);
+                self.manual_ppq_last_beat = analysis.beat_index;
+                self.manual_ppq_last_bar = analysis.bar_index;
+                self.manual_ppq_last_phrase = analysis.bar_index.div_euclid(8);
+                self.note_playhead(analysis.ppq);
             }
-        } else if let Some(ppq) = self.manual_ppq
+        } else if let Some(mut ppq) = self.manual_ppq
             && source != SourceKind::Plugin
         {
+            let tempo_bpm = if analysis.tempo_bpm.is_finite() && analysis.tempo_bpm >= 40.0 {
+                analysis.tempo_bpm.clamp(40.0, 240.0)
+            } else {
+                120.0
+            };
+            let paused = source == SourceKind::Song && self.song_paused;
+            let dt = match self.manual_ppq_last_tick {
+                Some(prev) if !paused => {
+                    now.saturating_duration_since(prev).as_secs_f64().min(0.25)
+                }
+                _ => 0.0,
+            };
+            self.manual_ppq_last_tick = Some(now);
+            ppq += dt * (f64::from(tempo_bpm) / 60.0);
+            self.manual_ppq = Some(ppq);
+            self.clock.ppq = ppq;
+
             let beat_index = ppq.floor() as i64;
             let bar_index = beat_index.div_euclid(4);
+            let phrase_index = bar_index.div_euclid(8);
+            analysis.tempo_bpm = tempo_bpm;
             analysis.ppq = ppq;
             analysis.beat_index = beat_index;
             analysis.bar_index = bar_index;
             analysis.beat_phase = ppq.rem_euclid(1.0) as f32;
             analysis.bar_phase = (ppq.rem_euclid(4.0) / 4.0) as f32;
+            analysis
+                .events
+                .remove(EventFlags::BEAT | EventFlags::BAR | EventFlags::PHRASE);
+            if !paused {
+                analysis.playing = true;
+                if analysis.source == TransportSource::None {
+                    analysis.source = TransportSource::Tracked;
+                }
+            }
+            if beat_index > self.manual_ppq_last_beat {
+                analysis.events |= EventFlags::BEAT;
+            }
+            if bar_index > self.manual_ppq_last_bar {
+                analysis.events |= EventFlags::BAR;
+            }
+            if phrase_index > self.manual_ppq_last_phrase {
+                analysis.events |= EventFlags::PHRASE;
+            }
+            self.manual_ppq_last_beat = beat_index;
+            self.manual_ppq_last_bar = bar_index;
+            self.manual_ppq_last_phrase = phrase_index;
+            self.note_playhead(ppq);
         }
         // What the performer asked for this frame is "queued" until the show plays it.
         self.grid

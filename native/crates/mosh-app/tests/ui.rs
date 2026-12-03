@@ -466,12 +466,13 @@ fn a_click_on_a_slot_selects_it_and_its_triangle_launches_it() {
     harness.idle(&model);
 
     // Layout, from the constants the views use: browser 212 wide, Output Monitor dock 268 wide,
-    // top bar 56 tall, the grid's header 58, rows of 46, a 30 px launch button at the left of each slot.
+    // menu + top bar (theme::MENU_BAR + theme::TOP_BAR), the grid's header, rows of 46, a 30 px launch button.
+    let top_h = theme::MENU_BAR + theme::TOP_BAR;
     let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
     let column = ui::column_width(central, 4, true);
     let header_h = ui::header_height(column - 2.0);
     let slot = |layer: f32, scene: f32, dx: f32| {
-        Pos2::new(212.0 + column * layer + dx, 56.0 + header_h + 46.0 * scene + 22.0)
+        Pos2::new(212.0 + column * layer + dx, top_h + header_h + 46.0 * scene + 22.0)
     };
     let clip = model.project().session.scenes[2].cells[0].expect("a clip");
 
@@ -510,9 +511,9 @@ fn a_block_dragged_one_bar_is_one_move_on_release() {
     harness.idle(&model);
 
     // Lane 0's first block is beats 0..32 at 14 px a beat; the timeline starts after the
-    // browser (212) and the lane headers (178), under the top bar (56) and the ruler rows (44).
+    // browser (212) and the lane headers (178), under the menu+top bars and the ruler rows (44).
     let left = 212.0 + 178.0;
-    let y = 56.0 + 44.0 + 31.0;
+    let y = theme::MENU_BAR + theme::TOP_BAR + 44.0 + 35.0;
     let grab = Pos2::new(left + 14.0 * 10.0, y);
     let drop = Pos2::new(grab.x + 14.0 * 4.0, y);
 
@@ -558,8 +559,9 @@ fn a_block_dragged_one_bar_is_one_move_on_release() {
 /// on a session slot, or on an arrangement lane.
 #[test]
 fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
-    // The first row of the browser ("Tunnel"), under the filter field and the two headings.
-    let tunnel = Pos2::new(100.0, 149.0);
+    // The first row of the browser ("Tunnel"), under the menu+top bars, tabs, filter field, and group heading.
+    let top_h = theme::MENU_BAR + theme::TOP_BAR;
+    let tunnel = Pos2::new(100.0, top_h + 95.0);
     let drag = |harness: &mut Harness, model: &EditorModel, to: Pos2| -> Vec<Command> {
         let mut commands = Vec::new();
         commands.extend(harness.pointer(model, tunnel, None).commands);
@@ -582,7 +584,7 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
     let column = ui::column_width(central, 4, true);
     let header_h = ui::header_height(column - 2.0);
-    let slot = Pos2::new(212.0 + column * 2.0 + 70.0, 56.0 + header_h + 22.0);
+    let slot = Pos2::new(212.0 + column * 2.0 + 70.0, top_h + header_h + 22.0);
     let commands = drag(&mut harness, &model, slot);
     assert_eq!(
         commands,
@@ -606,7 +608,7 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     harness.idle(&model);
     let lane = Pos2::new(
         212.0 + 178.0 + 14.0 * (10.0 * 4.0 + 1.5),
-        56.0 + 44.0 + 62.0 + 31.0,
+        top_h + 44.0 + 70.0 + 35.0,
     );
     let commands = drag(&mut harness, &model, lane);
     assert_eq!(
@@ -811,7 +813,10 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
     // Launching the fourth layer's slot works where it now is: its triangle is in view.
     let column = column_width(view, 4, true);
     let header = mosh_app::editor::ui::header_height(column - 2.0);
-    let at = Pos2::new(212.0 + column * 3.0 + 14.0, 56.0 + header + 22.0);
+    let at = Pos2::new(
+        212.0 + column * 3.0 + 14.0,
+        theme::MENU_BAR + theme::TOP_BAR + header + 22.0,
+    );
     harness.pointer(&model, at, None);
     harness.pointer(&model, at, Some(true));
     let out = harness.pointer(&model, at, Some(false));
@@ -896,9 +901,9 @@ fn browser_groups_fold_away() {
     harness.idle(&model);
     let open = vertices(&harness.idle(&model));
 
-    // A click on the first group's heading ("Classic", under the filter field and the section
-    // heading) folds it: its rows are gone and the next group moves up.
-    let heading = Pos2::new(100.0, 124.0);
+    // A click on the first group's heading ("Classic", under the menu+top bars, tabs, and filter field)
+    // folds it: its rows are gone and the next group moves up.
+    let heading = Pos2::new(100.0, theme::MENU_BAR + theme::TOP_BAR + 72.0);
     harness.pointer(&model, heading, None);
     harness.pointer(&model, heading, Some(true));
     harness.pointer(&model, heading, Some(false));
@@ -1111,8 +1116,8 @@ fn tabbed_browser_fx_and_context_inspector_tabs() {
     harness.state.detail_tab = DetailTab::Clip;
     harness.idle(&model);
     harness.idle(&model);
-    // Top bar (56) + inner margin (8) + tabs (22+4) + filter (~22+4) + hint (~20) + first FX row center (~17)
-    let fx_row = Pos2::new(100.0, 154.0);
+    // Menu+top bar + inner margin (8) + tabs (22+4) + filter (~26+4) + hint (~26) + first FX row center (~17)
+    let fx_row = Pos2::new(100.0, theme::MENU_BAR + theme::TOP_BAR + 108.0);
     harness.pointer(&model, fx_row, None);
     harness.pointer(&model, fx_row, Some(true));
     let out = harness.pointer(&model, fx_row, Some(false));
@@ -1286,7 +1291,7 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 12] = [
+    let shots: [Shot; 13] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
@@ -1294,6 +1299,7 @@ fn screenshots() {
         ("session-1280-songs", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-big-preview", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-layer", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280", (1280.0, 800.0), View::Arrangement, true, true, false),
         ("arrangement-1920", (1920.0, 1080.0), View::Arrangement, true, true, false),
         ("session-800", (800.0, 600.0), View::Session, false, false, false),
@@ -1317,6 +1323,9 @@ fn screenshots() {
         }
         if name.ends_with("-master") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
+        }
+        if name.ends_with("-layer") {
+            harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Layer;
         }
         if name.ends_with("-big-preview") {
             harness.state.preview_expanded = true;
@@ -1626,5 +1635,380 @@ fn midi_learn_mode_tap_tempo_and_crossfader_ui() {
         idle_out.repaint_after
     );
 }
+
+#[test]
+fn delete_layer_button_next_to_stop_asks_for_confirmation() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.idle(&model);
+
+    // The `×` button sits immediately to the right of Stop in layer 2's header.
+    let header = harness.state.header_probe[1];
+    assert!(
+        header.planned.remove.left() > header.planned.stop.right(),
+        "delete button should be directly beside stop"
+    );
+    let del_pos = header.planned.remove.center();
+    harness.pointer(&model, del_pos, None);
+    harness.pointer(&model, del_pos, Some(true));
+    let out = harness.pointer(&model, del_pos, Some(false));
+    assert!(
+        out.commands.is_empty(),
+        "clicking delete must ask for confirmation before emitting RemoveLayer"
+    );
+    assert_eq!(harness.state.confirm_delete_layer, Some(1));
+
+    // Render the confirmation modal, then dismiss with Escape without deleting.
+    let modal_frame = harness.idle(&model);
+    assert!(!modal_frame.primitives.is_empty());
+    let esc = harness.key(&model, Key::Escape, Modifiers::NONE);
+    assert!(esc.commands.is_empty());
+    assert_eq!(harness.state.confirm_delete_layer, None);
+}
+
+#[test]
+fn modal_open_blocks_background_shortcuts_and_esc_closes_it() {
+    let mut model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+
+    // 1. Settings modal blocks Delete, 0, 1-9, and Shift+B; Escape closes it.
+    harness.state.settings_open = true;
+    harness.idle(&model);
+    for (key, mods) in [
+        (Key::Delete, Modifiers::NONE),
+        (Key::Num0, Modifiers::NONE),
+        (Key::Num1, Modifiers::NONE),
+        (Key::Num2, Modifiers::NONE),
+        (Key::Num3, Modifiers::NONE),
+        (Key::B, Modifiers::SHIFT),
+    ] {
+        let out = harness.key(&model, key, mods);
+        assert!(
+            out.commands.is_empty(),
+            "Settings modal allowed {key:?} ({mods:?}) to emit {:?}",
+            out.commands
+        );
+        assert!(
+            !harness.state.master.blackout,
+            "Settings modal allowed Shift+B to toggle blackout"
+        );
+    }
+    let esc = harness.key(&model, Key::Escape, Modifiers::NONE);
+    assert!(esc.commands.is_empty());
+    assert!(!harness.state.settings_open, "Esc must close Settings modal");
+
+    // 2. Help modal blocks Delete, 0, 1-9, and Shift+B; Escape closes it.
+    model.apply(Command::SetHelp(true)).expect("help");
+    harness.idle(&model);
+    for (key, mods) in [
+        (Key::Delete, Modifiers::NONE),
+        (Key::Num0, Modifiers::NONE),
+        (Key::Num1, Modifiers::NONE),
+        (Key::Num2, Modifiers::NONE),
+        (Key::Num3, Modifiers::NONE),
+        (Key::B, Modifiers::SHIFT),
+    ] {
+        let out = harness.key(&model, key, mods);
+        assert!(
+            out.commands.is_empty(),
+            "Help modal allowed {key:?} ({mods:?}) to emit {:?}",
+            out.commands
+        );
+        assert!(
+            !harness.state.master.blackout,
+            "Help modal allowed Shift+B to toggle blackout"
+        );
+    }
+    let esc = harness.key(&model, Key::Escape, Modifiers::NONE);
+    assert_eq!(esc.commands, vec![Command::SetHelp(false)]);
+}
+
+#[test]
+fn empty_session_slot_selection_and_ctrl_v_paste() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.idle(&model);
+
+    // Copy the currently selected clip with Ctrl+C.
+    let copy_out = harness.key(&model, Key::C, Modifiers::COMMAND);
+    assert!(copy_out.commands.is_empty());
+    let copied_name = harness
+        .state
+        .clipboard_clip
+        .as_ref()
+        .expect("Ctrl+C populates clipboard_clip")
+        .name
+        .clone();
+
+    // Compute layout coordinates for empty slot (layer=2, scene=0) and filled slot (layer=0, scene=0).
+    let top_h = theme::MENU_BAR + theme::TOP_BAR;
+    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
+    let column = ui::column_width(central, 4, true);
+    let header_h = ui::header_height(column - 2.0);
+    let slot_center = |layer: usize, scene: usize| {
+        Pos2::new(
+            212.0 + column * layer as f32 + column * 0.5,
+            top_h + header_h + 46.0 * scene as f32 + 22.0,
+        )
+    };
+
+    // Single-click empty slot (2, 0): selects empty cell, selects layer 2, and selects scene 0.
+    let empty_pos = slot_center(2, 0);
+    harness.pointer(&model, empty_pos, None);
+    harness.pointer(&model, empty_pos, Some(true));
+    let click_out = harness.pointer(&model, empty_pos, Some(false));
+    assert_eq!(harness.state.selected_empty_cell, Some((2, 0)));
+    assert_eq!(harness.state.selected_layer, 2);
+    assert_eq!(click_out.commands, vec![Command::SelectScene(0)]);
+    for cmd in click_out.commands {
+        model.apply(cmd).expect("select scene");
+    }
+    harness.idle(&model);
+
+    // Press Ctrl+V: pastes copied clip into (2, 0) and clears selected_empty_cell.
+    let paste_out = harness.key(&model, Key::V, Modifiers::COMMAND);
+    assert_eq!(paste_out.commands.len(), 1, "expected one PasteClip command: {:?}", paste_out.commands);
+    match &paste_out.commands[0] {
+        Command::PasteClip { layer, scene, clip } => {
+            assert_eq!((*layer, *scene), (2, 0));
+            assert_eq!(clip.name, copied_name);
+        }
+        other => panic!("expected PasteClip, got {other:?}"),
+    }
+    assert_eq!(harness.state.selected_empty_cell, None);
+    for cmd in paste_out.commands {
+        model.apply(cmd).expect("apply paste");
+    }
+    assert!(
+        model.project().session.scenes[0].cells[2].is_some(),
+        "empty slot (2, 0) should now contain the pasted clip"
+    );
+
+    // Clicking empty slot (2, 1) selects it, and then clicking filled slot (0, 0) clears it.
+    let empty2 = slot_center(2, 1);
+    harness.pointer(&model, empty2, None);
+    harness.pointer(&model, empty2, Some(true));
+    harness.pointer(&model, empty2, Some(false));
+    assert_eq!(harness.state.selected_empty_cell, Some((2, 1)));
+
+    let filled = slot_center(0, 0);
+    harness.pointer(&model, filled, None);
+    harness.pointer(&model, filled, Some(true));
+    harness.pointer(&model, filled, Some(false));
+    assert_eq!(
+        harness.state.selected_empty_cell, None,
+        "clicking a filled slot must clear selected_empty_cell"
+    );
+}
+
+#[test]
+fn timeline_right_click_empty_lane_space_captures_ppq_and_shows_add_menu() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Arrangement)).expect("arrangement");
+    // Ensure status.ppq differs from where we will right-click (37.5 vs 118.0).
+    model.set_status(busy_status(&model, 37.5));
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.follow = false;
+    // Lane 0 has kaleido ending at 112.0 and swarm starting at 128.0; 112..128 is empty.
+    harness.state.scroll_beats = 100.0;
+    harness.idle(&model);
+    harness.idle(&model);
+
+    let timeline_left = 212.0 + 178.0;
+    let lanes_top = theme::MENU_BAR + theme::TOP_BAR + 44.0;
+    let lane0_y = lanes_top + 35.0;
+    let empty_x = timeline_left + 14.0 * (118.0 - 100.0);
+    let empty_pos = Pos2::new(empty_x, lane0_y);
+
+    // Secondary-click empty space on lane 0 while SpanRef { lane: 0, index: 1 } is selected.
+    let open_context_menu = |harness: &mut Harness, model: &EditorModel| {
+        harness.frame(model, vec![Event::PointerMoved(empty_pos)], Modifiers::NONE);
+        harness.frame(
+            model,
+            vec![Event::PointerButton {
+                pos: empty_pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        harness.frame(
+            model,
+            vec![Event::PointerButton {
+                pos: empty_pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+    };
+    open_context_menu(&mut harness, &model);
+    let ctx_ppq = harness
+        .state
+        .timeline_ctx_ppq
+        .expect("right-clicking timeline must store timeline_ctx_ppq");
+    assert!(
+        (ctx_ppq - 118.0).abs() < 0.5,
+        "expected timeline_ctx_ppq near 118.0, got {ctx_ppq}"
+    );
+    harness.idle(&model);
+    assert!(
+        egui::Popup::is_any_open(&harness.ctx),
+        "right-clicking timeline lane must open the context menu"
+    );
+
+    // Clicking inside the open context menu must insert at bar 30 (116.0), NEVER Duplicate/Delete
+    // the unrelated selected span and NEVER insert at status.ppq (37.5).
+    let mut added_at: Option<f64> = None;
+    for dy in (24..=120).step_by(8) {
+        if !egui::Popup::is_any_open(&harness.ctx) {
+            open_context_menu(&mut harness, &model);
+            harness.idle(&model);
+        }
+        let probe = Pos2::new(empty_x + 36.0, lane0_y + dy as f32);
+        harness.pointer(&model, probe, None);
+        harness.pointer(&model, probe, Some(true));
+        let out = harness.pointer(&model, probe, Some(false));
+        for cmd in &out.commands {
+            assert!(
+                !matches!(cmd, Command::DuplicateSpan(_) | Command::RemoveSpan(_)),
+                "empty-space context menu must not show Duplicate/Delete: {cmd:?}"
+            );
+            if let Command::AddSpan {
+                lane, start_ppq, ..
+            } = cmd
+            {
+                assert_eq!(*lane, 0);
+                added_at = Some(*start_ppq);
+            }
+        }
+        if added_at.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        added_at,
+        Some(116.0),
+        "Add Clip menu should insert snapped to bar 30 (116.0), not status.ppq (37.5)"
+    );
+
+    // Clicking a block on lane 1 (spectrum at 16..64) updates selected_layer = 1 for MIDI Learn.
+    harness.state.scroll_beats = 0.0;
+    harness.state.selected_layer = 0;
+    harness.idle(&model);
+    let lane1_block = Pos2::new(timeline_left + 14.0 * 24.0, lanes_top + 70.0 + 35.0);
+    harness.pointer(&model, lane1_block, None);
+    harness.pointer(&model, lane1_block, Some(true));
+    let out = harness.pointer(&model, lane1_block, Some(false));
+    assert_eq!(harness.state.selected_layer, 1);
+    assert!(
+        out.commands
+            .contains(&Command::SelectSpan(SpanRef { lane: 1, index: 0 })),
+        "expected SelectSpan on lane 1, got {:?}",
+        out.commands
+    );
+}
+
+#[test]
+fn all_15_fx_chips_and_inspector_modes_build_cleanly() {
+    use mosh_app::editor::ui::{DetailPage, DetailTab, widgets};
+
+    let mut model = demo_project();
+    let clip = model.selected().expect("selected clip");
+    for &kind in widgets::ALL_EFFECTS {
+        if !model
+            .clip(clip)
+            .expect("clip")
+            .effects
+            .iter()
+            .any(|slot| slot.kind == kind)
+        {
+            model
+                .apply(Command::AddEffect { clip, kind })
+                .expect("add effect");
+        }
+    }
+    assert_eq!(
+        model.clip(clip).expect("clip").effects.len(),
+        15,
+        "all 15 FX slots should be present"
+    );
+
+    // Add a classic 4-param clip, a camera clip, an overlay clip, and a text clip.
+    model
+        .apply(Command::SetCell {
+            layer: 0,
+            scene: 3,
+            source: ClipSource::Visualizer("tunnel".to_string()),
+        })
+        .expect("tunnel");
+    let tunnel_id = model.selected().expect("tunnel id");
+    model
+        .apply(Command::SetCell {
+            layer: 1,
+            scene: 3,
+            source: ClipSource::Visualizer("camera".to_string()),
+        })
+        .expect("camera");
+    let camera_id = model.selected().expect("camera id");
+    model
+        .apply(Command::SetCell {
+            layer: 1,
+            scene: 4,
+            source: ClipSource::Visualizer("overlay".to_string()),
+        })
+        .expect("overlay");
+    let overlay_id = model.selected().expect("overlay id");
+
+    for size in [(800.0, 600.0), (833.0, 827.0), (1280.0, 800.0)] {
+        let mut harness = Harness::new(size);
+        harness.state.custom_shaders = vec!["pulse_ring".to_string()];
+        let screen = Rect::from_min_size(Pos2::ZERO, harness.size).expand(0.5);
+
+        for target_clip in [clip, tunnel_id, camera_id, overlay_id] {
+            model
+                .apply(Command::SelectClip(Some(target_clip)))
+                .expect("select clip");
+            for tab in [DetailTab::Clip, DetailTab::Layer, DetailTab::Master] {
+                harness.state.detail_tab = tab;
+                for page in [DetailPage::Parameters, DetailPage::Effects] {
+                    harness.state.detail_page = page;
+                    for reactive in [false, true] {
+                        harness.state.show_reactive_ranges = reactive;
+                        let out = harness.idle(&model);
+                        assert!(
+                            out.commands.is_empty(),
+                            "{size:?} {tab:?} {page:?} reactive={reactive}: {:?}",
+                            out.commands
+                        );
+                        assert!(!out.primitives.is_empty());
+                        for primitive in &out.primitives {
+                            assert!(
+                                screen.contains_rect(primitive.clip_rect.intersect(screen)),
+                                "{size:?} {tab:?}: clip {:?}",
+                                primitive.clip_rect
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        harness.state.midi_learn_mode = true;
+        for tab in [DetailTab::Clip, DetailTab::Layer, DetailTab::Master] {
+            harness.state.detail_tab = tab;
+            let out = harness.idle(&model);
+            assert!(out.commands.is_empty());
+            assert!(!out.primitives.is_empty());
+        }
+    }
+}
+
 
 

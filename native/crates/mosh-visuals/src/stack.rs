@@ -89,29 +89,47 @@ enum Base {
     /// The composite of the layers below the current adjustment (also where an adjustment's
     /// result is blended over it).
     Below,
-    /// The adjustment clip's mosh output.
-    Mosh,
-    /// The adjustment clip's effects output.
-    Effected,
+    /// An adjustment clip's mosh output, indexed by the adjustment layer's position.
+    Mosh(usize),
+    /// An adjustment clip's effects output, indexed by the adjustment layer's position.
+    Effected(usize),
+}
+
+/// Per-adjustment GPU targets indexed by layer slot so multiple Adjustment layers with Mosh or
+/// Echo never share or overwrite each other's feedback history.
+struct AdjTargets {
+    /// The adjustment clip's mosh output (ping-pong pair for feedback history).
+    mosh_out: Option<LayerTarget>,
+    /// The adjustment clip's effects output (ping-pong pair for Echo history).
+    effected: Option<LayerTarget>,
+    /// True after a clip change or effects bypass so Echo starts from a cleared history buffer.
+    clear_effected: bool,
+}
+
+impl AdjTargets {
+    fn new() -> Self {
+        Self {
+            mosh_out: None,
+            effected: None,
+            clear_effected: false,
+        }
+    }
 }
 
 /// The whole layer stack composited for one frame, with the GPU state an `Adjustment` layer needs.
 ///
 /// Everything is allocated on first use: a stack with no `Adjustment` layer allocates nothing
-/// beyond the compositor it needs anyway, and a stack with one allocates its intermediates at the
-/// current output size.
+/// beyond the compositor it needs anyway, and a stack with adjustments allocates per-layer targets
+/// at the current output size.
 pub struct Stack {
     /// The size of the intermediates, which is the output's size.
     extent: (u32, u32),
     /// The composite of the layers below the current adjustment. A ping-pong pair: the pass that
     /// blends an adjustment's result over it samples one image and writes the other.
     below: Option<LayerTarget>,
-    /// The adjustment clip's mosh output. A ping-pong pair, and needed: the mosh pass reads its
-    /// own previous frame as the feedback buffer.
-    mosh_out: Option<LayerTarget>,
-    /// The adjustment clip's effects output. A ping-pong pair: its previous frame is Echo's
-    /// history.
-    effected: Option<LayerTarget>,
+    /// Per-layer intermediates for `Adjustment` layers (`mosh_out` and `effected`), indexed by
+    /// layer slot so sibling adjustments preserve independent feedback/Echo history.
+    adjustments: Vec<Option<AdjTargets>>,
     mosh: Option<MoshPass>,
     effects: Option<EffectChain>,
     /// The compositor for the output's colour format, rebuilt when that format changes.
@@ -127,8 +145,7 @@ impl Stack {
         Stack {
             extent: (0, 0),
             below: None,
-            mosh_out: None,
-            effected: None,
+            adjustments: Vec::new(),
             mosh: None,
             effects: None,
             compositor: None,
@@ -198,40 +215,29 @@ impl Stack {
                 // intermediate copy of the adjusted composite.
                 let inputs = [picture(
                     &self.below,
-                    &self.mosh_out,
-                    &self.effected,
+                    &self.adjustments,
                     effected,
                     layer.opacity,
                 )];
-                let base = resolve(&self.below, &self.mosh_out, &self.effected, acc);
+                let base = resolve(&self.below, &self.adjustments, acc);
                 compositor(&mut self.compositor)?.composite_over(base, &inputs, out)?;
                 return Ok(());
             }
 
             if layer.opacity < 1.0 {
-                // Blend the effected composite over the un-effected one: the adjustment's
-                // slider. `below` is a pair, so the pass can sample its front image (the
-                // un-effected composite) and write its back one.
+                // Blend the effected composite over the un-effected one (`acc`): the adjustment's
+                // opacity slider. `below` is a pair, so even when `acc` is `Base::Below` the pass
+                // samples its front image and writes its back one.
                 self.ensure_below(gpu);
                 let inputs = [picture(
                     &self.below,
-                    &self.mosh_out,
-                    &self.effected,
+                    &self.adjustments,
                     effected,
                     layer.opacity,
                 )];
                 let below = self.below.as_ref().expect("below");
-                let base = resolve(&self.below, &self.mosh_out, &self.effected, Base::Below);
+                let base = resolve(&self.below, &self.adjustments, acc);
                 compositor(&mut self.compositor)?.composite_into(base, &inputs, below)?;
-                effected = Base::Below;
-            } else if overwrites_effected(layers, start) {
-                // The effect targets are shared by every adjustment in the stack. When no picture
-                // layer stands between this adjustment and the next one, copy the result into
-                // `below` before the next adjustment overwrites it.
-                self.ensure_below(gpu);
-                let below = self.below.as_ref().expect("below");
-                let base = resolve(&self.below, &self.mosh_out, &self.effected, effected);
-                compositor(&mut self.compositor)?.composite_into(base, &[], below)?;
                 effected = Base::Below;
             }
             acc = effected;
@@ -239,7 +245,7 @@ impl Stack {
 
         // The layers above the last adjustment, over everything below them.
         let inputs = resolve_inputs(layers, start, layers.len());
-        let base = resolve(&self.below, &self.mosh_out, &self.effected, acc);
+        let base = resolve(&self.below, &self.adjustments, acc);
         compositor(&mut self.compositor)?.composite_over(base, &inputs, out)?;
         Ok(())
     }
@@ -258,18 +264,21 @@ impl Stack {
         t: f32,
     ) -> Result<Base, RenderError> {
         debug_assert!(
-            !matches!(acc, Base::Mosh | Base::Effected),
-            "an adjustment's input is never one of its own outputs: they are copied into `below` first"
+            !matches!(acc, Base::Mosh(i) | Base::Effected(i) if i == index),
+            "an adjustment's input is never its own output"
         );
         let state = layer.state;
-        // A clip change takes an I-frame, as it does for a picture layer.
+        // A clip change takes an I-frame, as it does for a picture layer, and clears Echo history.
         if self.last_clip.len() <= index {
             self.last_clip.resize(index + 1, None);
         }
-        if self.last_clip[index] != state.clip
-            && let Some(mosh) = self.mosh.as_mut()
-        {
-            mosh.invalidate(index);
+        if self.last_clip[index] != state.clip {
+            if let Some(mosh) = self.mosh.as_mut() {
+                mosh.invalidate(index);
+            }
+            if let Some(Some(adj)) = self.adjustments.get_mut(index) {
+                adj.clear_effected = true;
+            }
         }
         self.last_clip[index] = state.clip;
 
@@ -297,6 +306,11 @@ impl Stack {
             .effects
             .iter()
             .any(|slot| slot.kind != EffectKind::Mosh && slot.amount > 0.0);
+        if !has_effects
+            && let Some(Some(adj)) = self.adjustments.get_mut(index)
+        {
+            adj.clear_effected = true;
+        }
         if amount <= 0.0 && !has_effects {
             return Ok(acc);
         }
@@ -305,33 +319,46 @@ impl Stack {
         if amount > 0.0 && self.mosh.is_none() {
             self.mosh = Some(MoshPass::new(gpu, width, height)?);
         }
-        if amount > 0.0 && self.mosh_out.is_none() {
-            self.mosh_out = Some(LayerTarget::new(gpu, width, height));
-        }
-        if self.effected.is_none() {
-            self.effected = Some(LayerTarget::new(gpu, width, height));
-        }
         if has_effects && self.effects.is_none() {
             self.effects = Some(EffectChain::new(gpu)?);
         }
+        if self.adjustments.len() <= index {
+            self.adjustments.resize_with(index + 1, || None);
+        }
+        let (before_adjustments, at_and_after) = self.adjustments.split_at_mut(index);
+        let adj = at_and_after[0].get_or_insert_with(AdjTargets::new);
 
         let mut recorder = FrameRecorder::new(gpu);
         let mut current = acc;
         if amount > 0.0 {
             let mosh = self.mosh.as_mut().expect("mosh pass");
-            let source = resolve(&self.below, &self.mosh_out, &self.effected, acc)
+            let source = resolve(&self.below, before_adjustments, acc)
                 .expect("an applied adjustment has a composite below it");
-            let destination = self.mosh_out.as_ref().expect("mosh output");
+            let destination = adj
+                .mosh_out
+                .get_or_insert_with(|| LayerTarget::new(gpu, width, height));
             mosh.set_freeze(index, MoshPass::bloom_freeze(bloom, frame.bar_phase));
             if mosh.apply(&mut recorder, index, source, destination, amount, frame, flow)? {
-                current = Base::Mosh;
+                current = Base::Mosh(index);
             }
         }
         if has_effects {
             let effects = self.effects.as_mut().expect("effects pass");
-            let source = resolve(&self.below, &self.mosh_out, &self.effected, current)
-                .expect("the mosh output or the composite below it");
-            let destination = self.effected.as_ref().expect("effects output");
+            let source = match current {
+                Base::Mosh(i) if i == index => adj
+                    .mosh_out
+                    .as_ref()
+                    .expect("mosh output written above"),
+                other => resolve(&self.below, before_adjustments, other)
+                    .expect("an applied adjustment has a composite below it"),
+            };
+            let destination = adj
+                .effected
+                .get_or_insert_with(|| LayerTarget::new(gpu, width, height));
+            if adj.clear_effected {
+                recorder.clear(destination)?;
+                adj.clear_effected = false;
+            }
             if effects.apply(
                 &mut recorder,
                 source,
@@ -340,7 +367,7 @@ impl Stack {
                 frame,
                 t,
             )? {
-                current = Base::Effected;
+                current = Base::Effected(index);
             }
         }
         gpu.wait_frame(recorder.submit());
@@ -357,7 +384,7 @@ impl Stack {
     ) -> Result<(), RenderError> {
         self.ensure_below(gpu);
         let below = self.below.as_ref().expect("below");
-        let base = resolve(&self.below, &self.mosh_out, &self.effected, base);
+        let base = resolve(&self.below, &self.adjustments, base);
         compositor(&mut self.compositor)?.composite_into(base, inputs, below)
     }
 
@@ -374,8 +401,7 @@ impl Stack {
         let extent = out.extent();
         if self.extent != (extent.width, extent.height) {
             self.below = None;
-            self.mosh_out = None;
-            self.effected = None;
+            self.adjustments.clear();
             self.mosh = None;
             self.extent = (extent.width, extent.height);
         }
@@ -402,27 +428,31 @@ fn compositor(compositor: &mut Option<Compositor>) -> Result<&mut Compositor, Re
 /// The composite a `Base` names, if it exists yet.
 fn resolve<'a>(
     below: &'a Option<LayerTarget>,
-    mosh_out: &'a Option<LayerTarget>,
-    effected: &'a Option<LayerTarget>,
+    adjustments: &'a [Option<AdjTargets>],
     base: Base,
 ) -> Option<&'a LayerTarget> {
     match base {
         Base::Nothing => None,
         Base::Below => below.as_ref(),
-        Base::Mosh => mosh_out.as_ref(),
-        Base::Effected => effected.as_ref(),
+        Base::Mosh(index) => adjustments
+            .get(index)
+            .and_then(|slot| slot.as_ref())
+            .and_then(|adj| adj.mosh_out.as_ref()),
+        Base::Effected(index) => adjustments
+            .get(index)
+            .and_then(|slot| slot.as_ref())
+            .and_then(|adj| adj.effected.as_ref()),
     }
 }
 
 /// One layer: the composite `base` names, blended normally at `opacity`.
 fn picture<'a>(
     below: &'a Option<LayerTarget>,
-    mosh_out: &'a Option<LayerTarget>,
-    effected: &'a Option<LayerTarget>,
+    adjustments: &'a [Option<AdjTargets>],
     base: Base,
     opacity: f32,
 ) -> StackInput<'a> {
-    let target = resolve(below, mosh_out, effected, base)
+    let target = resolve(below, adjustments, base)
         .expect("an applied adjustment has a result to blend");
     StackInput::new(target, BlendMode::Normal, opacity)
 }
@@ -430,8 +460,8 @@ fn picture<'a>(
 /// The picture layers of `start..end`, each with the mask of a `Mask` layer directly below it.
 ///
 /// Only `Visualizer` and `Overlay` layers are picture layers. A `Mask` layer is consumed as the
-/// opacity of the layer above it, and an `Adjustment` layer draws nothing of its own, so neither
-/// is ever a composite input.
+/// opacity of the layer above it only when it carries an active clip with non-zero opacity, and an
+/// `Adjustment` layer draws nothing of its own, so neither is ever a composite input.
 fn resolve_inputs<'a>(layers: &[StackLayer<'a>], start: usize, end: usize) -> Vec<StackInput<'a>> {
     let mut inputs = Vec::with_capacity(end - start);
     for index in start..end {
@@ -442,7 +472,11 @@ fn resolve_inputs<'a>(layers: &[StackLayer<'a>], start: usize, end: usize) -> Ve
         let mask = index
             .checked_sub(1)
             .map(|below| &layers[below])
-            .filter(|below| below.kind == LayerKind::Mask)
+            .filter(|below| {
+                below.kind == LayerKind::Mask
+                    && below.state.clip.is_some()
+                    && below.opacity > 0.0
+            })
             .map(|below| below.slot.output());
         inputs.push(match mask {
             Some(mask) => StackInput::masked(
@@ -460,17 +494,4 @@ fn resolve_inputs<'a>(layers: &[StackLayer<'a>], start: usize, end: usize) -> Ve
 /// True for the layer kinds that draw a picture into the composite.
 fn is_picture(kind: LayerKind) -> bool {
     matches!(kind, LayerKind::Visualizer | LayerKind::Overlay)
-}
-
-/// True when the next `Adjustment` layer comes before any picture layer, so it would overwrite the
-/// shared effect targets this adjustment's result lives in.
-fn overwrites_effected(layers: &[StackLayer<'_>], start: usize) -> bool {
-    for layer in &layers[start..] {
-        match layer.kind {
-            LayerKind::Adjustment => return true,
-            LayerKind::Visualizer | LayerKind::Overlay => return false,
-            LayerKind::Mask => {}
-        }
-    }
-    false
 }

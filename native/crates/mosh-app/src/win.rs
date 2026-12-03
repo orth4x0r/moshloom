@@ -60,11 +60,42 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
-/// Open the native Windows file picker for audio songs (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`)
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        attribute: u32,
+        value: *const std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+
+/// Request Windows 10/11 dark title-bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`) so the native
+/// window frame matches ilanaVisual's dark palette. Fails silently on older Windows builds.
+pub fn enable_dark_titlebar(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_PRE20H1: u32 = 19;
+    let enabled: u32 = 1;
+    let ptr = (&enabled as *const u32).cast::<std::ffi::c_void>();
+    let size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        let hr = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ptr, size);
+        if hr != 0 {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_PRE20H1, ptr, size);
+        }
+    }
+}
+
+const AUDIO_FILES_FILTER: &str = "Songs & Ableton (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.als;*.asd)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.als;*.asd\0Audio Songs (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0";
+
+/// Open the native Windows file picker for audio songs (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`)
 /// or Ableton files (`.als`, `.asd`), multi-select. Never modifies working directory.
 pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
     open_files_dialog(
-        "Songs & Ableton (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.als;*.asd)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.als;*.asd\0Audio Songs (*.mp3;*.wav;*.flac;*.ogg;*.m4a)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0",
+        AUDIO_FILES_FILTER,
         "Add Song(s) or Ableton Live (.als / .asd) — ilanaVisual\0",
         true,
     )
@@ -391,5 +422,11 @@ mod tests {
         assert_eq!(work_in_monitor((0, 0, 1920, 1080), (0, 0, 0, 0)), None);
         // A handle that is not a monitor is refused by the system, not trusted.
         assert_eq!(work_area(0), None);
+    }
+
+    #[test]
+    fn audio_files_filter_includes_aac_and_double_nul() {
+        assert!(AUDIO_FILES_FILTER.contains("*.aac"));
+        assert!(AUDIO_FILES_FILTER.ends_with("\0\0"));
     }
 }

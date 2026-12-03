@@ -307,6 +307,9 @@ pub struct MasterMix {
     pub monitor_source: MonitorSource,
     /// Resolume A/B crossfader position: `0.0` = full A, `0.5` = center, `1.0` = full B.
     pub crossfader: f32,
+    /// Global Datamosh kill-switch: when `true`, strips all Mosh effects across every layer/clip
+    /// and downgrades Datamosh transitions to clean Crossfades immediately.
+    pub mosh_disabled: bool,
 }
 
 impl Default for MasterMix {
@@ -317,6 +320,7 @@ impl Default for MasterMix {
             hold: false,
             monitor_source: MonitorSource::Program,
             crossfader: 0.5,
+            mosh_disabled: false,
         }
     }
 }

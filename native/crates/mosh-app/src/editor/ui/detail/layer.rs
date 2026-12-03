@@ -1,7 +1,8 @@
 //! Context tab 2 of the bottom inspector: Layer properties, Blend/Kind, internal resolution
-//! scale (`0.35×` / `0.5×` / `0.75×` / `1.0×`), Opacity, Bypass/Solo, and Crossfader Bus.
+//! scale (`0.35×` / `0.5×` / `0.75×` / `1.0×`), Opacity, Mute/Solo, and Crossfader Bus.
 
-use egui::{Align2, Pos2, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use mosh_core::ControlEvent;
 
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
 use crate::editor::theme;
@@ -9,7 +10,7 @@ use crate::editor::ui::detail::{
     LAYER_BLENDS, LAYER_KINDS, column, heading, toggle_button, value_bar,
 };
 use crate::editor::ui::widgets;
-use crate::editor::ui::{DetailTab, EditorUi, UiAction};
+use crate::editor::ui::{DetailTab, EditorUi, UiAction, midi_learn_overlay};
 use crate::monitor::CrossfaderBus;
 
 const LAYER_SCALES: [(f32, &str); 4] = [
@@ -38,7 +39,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui.spacing_mut().item_spacing.x = 16.0;
 
                 // Column 1: Layer switcher + Kind + Blend
-                column(ui, 260.0, height, |ui| {
+                column(ui, 296.0, height, |ui| {
                     heading(ui, "SELECT LAYER");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -110,19 +111,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "LAYER KIND");
                     let (kind_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
-                    let kind_labels: Vec<&str> = LAYER_KINDS.iter().map(|(_, n)| *n).collect();
+                        ui.allocate_exact_size(Vec2::new(288.0, 24.0), Sense::hover());
                     if let Some(i) = widgets::segmented(
                         ui,
                         kind_rect,
                         "layer_tab_kind",
-                        &kind_labels,
+                        &["Visual", "Video", "Adjust", "Mask"],
                         LAYER_KINDS.iter().position(|(k, _)| *k == layer.kind),
                         &[
-                            "procedural shader visualizer",
-                            "video, camera, or text overlay",
-                            "post-processing adjustment layer",
-                            "luminance mask for layers beneath",
+                            "Procedural shader visualizer",
+                            "Video, camera, or text overlay",
+                            "Post-processing adjustment layer",
+                            "Luminance mask for the layer directly above",
                         ],
                     ) {
                         out.push(Command::SetLayerKind {
@@ -134,20 +134,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "BLEND MODE");
                     let (blend_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(252.0, 24.0), Sense::hover());
-                    let blend_labels: Vec<&str> = LAYER_BLENDS.iter().map(|(_, n)| *n).collect();
+                        ui.allocate_exact_size(Vec2::new(288.0, 24.0), Sense::hover());
                     if let Some(i) = widgets::segmented(
                         ui,
                         blend_rect,
                         "layer_tab_blend",
-                        &blend_labels,
+                        &["Normal", "Add", "Screen", "Multiply", "Luma"],
                         LAYER_BLENDS.iter().position(|(b, _)| *b == layer.blend),
                         &[
-                            "alpha composite",
-                            "additive glow",
-                            "soft screen blend",
-                            "multiply darken",
-                            "black becomes transparent",
+                            "Alpha composite",
+                            "Additive glow",
+                            "Soft screen blend",
+                            "Multiply darken",
+                            "Luma key: black becomes transparent",
                         ],
                     ) {
                         out.push(Command::SetLayerBlend {
@@ -159,7 +158,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "RENDER RESOLUTION");
                     let (scale_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(252.0, 22.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(288.0, 22.0), Sense::hover());
                     let scale_labels: Vec<&str> = LAYER_SCALES.iter().map(|(_, l)| *l).collect();
                     let active_scale = LAYER_SCALES
                         .iter()
@@ -190,13 +189,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     }
                 });
 
-                // Column 2: Layer Opacity + Live Bypass/Solo + Crossfader Bus + Transport
+                // Column 2: Layer Opacity + Live Mute/Solo + Crossfader Bus + Transport
                 column(ui, 260.0, height, |ui| {
                     heading(ui, "LEVEL & PERFORMANCE MIX");
                     let (op_rect, _) =
                         ui.allocate_exact_size(Vec2::new(248.0, 24.0), Sense::hover());
                     let accent = theme::kind_color(layer.kind);
-                    if let Some(opacity) = value_bar(
+                    let next_opacity = value_bar(
                         ui,
                         op_rect,
                         ("layer_tab_op", idx),
@@ -205,8 +204,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         1.0,
                         theme::dimmed(accent, 0.35),
                         accent,
-                        "layer compositing opacity",
-                    ) {
+                        "Layer compositing opacity",
+                    );
+                    if !midi_learn_overlay(
+                        ui,
+                        op_rect,
+                        state,
+                        model,
+                        ("detail_layer_opacity", idx),
+                        ControlEvent::SetOpacity {
+                            layer: idx,
+                            value: 0.0,
+                        },
+                        out,
+                    ) && let Some(opacity) = next_opacity
+                    {
                         out.push(Command::SetLayerOpacity {
                             layer: idx,
                             opacity,
@@ -220,22 +232,32 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (b_rect, _) =
                             ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
-                        if toggle_button(
+                        let mute_clicked = toggle_button(
                             ui,
                             b_rect,
                             ("layer_tab_bypass", idx),
-                            if bypassed { "Bypassed (ON)" } else { "Bypass" },
+                            if bypassed { "Muted (ON)" } else { "Mute" },
                             bypassed,
                             theme::AMBER,
                             theme::ON_ACCENT,
-                            "mute this layer immediately in the compositor without stopping playback",
-                        ) {
+                            "Mute this layer immediately in the compositor without stopping playback",
+                        );
+                        if !midi_learn_overlay(
+                            ui,
+                            b_rect,
+                            state,
+                            model,
+                            ("detail_layer_bypass", idx),
+                            ControlEvent::ToggleBypass(idx),
+                            out,
+                        ) && mute_clicked
+                        {
                             state.layer_mix.toggle_bypass(idx);
                             state.actions.push(UiAction::SetLayerMix(state.layer_mix));
                         }
                         let (s_rect, _) =
                             ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
-                        if toggle_button(
+                        let solo_clicked = toggle_button(
                             ui,
                             s_rect,
                             ("layer_tab_solo", idx),
@@ -243,8 +265,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             soloed,
                             theme::ACCENT,
                             theme::ON_ACCENT,
-                            "isolate this layer on the stage output",
-                        ) {
+                            "Isolate this layer on the stage output",
+                        );
+                        if !midi_learn_overlay(
+                            ui,
+                            s_rect,
+                            state,
+                            model,
+                            ("detail_layer_solo", idx),
+                            ControlEvent::ToggleSolo(idx),
+                            out,
+                        ) && solo_clicked
+                        {
                             state.layer_mix.toggle_solo(idx);
                             state.actions.push(UiAction::SetLayerMix(state.layer_mix));
                         }
@@ -290,18 +322,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         }
                         if layers.len() > 1 {
                             let (rm_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(121.0, 24.0), Sense::hover());
-                            if widgets::flat_button(
+                                ui.allocate_exact_size(Vec2::new(121.0, 26.0), Sense::hover());
+                            if toggle_button(
                                 ui,
                                 rm_rect,
                                 ("layer_tab_remove", idx),
-                                "Remove Layer",
-                                false,
-                            )
-                            .on_hover_text("delete this layer from the project")
-                            .clicked()
-                            {
-                                out.push(Command::RemoveLayer(idx));
+                                "Delete Layer…",
+                                true,
+                                theme::DANGER_DIM,
+                                theme::DANGER,
+                                "Delete this layer from the project (asks for confirmation)",
+                            ) {
+                                state.confirm_delete_layer = Some(idx);
                             }
                         }
                     });
@@ -325,22 +357,30 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
                     ui.painter()
                         .rect_stroke(card, 4.0, theme::line(), StrokeKind::Inside);
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 16.0),
+                    let row_rect = |top: f32, bottom: f32| {
+                        Rect::from_min_max(
+                            Pos2::new(card.left() + 10.0, card.top() + top),
+                            Pos2::new(card.right() - 10.0, card.top() + bottom),
+                        )
+                    };
+                    widgets::clipped_text(
+                        ui.painter(),
+                        row_rect(6.0, 26.0),
                         Align2::LEFT_CENTER,
-                        format!("Playing: {playing_name}"),
+                        &format!("Playing: {playing_name}"),
                         theme::body(),
                         theme::TEXT,
                     );
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 38.0),
+                    widgets::clipped_text(
+                        ui.painter(),
+                        row_rect(28.0, 46.0),
                         Align2::LEFT_CENTER,
-                        format!("Queued:  {queued_name}"),
+                        &format!("Queued:  {queued_name}"),
                         theme::small(),
                         theme::DIM,
                     );
                     let mix_note = if state.layer_mix.is_bypassed(idx) {
-                        "Muted by Bypass"
+                        "Muted"
                     } else if state.layer_mix.has_solo() && !state.layer_mix.is_soloed(idx) {
                         "Dimmed (another layer is soloed)"
                     } else if state.layer_mix.is_soloed(idx) {
@@ -348,8 +388,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     } else {
                         "Active in program mix"
                     };
-                    ui.painter().text(
-                        Pos2::new(card.left() + 10.0, card.top() + 58.0),
+                    widgets::clipped_text(
+                        ui.painter(),
+                        row_rect(48.0, 68.0),
                         Align2::LEFT_CENTER,
                         mix_note,
                         theme::small(),

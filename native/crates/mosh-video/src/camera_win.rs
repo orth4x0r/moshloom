@@ -381,15 +381,17 @@ fn blit(
         ))
     })?;
 
-    // The preferred path: a 2D buffer knows its own stride.
+    // The preferred path: a 2D buffer knows its own signed stride and gives us visual row 0 in
+    // `scanline` (`pbScanline0`). For bottom-up RGB32 (`buffer_pitch < 0`), `scanline` points to
+    // the highest row in memory and subsequent visual rows sit at negative offsets from it.
     if let Ok(image) = buffer.cast::<IMF2DBuffer>() {
         let mut scanline: *mut u8 = std::ptr::null_mut();
         let mut buffer_pitch = 0i32;
         if unsafe { image.Lock2D(&mut scanline, &mut buffer_pitch) }.is_ok() {
-            let copied = !scanline.is_null() && buffer_pitch != 0;
+            let abs_pitch = buffer_pitch.unsigned_abs() as usize;
+            let copied = !scanline.is_null() && buffer_pitch != i32::MIN && abs_pitch >= row;
             if copied {
-                let buffer_pitch = (buffer_pitch.unsigned_abs() as usize).max(row);
-                copy_rows(frame, need, row, h, scanline, buffer_pitch, flip);
+                copy_rows(frame, need, row, h, scanline, buffer_pitch as isize);
             }
             let _ = unsafe { image.Unlock2D() };
             if copied {
@@ -414,35 +416,47 @@ fn blit(
         Err(CameraError::Backend(format!(
             "{name}: the camera sample has a null buffer"
         )))
-    } else if required > available {
+    } else if required > available || stride > isize::MAX as usize {
         // A media type that lies about its stride would otherwise read past the buffer.
         Err(CameraError::Backend(format!(
             "{name}: sample holds {available} bytes, {w}x{h} at stride {stride} needs {required}"
         )))
     } else {
-        copy_rows(frame, need, row, h, scanline, stride, flip);
+        let (scanline0, signed_pitch) = contiguous_scanline0(scanline, h, stride, flip);
+        copy_rows(frame, need, row, h, scanline0, signed_pitch);
         Ok(())
     };
     let _ = unsafe { buffer.Unlock() };
     result
 }
 
-/// Row-wise copy from a locked Media Foundation buffer into top-down BGRA rows.
+/// Converts an `IMFMediaBuffer::Lock` base pointer (lowest address in memory), unsigned stride,
+/// and bottom-up `flip` flag into `(scanline0, signed_pitch)` matching `Lock2D` row order.
+fn contiguous_scanline0(base: *const u8, h: usize, stride: usize, flip: bool) -> (*const u8, isize) {
+    if flip {
+        // SAFETY: callers checked `(h - 1) * stride + row <= available` and `stride <= isize::MAX`.
+        let top = unsafe { base.add((h - 1) * stride) };
+        (top, -(stride as isize))
+    } else {
+        (base, stride as isize)
+    }
+}
+
+/// Row-wise copy from a locked Media Foundation buffer into top-down BGRA rows using signed
+/// `isize` pointer arithmetic from `scanline0` (`pbScanline0`).
 fn copy_rows(
     frame: &mut CameraFrame,
     need: usize,
     row: usize,
     h: usize,
-    src: *const u8,
-    pitch: usize,
-    flip: bool,
+    scanline0: *const u8,
+    pitch: isize,
 ) {
     let dst = &mut frame.bgra[..need];
     for y in 0..h {
-        let src_y = if flip { h - 1 - y } else { y };
-        // SAFETY: `src` is a locked Media Foundation buffer with `h` rows, each `row` bytes long,
-        // `pitch` bytes apart, as returned by `Lock2D`/`Lock` for this sample.
-        let src_row = unsafe { std::slice::from_raw_parts(src.add(src_y * pitch), row) };
+        // SAFETY: `scanline0` points to visual row 0 and each subsequent row sits at `y * pitch`
+        // bytes (negative when bottom-up in memory), with at least `row` readable bytes per row.
+        let src_row = unsafe { std::slice::from_raw_parts(scanline0.offset(y as isize * pitch), row) };
         dst[y * row..(y + 1) * row].copy_from_slice(src_row);
     }
 }
@@ -478,4 +492,60 @@ fn describe(error: &windows::core::Error) -> String {
         error.message().trim_end_matches('\0'),
         error.code().0 as u32
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contiguous_scanline0, copy_rows};
+    use crate::camera::CameraFrame;
+
+    #[test]
+    fn copy_rows_handles_positive_and_negative_pitch_with_padding() {
+        let w = 2usize;
+        let h = 3usize;
+        let row = w * 4;
+        let stride = row + 4; // 12 bytes per row (4 bytes padding per row)
+        let need = row * h;
+
+        let mut frame = CameraFrame {
+            w: w as u32,
+            h: h as u32,
+            bgra: vec![0u8; need],
+        };
+
+        // Layout A: top-down (`Lock2D` positive pitch) with visual rows 0=R, 1=G, 2=B.
+        let mut top_down = vec![0xEEu8; stride * h];
+        for (y, px) in [(0, [0, 0, 255, 255]), (1, [0, 255, 0, 255]), (2, [255, 0, 0, 255])] {
+            top_down[y * stride..y * stride + 4].copy_from_slice(&px);
+            top_down[y * stride + 4..y * stride + 8].copy_from_slice(&px);
+        }
+        copy_rows(&mut frame, need, row, h, top_down.as_ptr(), stride as isize);
+        assert_eq!(&frame.bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&frame.bgra[row..row + 4], &[0, 255, 0, 255]);
+        assert_eq!(&frame.bgra[2 * row..2 * row + 4], &[255, 0, 0, 255]);
+
+        // Layout B: bottom-up (`Lock2D` negative pitch). Memory order lowest->highest is 2=B, 1=G, 0=R,
+        // and `pbScanline0` points to highest row (row 0 = red). No trailing slack past buffer end!
+        let mut bottom_up = vec![0xEEu8; stride * h];
+        for (mem_row, px) in [(0, [255, 0, 0, 255]), (1, [0, 255, 0, 255]), (2, [0, 0, 255, 255])]
+        {
+            bottom_up[mem_row * stride..mem_row * stride + 4].copy_from_slice(&px);
+            bottom_up[mem_row * stride + 4..mem_row * stride + 8].copy_from_slice(&px);
+        }
+        let scanline0 = unsafe { bottom_up.as_ptr().add((h - 1) * stride) };
+        frame.bgra.fill(0);
+        copy_rows(&mut frame, need, row, h, scanline0, -(stride as isize));
+        assert_eq!(&frame.bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&frame.bgra[row..row + 4], &[0, 255, 0, 255]);
+        assert_eq!(&frame.bgra[2 * row..2 * row + 4], &[255, 0, 0, 255]);
+
+        // Layout C: 1D `Lock` fallback helper with `flip = true` from base pointer.
+        let (base_scanline0, signed_pitch) =
+            contiguous_scanline0(bottom_up.as_ptr(), h, stride, true);
+        frame.bgra.fill(0);
+        copy_rows(&mut frame, need, row, h, base_scanline0, signed_pitch);
+        assert_eq!(&frame.bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&frame.bgra[row..row + 4], &[0, 255, 0, 255]);
+        assert_eq!(&frame.bgra[2 * row..2 * row + 4], &[255, 0, 0, 255]);
+    }
 }

@@ -16,6 +16,10 @@ use crate::VideoError;
 /// Maximum buffered packets waiting for the background H.264/AAC encoder.
 const QUEUE_CAPACITY: usize = 64;
 
+/// Wall-clock jitter tolerance (40 ms in 100 ns units) within which consecutive audio chunks keep
+/// contiguous timestamps (`last_audio_end_100ns`) instead of introducing AAC gaps.
+const AUDIO_JITTER_TOLERANCE_100NS: i64 = 400_000;
+
 /// Configuration for [`VideoRecorder::start_with_config`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordConfig {
@@ -77,7 +81,7 @@ pub struct VideoRecorder {
     started: Instant,
     last_pts_100ns: i64,
     has_pushed_video: bool,
-    audio_frames_pushed: u64,
+    last_audio_end_100ns: Option<i64>,
     tx: Option<SyncSender<RecordPacket>>,
     thread: Option<JoinHandle<Result<(), VideoError>>>,
     written: Arc<AtomicU64>,
@@ -219,7 +223,7 @@ impl VideoRecorder {
                 started: Instant::now(),
                 last_pts_100ns: 0,
                 has_pushed_video: false,
-                audio_frames_pushed: 0,
+                last_audio_end_100ns: None,
                 tx: Some(tx),
                 thread: Some(thread),
                 written,
@@ -306,11 +310,13 @@ impl VideoRecorder {
         if out_frames == 0 {
             return;
         }
-        let pts_100ns = ((self.audio_frames_pushed as u128 * 10_000_000) / u128::from(target_rate))
-            .min(i64::MAX as u128) as i64;
         let duration_100ns = ((out_frames as u128 * 10_000_000) / u128::from(target_rate))
             .max(1)
             .min(i64::MAX as u128) as i64;
+        let elapsed_100ns =
+            (self.started.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64;
+        let (pts_100ns, next_end_100ns) =
+            next_audio_pts(elapsed_100ns, duration_100ns, self.last_audio_end_100ns);
         if tx
             .try_send(RecordPacket::Audio {
                 pcm_i16,
@@ -319,7 +325,7 @@ impl VideoRecorder {
             })
             .is_ok()
         {
-            self.audio_frames_pushed = self.audio_frames_pushed.saturating_add(out_frames);
+            self.last_audio_end_100ns = Some(next_end_100ns);
         }
     }
 
@@ -370,6 +376,28 @@ impl VideoRecorder {
         };
         result.map(|()| self.stats())
     }
+}
+
+/// Computes `(pts_100ns, next_end_100ns)` anchored to wall-clock `elapsed_100ns` while staying
+/// strictly monotonic and keeping normal jitter inside `AUDIO_JITTER_TOLERANCE_100NS` contiguous.
+fn next_audio_pts(
+    elapsed_100ns: i64,
+    duration_100ns: i64,
+    last_end_100ns: Option<i64>,
+) -> (i64, i64) {
+    let elapsed = elapsed_100ns.max(0);
+    let pts_100ns = match last_end_100ns {
+        None => elapsed,
+        Some(prev_end) => {
+            if elapsed > prev_end.saturating_add(AUDIO_JITTER_TOLERANCE_100NS) {
+                elapsed
+            } else {
+                prev_end
+            }
+        }
+    };
+    let next_end_100ns = pts_100ns.saturating_add(duration_100ns.max(1));
+    (pts_100ns, next_end_100ns)
 }
 
 impl Drop for VideoRecorder {
@@ -765,5 +793,30 @@ mod tests {
         let meta = std::fs::metadata(&path).expect("output av mp4 exists");
         assert!(meta.len() > 512, "av mp4 too small: {} bytes", meta.len());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audio_pts_aligns_to_wall_clock_and_clamps_monotonically() {
+        let dur = 100_000i64; // 10 ms
+
+        // First audio chunk starts at wall-clock elapsed time even after a slow start.
+        let (p0, end0) = super::next_audio_pts(2_500_000, dur, None);
+        assert_eq!(p0, 2_500_000);
+        assert_eq!(end0, 2_600_000);
+
+        // Within 40 ms jitter window, chunks remain strictly contiguous.
+        let (p1, end1) = super::next_audio_pts(2_750_000, dur, Some(end0));
+        assert_eq!(p1, end0);
+        assert_eq!(end1, 2_700_000);
+
+        // Early callback never moves PTS backwards.
+        let (p2, end2) = super::next_audio_pts(2_650_000, dur, Some(end1));
+        assert_eq!(p2, end1);
+        assert_eq!(end2, 2_800_000);
+
+        // Real stream gap (> 40 ms ahead of last_end) resyncs to wall clock.
+        let (p3, end3) = super::next_audio_pts(5_000_000, dur, Some(end2));
+        assert_eq!(p3, 5_000_000);
+        assert_eq!(end3, 5_100_000);
     }
 }

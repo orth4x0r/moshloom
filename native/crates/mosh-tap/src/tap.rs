@@ -79,6 +79,41 @@ impl<S: BlockSink> TapCore<S> {
 
         pushed
     }
+
+    /// Interleave planar host buffers in `BLOCK_MAX_FRAMES` chunks and advance `transport` per
+    /// chunk so sample position and beat position stay exact across oversized host blocks.
+    ///
+    /// Never allocates and never blocks.
+    pub fn push_planar(
+        &mut self,
+        transport: Option<&HostTransport>,
+        channels: &[&mut [f32]],
+        frames: usize,
+        scratch: &mut [f32],
+    ) -> u32 {
+        if frames == 0 || scratch.len() < BLOCK_MAX_SAMPLES {
+            return 0;
+        }
+        let mut done = 0usize;
+        let mut pushed = 0u32;
+        while done < frames {
+            let chunk = (frames - done).min(BLOCK_MAX_FRAMES);
+            let written = interleave_into(scratch, channels, done, chunk);
+            if written == 0 {
+                break;
+            }
+            let chunk_transport = transport
+                .copied()
+                .map(|t| t.advanced(done as u32, self.sample_rate));
+            pushed += self.push_interleaved(
+                chunk_transport.as_ref(),
+                &scratch[..written],
+                chunk as u32,
+            );
+            done += chunk;
+        }
+        pushed
+    }
 }
 
 /// The plugin's one parameter: which source this instance is.
@@ -190,22 +225,12 @@ impl Plugin for MoshloomTap {
         };
 
         let frames = buffer.samples();
-        if frames == 0 || scratch.len() < BLOCK_MAX_SAMPLES {
-            return ProcessStatus::Normal;
-        }
-
-        let channels = buffer.as_slice();
-        let mut done = 0usize;
-        while done < frames {
-            let chunk = (frames - done).min(BLOCK_MAX_FRAMES);
-            let written = interleave_into(scratch.as_mut_slice(), channels, done, chunk);
-            if written == 0 {
-                break;
-            }
-
-            core.push_interleaved(transport.as_ref(), &scratch[..written], chunk as u32);
-            done += chunk;
-        }
+        core.push_planar(
+            transport.as_ref(),
+            buffer.as_slice(),
+            frames,
+            scratch.as_mut_slice(),
+        );
 
         // The audio itself is untouched: the host's buffers are only ever read here.
         ProcessStatus::Normal
@@ -222,6 +247,26 @@ impl Vst3Plugin for MoshloomTap {
 mod tests {
     use super::*;
     use crate::sink::NullSink;
+    use mosh_core::transport::{MidiEvent, Transport};
+
+    #[derive(Default)]
+    struct RecordingSink {
+        blocks: Vec<(Option<Transport>, Vec<f32>, u32)>,
+    }
+
+    impl BlockSink for RecordingSink {
+        fn push_block(
+            &mut self,
+            transport: Option<&Transport>,
+            interleaved: &[f32],
+            frames: u32,
+        ) {
+            self.blocks
+                .push((transport.copied(), interleaved.to_vec(), frames));
+        }
+
+        fn push_midi(&mut self, _event: &MidiEvent) {}
+    }
 
     #[test]
     fn zero_channels_pushes_nothing() {
@@ -240,5 +285,56 @@ mod tests {
         // 3 samples of stereo is one frame, not one and a half.
         let mut core = TapCore::new(NullSink, 48_000.0, 2);
         assert_eq!(core.push_interleaved(None, &[0.0, 1.0, 2.0], 4), 1);
+    }
+
+    #[test]
+    fn push_planar_advances_transport_across_sub_chunks() {
+        let mut core = TapCore::new(RecordingSink::default(), 48_000.0, TAP_CHANNELS);
+        let total = 3 * BLOCK_MAX_FRAMES + 256;
+        let mut left: Vec<f32> = (0..total).map(|i| i as f32).collect();
+        let mut right: Vec<f32> = (0..total).map(|i| -(i as f32)).collect();
+        let mut scratch = vec![0.0f32; BLOCK_MAX_SAMPLES];
+        let transport = HostTransport {
+            tempo_bpm: 120.0,
+            ppq: 10.0,
+            bar_start_ppq: 8.0,
+            sig_num: 4,
+            sig_den: 4,
+            playing: true,
+            sample_pos: 1000,
+        };
+
+        let pushed = core.push_planar(
+            Some(&transport),
+            &[left.as_mut_slice(), right.as_mut_slice()],
+            total,
+            &mut scratch,
+        );
+        assert_eq!(pushed, 4);
+
+        let blocks = &core.sink().blocks;
+        assert_eq!(blocks.len(), 4);
+        let expected_frames = [
+            BLOCK_MAX_FRAMES as u32,
+            BLOCK_MAX_FRAMES as u32,
+            BLOCK_MAX_FRAMES as u32,
+            256u32,
+        ];
+        let mut offset = 0usize;
+        for (i, ((tr, interleaved, frames), &exp_frames)) in
+            blocks.iter().zip(expected_frames.iter()).enumerate()
+        {
+            assert_eq!(*frames, exp_frames);
+            assert_eq!(interleaved.len(), exp_frames as usize * 2);
+            let tr = tr.as_ref().expect("transport present");
+            assert_eq!(tr.sample_pos, 1000 + offset as i64);
+            let expected_ppq = 10.0 + (offset as f64) * 120.0 / (48_000.0 * 60.0);
+            assert!(
+                (tr.ppq - expected_ppq).abs() < 1e-12,
+                "chunk {i} ppq {} != {expected_ppq}",
+                tr.ppq
+            );
+            offset += exp_frames as usize;
+        }
     }
 }
