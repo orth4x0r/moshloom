@@ -121,7 +121,7 @@ impl std::error::Error for AsdError {
     }
 }
 
-/// Playable companion audio extensions supported alongside `.asd` sidecars and `.als` references.
+/// Playable companion audio extensions supported alongside Ableton `.asd` warp-grid sidecars.
 const PLAYABLE_AUDIO_EXTS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a", "aac"];
 
 /// Find the playable companion audio file (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`, `.aac`) for
@@ -460,7 +460,8 @@ fn find_all_subslices(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     out
 }
 
-pub(crate) fn is_playable_audio(path: &Path) -> bool {
+/// Returns `true` if `path` has a playable audio extension supported alongside `.asd` files.
+pub fn is_playable_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| PLAYABLE_AUDIO_EXTS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))

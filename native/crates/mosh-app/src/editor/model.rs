@@ -289,7 +289,7 @@ pub enum Command {
         path: Option<String>,
     },
 
-    /// A song marker, at an absolute position in beats (`mosh-als`'s unit, and the project's).
+    /// A song marker, at an absolute position in beats (same unit the show engine uses).
     AddMarker {
         name: String,
         ppq: f64,
@@ -306,12 +306,6 @@ pub enum Command {
         index: usize,
         name: String,
     },
-    /// Read a Live set's locators and time signatures into the arrangement.
-    ImportAls {
-        path: String,
-    },
-    /// Rename (and add up to 16) Session grid scenes from an imported Ableton Live set.
-    SyncSceneNames(Vec<String>),
 
     /// Put a block on a lane. `len_ppq: None` is four bars. Blocks under it are trimmed, split or
     /// replaced, as in Live.
@@ -1210,47 +1204,6 @@ impl EditorModel {
                 if !name.is_empty() {
                     song.name = name.to_string();
                 }
-                Ok(EditorOutcome::changed())
-            }
-            Command::ImportAls { path } => {
-                let info = mosh_als::read_als(&path)
-                    .map_err(|error| EditorError::Io(format!("{path}: {error}")))?;
-                let (markers, sigs) = (info.locators.len(), info.time_signatures.len());
-                let bpm_note = info
-                    .initial_bpm()
-                    .map(|b| format!("{b:.1} BPM, "))
-                    .unwrap_or_default();
-                let audio_note = if info.audio_files.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {} audio clips", info.audio_files.len())
-                };
-                self.project.arrangement.songs = info.locators;
-                self.project.arrangement.sig_map = info.time_signatures;
-                self.message = Some(format!(
-                    "imported {bpm_note}{markers} song markers and {sigs} time signatures{audio_note} from {path}"
-                ));
-                Ok(EditorOutcome::changed())
-            }
-            Command::SyncSceneNames(names) => {
-                let layers = self.project.session.layers.len().max(1);
-                let mut count = 0usize;
-                for (idx, raw) in names.into_iter().take(16).enumerate() {
-                    let clean = raw.trim();
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    if idx < self.project.session.scenes.len() {
-                        self.project.session.scenes[idx].name = clean.to_string();
-                    } else {
-                        self.project.session.scenes.push(mosh_core::SceneRow {
-                            name: clean.to_string(),
-                            cells: vec![None; layers],
-                        });
-                    }
-                    count += 1;
-                }
-                self.message = Some(format!("synced {count} Session scene names from Live set"));
                 Ok(EditorOutcome::changed())
             }
 
@@ -2226,9 +2179,9 @@ pub fn param_labels(visualizer: &str) -> [&'static str; 8] {
 
 /// Where `ppq` falls on a bar axis, counted through the signature map.
 ///
-/// The arrangement's stored positions are in beats (`ppq`), which is what `mosh-als` imports and
-/// what the show engine reads. The performers think in bars, and a set is in 4/4 until it is not,
-/// so the axis and the marker list convert through the signature changes:
+/// The arrangement's stored positions are in beats (`ppq`), which is what the show engine reads.
+/// The performers think in bars, and a set is in 4/4 until it is not, so the axis and the marker
+/// list convert through the signature changes:
 ///
 /// ```text
 /// 4/4 for 64 beats -> bar 16; then 6/8 (3 beats a bar) -> 67 beats is bar 17

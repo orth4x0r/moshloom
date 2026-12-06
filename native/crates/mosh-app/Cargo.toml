@@ -49,6 +49,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-# `tests/editors.rs` builds a gzipped `.als` at run time, like mosh-als's own tests: the repo
-# never holds a real Live set.
+# `tests/ui.rs` uses `flate2` to encode PNG UI screenshots.
 flate2 = "1.1"

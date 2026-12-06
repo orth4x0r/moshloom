@@ -122,14 +122,10 @@ pub enum UiAction {
     ToggleVirtualOut,
     /// Compile, register (`custom:<stem>`), and watch a `.wgsl` file for hot-reloading.
     LoadCustomShader(PathBuf),
-    /// Open native Windows multi-select file dialog to pick `.mp3`, `.wav`, or `.als` files.
+    /// Open native Windows multi-select file dialog to pick audio song or Ableton `.asd` warp files.
     PickSongFiles,
-    /// Open native Windows file dialog to pick an Ableton Live Set (`.als`).
-    PickAlsFile,
-    /// Import an Ableton Live Set (`.als`) by path (updates markers, time sigs, and Live Set card).
-    ImportAlsFile(PathBuf),
-    /// Add/play a specific audio file path (e.g. an audio clip discovered inside an `.als` set).
-    EnqueueSongPath { path: PathBuf, play_now: bool },
+    /// Open native Windows file dialog to pick an Ableton `.asd` warp-grid file.
+    PickAsdFile,
     /// Toggle play / pause on the built-in song player.
     SongTogglePlay,
     /// Advance to the next song in the Up-Next queue (or restart current).
@@ -174,19 +170,6 @@ pub enum UiAction {
     PickVideoFile(ClipId),
     /// Reset Browser / Detail / Monitor panel widths & heights to defaults and persist layout.
     ResetPanelLayout,
-}
-
-/// Summary of the most recently imported Ableton Live Set (`.als`) shown in the Songs tab.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AlsSummary {
-    pub name: String,
-    pub path: String,
-    pub creator: Option<String>,
-    pub bpm: Option<f32>,
-    pub markers: usize,
-    pub sigs: usize,
-    pub scenes: Vec<String>,
-    pub audio_files: Vec<PathBuf>,
 }
 
 /// One detected OS display shown in the top bar's Output dropdown.
@@ -302,8 +285,6 @@ impl Thumbs {
 
 /// Widget state that is not part of the project.
 pub struct EditorUi {
-    /// The `.als` to import.
-    pub als_path: String,
     /// The name for a preset saved from the selected clip (`""` takes the clip's name).
     pub preset_name: String,
     /// Where the project is saved to, or read from.
@@ -375,8 +356,6 @@ pub struct EditorUi {
     pub custom_shaders: Vec<String>,
     /// Live state of the built-in `.mp3` / `.wav` song player and Up-Next queue.
     pub song: crate::song::SongState,
-    /// Metadata and discovered audio clips from the most recently imported `.als` Live set.
-    pub als_summary: Option<AlsSummary>,
     /// Persisted Audio/MIDI/Recording/GPU user preferences.
     pub settings: crate::settings::AppSettings,
     /// Whether the Settings modal window is currently open.
@@ -464,7 +443,6 @@ pub(crate) struct PreviewTransformDrag {
 impl Default for EditorUi {
     fn default() -> EditorUi {
         EditorUi {
-            als_path: String::new(),
             preset_name: String::new(),
             project_path: "show.ron".to_string(),
             recent: Vec::new(),
@@ -503,7 +481,6 @@ impl Default for EditorUi {
             hovered_file: None,
             custom_shaders: Vec::new(),
             song: crate::song::SongState::default(),
-            als_summary: None,
             settings: crate::settings::AppSettings::default(),
             settings_open: false,
             render_devices: Vec::new(),
@@ -882,12 +859,12 @@ fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui.close();
             }
             ui.separator();
-            if ui.button("Import Song (.mp3 / .wav)…").clicked() {
+            if ui.button("Add Song (.mp3 / .wav / .flac)…").clicked() {
                 state.actions.push(UiAction::PickSongFiles);
                 ui.close();
             }
-            if ui.button("Import Ableton Set (.als / .asd)…").clicked() {
-                state.actions.push(UiAction::PickAlsFile);
+            if ui.button("Load Ableton Warp Grid (.asd)…").clicked() {
+                state.actions.push(UiAction::PickAsdFile);
                 ui.close();
             }
             ui.separator();
@@ -1688,7 +1665,7 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     painter.text(
         egui::pos2(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "Supports mp3/wav/flac/ogg/m4a · als/asd · mp4/mov/png/jpg/webp · wgsl · ron",
+        "Supports mp3/wav/flac/ogg/m4a · .asd warp · mp4/mov/png/jpg/webp · wgsl · ron",
         theme::small(),
         theme::DIM,
     );

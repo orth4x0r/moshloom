@@ -9,8 +9,8 @@
 //!
 //! * `editing_a_clip_updates_the_project` — every clip-editor command lands in the project, and
 //!   an edit is handed to the running show exactly once.
-//! * `import_als_adds_markers_and_sig_map` — a gzipped Live set built here fills the arrangement's
-//!   song markers and signature map (no real `.als` is committed, same rule as `mosh-als`).
+//! * `arrangement_sig_map_bars_and_markers` — arrangement song markers and signature maps
+//!   compute bar positions cleanly across time-signature changes and undo edits cleanly.
 //! * `save_and_load_roundtrip` — RON through `mosh_show::io`, and a failed open leaves the open
 //!   project alone.
 //! * `preset_save_and_apply` — params and seed go into a preset and come back.
@@ -20,14 +20,10 @@
 //!   the commands behind them in `tests/commands.rs`.
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use flate2::Compression;
-use flate2::write::GzEncoder;
 
 use mosh_app::core::{
     AppCore, AudioSource, Controls, InputMux, arrangement_project, simple_clip,
@@ -62,21 +58,6 @@ impl TempFile {
         file
     }
 
-    /// A text file, plain or gzipped.
-    fn text(suffix: &str, body: &str, gzipped: bool) -> TempFile {
-        let file = TempFile::path_for(suffix);
-        let handle = File::create(&file.path).expect("create temp file");
-        if gzipped {
-            let mut gz = GzEncoder::new(handle, Compression::fast());
-            gz.write_all(body.as_bytes()).expect("gzip temp file");
-            gz.finish().expect("finish gzip");
-        } else {
-            let mut handle = handle;
-            handle.write_all(body.as_bytes()).expect("write temp file");
-        }
-        file
-    }
-
     fn path(&self) -> &Path {
         &self.path
     }
@@ -91,62 +72,6 @@ impl Drop for TempFile {
         let _ = fs::remove_file(&self.path);
     }
 }
-
-/// A Live 11-shaped set with three locators and a 4/4 -> 6/8 change at beat 64.
-///
-/// Deliberately smaller than `mosh-als`'s fixture: this test is about the editor filling the
-/// project's arrangement, not about the parser (that crate's own tests pin the parser).
-const ALS_SET: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Ableton MajorVersion="5" MinorVersion="11.0_433" Creator="Ableton Live 11.0.1d1">
-  <LiveSet>
-    <Locators>
-      <Locators>
-        <Locator Id="0">
-          <Time Value="128" />
-          <Name Value="Outro" />
-        </Locator>
-        <Locator Id="1">
-          <Time Value="0" />
-          <Name Value="Intro" />
-        </Locator>
-        <Locator Id="2">
-          <Time Value="64" />
-          <Name Value="Song &amp; Chorus" />
-        </Locator>
-      </Locators>
-    </Locators>
-    <MasterTrack>
-      <AutomationEnvelopes>
-        <Envelopes>
-          <AutomationEnvelope Id="0">
-            <EnvelopeTarget>
-              <PointeeId Value="7001" />
-            </EnvelopeTarget>
-            <Automation>
-              <Events>
-                <EnumEvent Id="0" Time="-63072000" Value="201" />
-                <EnumEvent Id="1" Time="64" Value="302" />
-              </Events>
-            </Automation>
-          </AutomationEnvelope>
-        </Envelopes>
-      </AutomationEnvelopes>
-      <Tempo>
-        <Manual Value="124.000252" />
-        <AutomationTarget Id="7002">
-          <LockEnvelope Value="0" />
-        </AutomationTarget>
-      </Tempo>
-      <TimeSignature>
-        <Manual Value="201" />
-        <AutomationTarget Id="7001">
-          <LockEnvelope Value="0" />
-        </AutomationTarget>
-      </TimeSignature>
-    </MasterTrack>
-  </LiveSet>
-</Ableton>
-"#;
 
 /// A one-layer project with one clip, in Session mode, quantized to the bar.
 fn clip_project() -> Project {
@@ -373,17 +298,32 @@ fn editing_a_clip_updates_the_project() {
     assert!(model.handoff().is_none(), "an error must not mark the project dirty");
 }
 
-/// Importing a Live set fills the arrangement: markers and the signature map.
+/// Arrangement song markers and time-signature bar conversion work end-to-end with Undo/Redo.
 #[test]
-fn import_als_adds_markers_and_sig_map() {
-    let set = TempFile::text("als", ALS_SET, true);
-    let mut model = EditorModel::new(clip_project());
+fn arrangement_sig_map_bars_and_markers() {
+    let mut project = clip_project();
+    project.arrangement.sig_map = vec![
+        SigChange {
+            ppq: 0.0,
+            num: 4,
+            den: 4,
+        },
+        SigChange {
+            ppq: 64.0,
+            num: 6,
+            den: 8,
+        },
+    ];
+    let mut model = EditorModel::new(project);
 
-    model
-        .apply(Command::ImportAls {
-            path: set.text_path(),
-        })
-        .expect("import");
+    for (name, ppq) in [("Intro", 0.0), ("Song & Chorus", 64.0), ("Outro", 128.0)] {
+        model
+            .apply(Command::AddMarker {
+                name: name.to_string(),
+                ppq,
+            })
+            .expect("add marker");
+    }
 
     let arrangement = &model.project().arrangement;
     let names: Vec<&str> = arrangement.songs.iter().map(|song| song.name.as_str()).collect();
@@ -391,21 +331,6 @@ fn import_als_adds_markers_and_sig_map() {
     assert_eq!(arrangement.songs[0].start_ppq, 0.0);
     assert_eq!(arrangement.songs[1].start_ppq, 64.0);
     assert_eq!(arrangement.songs[2].start_ppq, 128.0);
-    assert_eq!(
-        arrangement.sig_map,
-        vec![
-            SigChange {
-                ppq: 0.0,
-                num: 4,
-                den: 4
-            },
-            SigChange {
-                ppq: 64.0,
-                num: 6,
-                den: 8
-            },
-        ]
-    );
 
     // The arrangement's axis is in bars, so the editors can label it: 16 bars of 4/4, then 6/8.
     assert_eq!(mosh_app::editor::bars_at(&arrangement.sig_map, 0.0), 0.0);
@@ -413,36 +338,26 @@ fn import_als_adds_markers_and_sig_map() {
     let after = mosh_app::editor::bars_at(&arrangement.sig_map, 67.0);
     assert!((after - 17.0).abs() < 1e-9, "one 6/8 bar later: {after}");
 
-    // A file that is not a set is an error, and the markers already imported survive it.
-    let junk = TempFile::text("als", "this is not a Live set", false);
-    assert!(
-        model
-            .apply(Command::ImportAls {
-                path: junk.text_path()
-            })
-            .is_err()
-    );
-    assert_eq!(model.project().arrangement.songs.len(), 3);
-
-    // SyncSceneNames renames existing scenes, adds missing ones, and undoes cleanly.
     model
-        .apply(Command::SyncSceneNames(vec![
-            "Opening".to_string(),
-            "Verse".to_string(),
-            "Drop".to_string(),
-        ]))
-        .expect("sync scenes");
-    let scene_names: Vec<&str> = model
-        .project()
-        .session
-        .scenes
-        .iter()
-        .take(3)
-        .map(|s| s.name.as_str())
-        .collect();
-    assert_eq!(scene_names, ["Opening", "Verse", "Drop"]);
-    model.apply(Command::Undo).expect("undo sync scenes");
-    assert_ne!(model.project().session.scenes[0].name, "Opening");
+        .apply(Command::RenameMarker {
+            index: 1,
+            name: "Verse".to_string(),
+        })
+        .expect("rename marker");
+    model
+        .apply(Command::MoveMarker {
+            index: 1,
+            ppq: 68.0,
+            snap: false,
+        })
+        .expect("move marker");
+    assert_eq!(model.project().arrangement.songs[1].name, "Verse");
+    assert_eq!(model.project().arrangement.songs[1].start_ppq, 68.0);
+
+    model.apply(Command::Undo).expect("undo move");
+    assert_eq!(model.project().arrangement.songs[1].start_ppq, 64.0);
+    model.apply(Command::RemoveMarker { index: 2 }).expect("remove outro");
+    assert_eq!(model.project().arrangement.songs.len(), 2);
 }
 
 /// A project saves to RON and loads back identical, and a failed open keeps the open project.

@@ -19,7 +19,7 @@ use crate::preview::{
 };
 use crate::settings::AppSettings;
 use crate::shaders_watch::ShaderWatcher;
-use crate::song::{SongDeck, SongState};
+use crate::song::{AsdLoadOutcome, SongDeck, SongState};
 use crate::virtual_out::{SHM_NAME, SPOUT_SENDER_NAME, VirtualOutput};
 use crate::win::WindowHandle;
 
@@ -76,6 +76,12 @@ pub(super) enum Command {
     LoadCustomShader(PathBuf),
     /// Add an `.mp3` / `.wav` song to the built-in player (plays now if idle, else joins Up Next).
     EnqueueSong { path: PathBuf, play_now: bool },
+    /// Attach an Ableton `.asd` warp grid to the active song, or load/queue its companion audio.
+    LoadAsd {
+        audio: Option<PathBuf>,
+        info: mosh_als::AsdInfo,
+        play_now: bool,
+    },
     /// Play / pause the built-in song player.
     SongTogglePlay,
     /// Skip to next queued song (or restart current).
@@ -154,8 +160,8 @@ pub enum UserEvent {
     SongState(SongState),
     /// Files selected in the background Windows Open File dialog.
     PickedSongs(Vec<PathBuf>),
-    /// An Ableton Live Set (`.als`) selected in the background Open File dialog.
-    PickedAls(PathBuf),
+    /// An Ableton `.asd` warp-grid file selected in the background Open File dialog.
+    PickedAsd(PathBuf),
     /// A `.ron` show project selected in the background Open File dialog.
     PickedOpenProject(PathBuf),
     /// A `.ron` destination chosen in the background Save As dialog (`None` when canceled).
@@ -498,6 +504,25 @@ impl RenderThread {
                 let msg = self.song_deck.enqueue(path, play_now);
                 self.status_note(msg);
                 self.send_song_state(true);
+            }
+            Command::LoadAsd {
+                audio,
+                info,
+                play_now,
+            } => {
+                match self.song_deck.load_asd(audio, info, play_now) {
+                    AsdLoadOutcome::Attached(msg) | AsdLoadOutcome::Loading(msg) => {
+                        self.status_note(msg);
+                        self.send_song_state(true);
+                    }
+                    AsdLoadOutcome::BpmOnly { bpm, message } => {
+                        self.core.set_manual_bpm(Some(bpm), Instant::now());
+                        self.status_note(message);
+                    }
+                    AsdLoadOutcome::Unusable(msg) => {
+                        self.status_note(msg);
+                    }
+                }
             }
             Command::SongTogglePlay => {
                 self.song_deck.toggle_play();

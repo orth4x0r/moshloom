@@ -89,14 +89,14 @@ pub fn enable_dark_titlebar(hwnd: isize) {
     }
 }
 
-const AUDIO_FILES_FILTER: &str = "Songs & Ableton (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.als;*.asd)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.als;*.asd\0Audio Songs (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac\0Ableton Files (*.als;*.asd)\0*.als;*.asd\0All Files (*.*)\0*.*\0\0";
+const AUDIO_FILES_FILTER: &str = "Songs & Ableton Warp (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.asd)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.asd\0Audio Songs (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac\0Ableton Warp Grids (*.asd)\0*.asd\0All Files (*.*)\0*.*\0\0";
 
 /// Open the native Windows file picker for audio songs (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`)
-/// or Ableton files (`.als`, `.asd`), multi-select. Never modifies working directory.
+/// or Ableton `.asd` warp-grid files, multi-select. Never modifies working directory.
 pub fn open_audio_files_dialog() -> Vec<std::path::PathBuf> {
     open_files_dialog(
         AUDIO_FILES_FILTER,
-        "Add Song(s) or Ableton Live (.als / .asd) — ilanaVisual\0",
+        "Add Song(s) or Ableton .asd Warp Grid — ilanaVisual\0",
         true,
     )
 }
@@ -107,12 +107,12 @@ pub fn open_folder_in_explorer(dir: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
 }
 
-/// Open the native Windows file picker for an Ableton Live Set (`.als`) or Analysis file (`.asd`).
+/// Open the native Windows file picker for an Ableton Live Sample Analysis / Warp file (`.asd`).
 /// Never modifies the process working directory (`OFN_NOCHANGEDIR`).
-pub fn open_als_file_dialog() -> Option<std::path::PathBuf> {
+pub fn open_asd_file_dialog() -> Option<std::path::PathBuf> {
     open_files_dialog(
-        "Ableton Live Files (*.als;*.asd)\0*.als;*.asd\0Ableton Live Sets (*.als)\0*.als\0Ableton Analysis (*.asd)\0*.asd\0All Files (*.*)\0*.*\0\0",
-        "Import Ableton Live (.als / .asd) — ilanaVisual\0",
+        "Ableton Warp Grid (*.asd)\0*.asd\0All Files (*.*)\0*.*\0\0",
+        "Load Ableton .asd Warp Grid — ilanaVisual\0",
         false,
     )
     .into_iter()

@@ -1394,16 +1394,6 @@ fn screenshots() {
                 ],
                 ..Default::default()
             };
-            harness.state.als_summary = Some(mosh_app::editor::ui::AlsSummary {
-                name: "Spring Tour 2026".to_string(),
-                path: "C:/Sets/Spring Tour 2026.als".to_string(),
-                creator: Some("Ableton Live 12.1".to_string()),
-                bpm: Some(128.0),
-                markers: 6,
-                sigs: 2,
-                scenes: vec!["Intro".to_string(), "Drop".to_string()],
-                audio_files: vec![std::path::PathBuf::from("C:/Sets/Samples/Tour Backing.wav")],
-            });
         }
         harness.state.recent = vec!["C:/shows/spring tour.ron".into(), "C:/shows/demo.ron".into()];
         let preview = synthetic_picture(96, 54, 0x5e_e6_c8_40_90_c0_11);
@@ -2308,4 +2298,60 @@ fn the_motion_page_edits_stage_position_and_beat_motion() {
     sweep(&mut model, &mut harness, columns[0], &[0.2]);
     let xf = model.clip(clip_id).expect("clip").transform;
     assert!(xf.x < -0.1 && xf.y < -0.1 && xf.scale < 0.9 && xf.rotation < -10.0, "{xf:?}");
+}
+
+#[test]
+fn songs_tab_exposes_asd_warp_button_and_strip() {
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.browser_tab = ui::BrowserTab::Songs;
+    harness.idle(&model);
+    harness.idle(&model);
+
+    let browser = harness.state.panel_rects[0].expect("browser rect");
+    let find_pick_asd = |h: &mut Harness, m: &EditorModel, x: f32, y_range: std::ops::RangeInclusive<i32>| -> bool {
+        for y in y_range.step_by(4) {
+            let p = Pos2::new(x, browser.top() + y as f32);
+            let _ = h.pointer(m, p, None);
+            let _ = h.pointer(m, p, Some(true));
+            let _ = h.pointer(m, p, Some(false));
+            let actions = std::mem::take(&mut h.state.actions);
+            if actions.contains(&UiAction::PickAsdFile) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // 1. Top row `+ .asd warp` button below the `8..30` browser tab strip.
+    assert!(
+        find_pick_asd(&mut harness, &model, browser.left() + browser.width() * 0.75, 38..=66),
+        "expected `+ .asd warp` button to emit PickAsdFile (browser={browser:?}, tab={:?})",
+        harness.state.browser_tab
+    );
+
+    // 2. Now Playing card without `.asd`: dedicated warp strip prompts `+ .asd`.
+    harness.state.song = mosh_app::song::SongState {
+        current: Some("Unwarped Track".to_string()),
+        playing: true,
+        duration_s: 180.0,
+        position_s: 12.0,
+        asd_bpm: None,
+        asd_markers: 0,
+        ..Default::default()
+    };
+    harness.idle(&model);
+    assert!(
+        find_pick_asd(&mut harness, &model, browser.center().x, 108..=136),
+        "expected unwarped `.asd` strip in Now Playing card to emit PickAsdFile"
+    );
+
+    // 3. Now Playing card with active `.asd`: warp pill also opens `.asd` picker on click.
+    harness.state.song.asd_bpm = Some(128.0);
+    harness.state.song.asd_markers = 8;
+    harness.idle(&model);
+    assert!(
+        find_pick_asd(&mut harness, &model, browser.center().x, 108..=136),
+        "expected active `.asd` strip in Now Playing card to emit PickAsdFile"
+    );
 }

@@ -134,10 +134,21 @@ impl DecodedTrack {
     /// Load an `.mp3`, `.wav`, `.flac`, `.ogg`, or `.m4a` file. Short/medium tracks decode into
     /// compact stereo `i16` PCM with a 96-bin peak waveform; long mixes stream from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load_with_asd(path, None)
+    }
+
+    /// Load an audio file with an explicit Ableton `.asd` warp grid override, or auto-discover
+    /// a sibling `.asd` sidecar when `asd_override` is `None`.
+    pub fn load_with_asd(
+        path: impl AsRef<Path>,
+        asd_override: Option<mosh_als::AsdInfo>,
+    ) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let name = display_name(&path);
-        let asd = mosh_als::find_companion_asd(&path)
-            .and_then(|p| mosh_als::read_asd(&p).ok())
+        let asd = asd_override
+            .or_else(|| {
+                mosh_als::find_companion_asd(&path).and_then(|p| mosh_als::read_asd(&p).ok())
+            })
             .filter(|info| info.bpm.is_some() || !info.warp_markers.is_empty());
 
         // Probe metadata first so very long DJ sets stream cleanly without a multi-GB RAM spike.
@@ -266,10 +277,11 @@ struct PlaybackControl {
     frame_pos: AtomicUsize,
     seek_target: AtomicU64, // u64::MAX = no pending seek, else target frame index
     volume_bits: AtomicU32,
+    asd: Mutex<Option<mosh_als::AsdInfo>>,
 }
 
 impl PlaybackControl {
-    fn new(volume: f32) -> Self {
+    fn new(volume: f32, asd: Option<mosh_als::AsdInfo>) -> Self {
         PlaybackControl {
             playing: AtomicBool::new(true),
             stop: AtomicBool::new(false),
@@ -277,6 +289,7 @@ impl PlaybackControl {
             frame_pos: AtomicUsize::new(0),
             seek_target: AtomicU64::new(u64::MAX),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            asd: Mutex::new(asd),
         }
     }
 
@@ -300,21 +313,20 @@ struct ActivePlayback {
 
 impl ActivePlayback {
     fn start(track: DecodedTrack, volume: f32) -> Self {
-        let ctl = Arc::new(PlaybackControl::new(volume));
+        let ctl = Arc::new(PlaybackControl::new(volume, track.asd.clone()));
         let (tx, rx) = sync_channel::<AudioBlock>(BLOCK_QUEUE);
         let t_ctl = Arc::clone(&ctl);
         let sample_rate = track.sample_rate;
-        let t_asd = track.asd.clone();
         let storage = track.storage.clone();
         let path = track.path.clone();
         let thread = std::thread::Builder::new()
             .name("mosh-song-audio".into())
             .spawn(move || match storage {
                 TrackStorage::InMemory(frames) => {
-                    playback_loop_memory(frames, sample_rate, t_asd, t_ctl, tx)
+                    playback_loop_memory(frames, sample_rate, t_ctl, tx)
                 }
                 TrackStorage::Streaming { total_frames } => {
-                    playback_loop_streaming(path, sample_rate, total_frames, t_asd, t_ctl, tx)
+                    playback_loop_streaming(path, sample_rate, total_frames, t_ctl, tx)
                 }
             })
             .ok();
@@ -323,6 +335,13 @@ impl ActivePlayback {
             ctl,
             rx,
             thread,
+        }
+    }
+
+    fn set_asd(&mut self, info: mosh_als::AsdInfo) {
+        self.track.asd = Some(info.clone());
+        if let Ok(mut guard) = self.ctl.asd.lock() {
+            *guard = Some(info);
         }
     }
 
@@ -369,6 +388,28 @@ impl Drop for ActivePlayback {
 enum LoadResult {
     Ready { seq: u64, track: DecodedTrack, play_now: bool },
     Failed { seq: u64, name: String, error: String },
+}
+
+/// Outcome of loading or attaching an Ableton `.asd` warp file onto [`SongDeck`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AsdLoadOutcome {
+    /// Warp grid attached live onto the currently loaded song without interrupting playback.
+    Attached(String),
+    /// Companion audio is decoding (or appended to Up Next) with the `.asd` warp grid attached.
+    Loading(String),
+    /// No companion audio was found alongside the `.asd`, so only the warp tempo is available.
+    BpmOnly { bpm: f32, message: String },
+    /// Neither companion audio nor usable tempo/markers were found inside the `.asd`.
+    Unusable(String),
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
 }
 
 /// Manages the currently playing song, background decoding, volume, and the Up-Next song queue.
@@ -434,7 +475,7 @@ impl SongDeck {
     pub fn enqueue(&mut self, path: PathBuf, force_play_now: bool) -> String {
         let name = display_name(&path);
         if force_play_now || (self.active.is_none() && self.pending_gen.is_none()) {
-            self.start_decode(path, true);
+            self.start_decode(path, true, None);
             format!("loading song: {name}")
         } else {
             self.queue.push_back(path);
@@ -442,11 +483,72 @@ impl SongDeck {
         }
     }
 
+    /// Attach an Ableton `.asd` warp grid to the active song, or load/queue its companion audio.
+    pub fn load_asd(
+        &mut self,
+        audio: Option<PathBuf>,
+        info: mosh_als::AsdInfo,
+        play_now: bool,
+    ) -> AsdLoadOutcome {
+        let has_grid = info.bpm.is_some() || !info.warp_markers.is_empty();
+        if has_grid
+            && let Some(active) = self.active.as_mut()
+            && audio
+                .as_deref()
+                .is_none_or(|p| paths_match(p, &active.track.path))
+        {
+            let title = active.track.name.clone();
+            let bpm_note = info
+                .bpm
+                .map(|b| format!("{b:.1} BPM, "))
+                .unwrap_or_default();
+            let markers = info.warp_markers.len();
+            active.set_asd(info);
+            return AsdLoadOutcome::Attached(format!(
+                "attached Ableton .asd warp grid ({bpm_note}{markers} markers) to {title}"
+            ));
+        }
+
+        if let Some(audio) = audio {
+            let name = display_name(&audio);
+            let grid_note = info
+                .bpm
+                .map(|b| {
+                    format!(
+                        " with .asd warp grid ({b:.1} BPM, {} markers)",
+                        info.warp_markers.len()
+                    )
+                })
+                .unwrap_or_else(|| " via Ableton .asd companion audio".to_string());
+            if play_now || (self.active.is_none() && self.pending_gen.is_none()) {
+                self.start_decode(audio, true, has_grid.then_some(info));
+                return AsdLoadOutcome::Loading(format!("loading {name}{grid_note}"));
+            }
+            self.queue.push_back(audio);
+            return AsdLoadOutcome::Loading(format!(
+                "added to Up Next queue (#{}): {name}",
+                self.queue.len()
+            ));
+        }
+
+        if let Some(bpm) = info.bpm {
+            let markers = info.warp_markers.len();
+            return AsdLoadOutcome::BpmOnly {
+                bpm,
+                message: format!(
+                    "applied .asd tempo: {bpm:.1} BPM ({markers} warp markers) — load a song or place matching audio beside it for full warp sync"
+                ),
+            };
+        }
+
+        AsdLoadOutcome::Unusable("no companion audio or warp tempo found in .asd".to_string())
+    }
+
     /// Jump immediately to queued song `index` (removing it from Up Next).
     pub fn play_queued(&mut self, index: usize) -> Option<String> {
         let path = self.queue.remove(index)?;
         let name = display_name(&path);
-        self.start_decode(path, true);
+        self.start_decode(path, true, None);
         Some(format!("loading queued song: {name}"))
     }
 
@@ -459,7 +561,7 @@ impl SongDeck {
     pub fn next_song(&mut self) -> Option<String> {
         if let Some(path) = self.queue.pop_front() {
             let name = display_name(&path);
-            self.start_decode(path, true);
+            self.start_decode(path, true, None);
             Some(format!("next song: {name}"))
         } else if let Some(active) = self.active.as_ref() {
             active.seek_s(0.0);
@@ -475,7 +577,7 @@ impl SongDeck {
             let next = !active.is_playing();
             active.set_playing(next);
         } else if let Some(path) = self.queue.pop_front() {
-            self.start_decode(path, true);
+            self.start_decode(path, true, None);
         }
     }
 
@@ -547,7 +649,7 @@ impl SongDeck {
                     if self.active.is_none() {
                         if let Some(next_path) = self.queue.pop_front() {
                             let next_name = display_name(&next_path);
-                            self.start_decode(next_path, true);
+                            self.start_decode(next_path, true, None);
                             notes.push(format!("advancing queue -> {next_name}"));
                         } else {
                             self.loaded_flag.store(false, Ordering::Release);
@@ -575,7 +677,7 @@ impl SongDeck {
                 // Drop finished playback so subsequent 16 ms ticks do not re-enter auto-advance
                 // while the next queued track is decoding on a background thread.
                 self.active = None;
-                self.start_decode(next_path, true);
+                self.start_decode(next_path, true, None);
                 notes.push(format!("advancing queue -> {next_name}"));
             } else if let Some(active) = self.active.as_ref() {
                 active.seek_s(0.0);
@@ -627,7 +729,12 @@ impl SongDeck {
         self.song_changes = self.song_changes.wrapping_add(1);
     }
 
-    fn start_decode(&mut self, path: PathBuf, play_now: bool) {
+    fn start_decode(
+        &mut self,
+        path: PathBuf,
+        play_now: bool,
+        asd_override: Option<mosh_als::AsdInfo>,
+    ) {
         self.decode_gen = self.decode_gen.wrapping_add(1);
         let seq = self.decode_gen;
         self.pending_gen = Some(seq);
@@ -636,7 +743,7 @@ impl SongDeck {
         let _ = std::thread::Builder::new()
             .name("mosh-song-decode".into())
             .spawn(move || {
-                let res = match DecodedTrack::load(&path) {
+                let res = match DecodedTrack::load_with_asd(&path, asd_override) {
                     Ok(track) => LoadResult::Ready { seq, track, play_now },
                     Err(error) => LoadResult::Failed { seq, name, error },
                 };
@@ -703,7 +810,6 @@ fn push_analysis_blocks(
 fn playback_loop_memory(
     frames: Arc<Vec<[i16; 2]>>,
     sample_rate: u32,
-    asd: Option<mosh_als::AsdInfo>,
     ctl: Arc<PlaybackControl>,
     tx: SyncSender<AudioBlock>,
 ) {
@@ -740,7 +846,9 @@ fn playback_loop_memory(
                 if let Some(w) = wave.as_mut() {
                     w.reset();
                 }
-                if let Some(info) = asd.as_ref() {
+                if let Ok(guard) = ctl.asd.lock()
+                    && let Some(info) = guard.as_ref()
+                {
                     let time_s = cursor as f64 / f64::from(sample_rate);
                     if let Some(transport) = info.transport_at(time_s, cursor as u64, false) {
                         let _ = tx.try_send(AudioBlock {
@@ -774,7 +882,11 @@ fn playback_loop_memory(
             w.write_i16_stereo(slice, vol);
         }
 
-        push_analysis_blocks(slice, cursor, sample_rate, asd.as_ref(), &tx);
+        {
+            let guard = ctl.asd.lock().ok();
+            let asd_ref = guard.as_ref().and_then(|g| g.as_ref());
+            push_analysis_blocks(slice, cursor, sample_rate, asd_ref, &tx);
+        }
 
         cursor = end;
         ctl.frame_pos.store(cursor, Ordering::Relaxed);
@@ -794,7 +906,6 @@ fn playback_loop_streaming(
     path: PathBuf,
     sample_rate: u32,
     total_frames: usize,
-    asd: Option<mosh_als::AsdInfo>,
     ctl: Arc<PlaybackControl>,
     tx: SyncSender<AudioBlock>,
 ) {
@@ -952,7 +1063,11 @@ fn playback_loop_streaming(
             w.write_i16_stereo(&chunk_buf, vol);
         }
 
-        push_analysis_blocks(&chunk_buf, cursor, sample_rate, asd.as_ref(), &tx);
+        {
+            let guard = ctl.asd.lock().ok();
+            let asd_ref = guard.as_ref().and_then(|g| g.as_ref());
+            push_analysis_blocks(&chunk_buf, cursor, sample_rate, asd_ref, &tx);
+        }
 
         cursor = cursor.saturating_add(chunk_buf.len());
         ctl.frame_pos.store(cursor, Ordering::Relaxed);
@@ -1289,5 +1404,62 @@ mod tests {
         let _ = std::fs::remove_file(&p2);
         let _ = std::fs::remove_file(&p3);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn loads_companion_asd_and_hot_attaches_warp_grid() {
+        let dir = std::env::temp_dir().join(format!(
+            "ilana_song_asd_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let wav = dir.join("WarpTrack.wav");
+        let asd = dir.join("WarpTrack.wav.asd");
+        let plain_wav = dir.join("PlainTrack.wav");
+        write_tiny_wav(&wav, 44_100, 4_096);
+        write_tiny_wav(&plain_wav, 44_100, 44_100);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"\x00\x00\x00\x00SampleAnalysis\x00\x01\x00\x00\x00");
+        for (sec, beat) in [(0.25_f64, 0.0_f64), (2.125, 4.0), (4.0, 8.0)] {
+            payload.extend_from_slice(b"WarpMarker\0");
+            payload.extend_from_slice(&4u32.to_le_bytes());
+            payload.extend_from_slice(&sec.to_le_bytes());
+            payload.extend_from_slice(&beat.to_le_bytes());
+        }
+        std::fs::write(&asd, &payload).expect("write binary asd");
+
+        // Auto-discovers companion `.wav.asd` when loading the audio file directly.
+        let track = DecodedTrack::load(&wav).expect("load wav with sibling asd");
+        let loaded_asd = track.asd.expect("sibling .asd loaded");
+        assert!((loaded_asd.bpm.expect("asd bpm") - 128.0).abs() < 0.05);
+        assert_eq!(loaded_asd.warp_markers.len(), 3);
+
+        // Hot-attaches an `.asd` warp grid onto a currently loaded song without interrupting it.
+        let mut deck = SongDeck::new();
+        let _ = deck.enqueue(plain_wav.clone(), true);
+        let start = Instant::now();
+        while deck.state().current.as_deref() != Some("PlainTrack")
+            && start.elapsed() < Duration::from_secs(3)
+        {
+            let _ = deck.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(deck.state().current.as_deref(), Some("PlainTrack"));
+        assert_eq!(deck.state().asd_bpm, None);
+
+        let info = mosh_als::read_asd(&asd).expect("read asd");
+        let outcome = deck.load_asd(None, info, false);
+        assert!(matches!(outcome, AsdLoadOutcome::Attached(_)));
+        let st = deck.state();
+        assert!((st.asd_bpm.expect("attached bpm") - 128.0).abs() < 0.05);
+        assert_eq!(st.asd_markers, 3);
+
+        deck.eject();
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = deck.poll();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

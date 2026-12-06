@@ -21,7 +21,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::core::{default_project, window_title};
 use crate::editor::model::{ClipSource, Command as EditorCommand, EditorError, EditorOutcome};
-use crate::editor::ui::{AlsSummary, BrowserTab, StageDisplay, StageInfo, UiAction};
+use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
     Area, Chrome, LayerMix, MonitorInfo, OutputMode, SavedLayout, SavedWindow, StageWindow,
@@ -94,7 +94,6 @@ impl Shell {
         proxy: EventLoopProxy<UserEvent>,
         fps: u32,
         gpu_override: Option<GpuChoice>,
-        als_summary: Option<AlsSummary>,
         startup_songs: Vec<PathBuf>,
     ) -> Shell {
         let mut settings = AppSettings::load();
@@ -123,11 +122,7 @@ impl Shell {
         } else {
             editor_ui.show_quickstart = true;
         }
-        if let Some(summary) = als_summary {
-            editor_ui.als_path = summary.path.clone();
-            editor_ui.als_summary = Some(summary);
-            editor_ui.browser_tab = BrowserTab::Songs;
-        } else if !startup_songs.is_empty() {
+        if !startup_songs.is_empty() {
             editor_ui.browser_tab = BrowserTab::Songs;
         }
         let mut model = EditorModel::new(project).with_path(path);
@@ -628,13 +623,13 @@ impl Shell {
                             }
                         });
                 }
-                UiAction::PickAlsFile => {
+                UiAction::PickAsdFile => {
                     let proxy = self.proxy.clone();
                     let _ = std::thread::Builder::new()
-                        .name("mosh-als-picker".into())
+                        .name("mosh-asd-picker".into())
                         .spawn(move || {
-                            if let Some(path) = crate::win::open_als_file_dialog() {
-                                let _ = proxy.send_event(UserEvent::PickedAls(path));
+                            if let Some(path) = crate::win::open_asd_file_dialog() {
+                                let _ = proxy.send_event(UserEvent::PickedAsd(path));
                             }
                         });
                 }
@@ -679,10 +674,6 @@ impl Shell {
                     self.editor_ui.preview_expanded = false;
                     self.layout_dirty = true;
                     changed_output = true;
-                }
-                UiAction::ImportAlsFile(path) => self.import_als_path(path),
-                UiAction::EnqueueSongPath { path, play_now } => {
-                    self.send(Command::EnqueueSong { path, play_now });
                 }
                 UiAction::SongTogglePlay => self.send(Command::SongTogglePlay),
                 UiAction::SongNext => self.send(Command::SongNext),
@@ -1016,9 +1007,6 @@ impl Shell {
                     video: None,
                 }]);
             }
-            "als" => {
-                self.import_als_path(path);
-            }
             "asd" => {
                 self.import_asd_path(path);
             }
@@ -1027,31 +1015,8 @@ impl Shell {
             }
             _ => {
                 self.model.note(format!(
-                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · als/asd · mp4/mov/png/jpg/webp · wgsl · ron)"
+                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · asd · mp4/mov/png/jpg/webp · wgsl · ron)"
                 ));
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.request_paint(Instant::now());
-                }
-            }
-        }
-    }
-
-    fn import_als_path(&mut self, path: PathBuf) {
-        let path_str = path.to_string_lossy().to_string();
-        self.editor_ui.als_path = path_str.clone();
-        match mosh_als::read_als(&path) {
-            Ok(info) => {
-                self.editor_ui.als_summary = Some(als_summary_from(&path, &info));
-                self.editor_ui.browser_tab = BrowserTab::Songs;
-                self.editor_ui.perform_mode = false;
-                if !self.model.panels().browser {
-                    self.run_editor_commands(vec![EditorCommand::SetBrowser(true)]);
-                }
-                self.run_editor_commands(vec![EditorCommand::ImportAls { path: path_str }]);
-            }
-            Err(err) => {
-                self.model
-                    .note(format!("could not import {}: {err}", path.display()));
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
@@ -1067,32 +1032,11 @@ impl Shell {
         }
         match mosh_als::read_asd(&path) {
             Ok(info) => {
-                if let Some(audio) = info.companion_audio {
-                    let title = crate::song::display_name(&audio);
-                    let detail = match info.bpm {
-                        Some(bpm) => format!(
-                            "loading {title} with Ableton .asd warp grid ({bpm:.1} BPM, {} markers)",
-                            info.warp_markers.len()
-                        ),
-                        None => format!("loading {title} via Ableton .asd companion audio"),
-                    };
-                    self.model.note(detail);
-                    self.send(Command::EnqueueSong {
-                        path: audio,
-                        play_now: false,
-                    });
-                } else if let Some(bpm) = info.bpm {
-                    self.send(Command::SetManualBpm(Some(bpm)));
-                    self.model.note(format!(
-                        "applied .asd tempo: {bpm:.1} BPM ({} warp markers) — place matching .wav/.mp3 beside it to play audio",
-                        info.warp_markers.len()
-                    ));
-                } else {
-                    self.model.note(format!(
-                        "no companion .wav/.mp3 or warp tempo found for {}",
-                        path.display()
-                    ));
-                }
+                self.send(Command::LoadAsd {
+                    audio: info.companion_audio.clone(),
+                    info,
+                    play_now: false,
+                });
             }
             Err(err) => {
                 self.model
@@ -1611,7 +1555,6 @@ impl ApplicationHandler<UserEvent> for Shell {
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_default();
                     match ext.as_str() {
-                        "als" => self.import_als_path(path),
                         "asd" => self.import_asd_path(path),
                         _ => self.send(Command::EnqueueSong {
                             path,
@@ -1623,13 +1566,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     editor.request_paint(Instant::now());
                 }
             }
-            UserEvent::PickedAls(path) => {
-                if mosh_als::asd::is_asd_path(&path) {
-                    self.import_asd_path(path);
-                } else {
-                    self.import_als_path(path);
-                }
-            }
+            UserEvent::PickedAsd(path) => self.import_asd_path(path),
             UserEvent::PickedOpenProject(path) => {
                 let s = path.to_string_lossy().to_string();
                 self.editor_ui.project_path = s.clone();
@@ -1727,26 +1664,12 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 }
 
-fn als_summary_from(path: &Path, info: &mosh_als::AlsInfo) -> AlsSummary {
-    AlsSummary {
-        name: crate::song::display_name(path),
-        path: path.to_string_lossy().to_string(),
-        creator: info.creator.clone(),
-        bpm: info.initial_bpm(),
-        markers: info.locators.len(),
-        sigs: info.time_signatures.len(),
-        scenes: info.scenes.clone(),
-        audio_files: info.audio_files.clone(),
-    }
-}
-
-/// Run the app: the project (`.ron`), Live set (`.als`), or song (`.mp3`/`.wav`) from the first
-/// argument, or the default Autopilot show.
+/// Run the app: the project (`.ron`), Ableton warp file (`.asd`), or song (`.mp3`/`.wav`) from
+/// the first argument, or the default Autopilot show.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (path, fps) = parse_args(&args);
     let gpu_override = parse_gpu_arg(&args);
-    let mut als_summary = None;
     let mut startup_songs = Vec::new();
     let (project, path, note) = match path {
         None => (default_project(), None, None),
@@ -1762,30 +1685,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (default_project(), None, None)
             } else {
                 match ext.as_str() {
-                    "als" => {
-                        let mut project = default_project();
-                        match mosh_als::read_als(&p) {
-                            Ok(info) => {
-                                let summary = als_summary_from(&p, &info);
-                                let note = format!(
-                                    "imported {} ({} markers, {} time sigs, {} audio clips)",
-                                    summary.name,
-                                    summary.markers,
-                                    summary.sigs,
-                                    summary.audio_files.len()
-                                );
-                                project.arrangement.songs = info.locators;
-                                project.arrangement.sig_map = info.time_signatures;
-                                als_summary = Some(summary);
-                                (project, None, Some(note))
-                            }
-                            Err(error) => (
-                                project,
-                                None,
-                                Some(format!("Live set {path} could not be imported ({error})")),
-                            ),
-                        }
-                    }
                     "asd" => match mosh_als::read_asd(&p) {
                         Ok(info) => {
                             if let Some(audio) = info.companion_audio {
@@ -1850,7 +1749,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy,
         fps,
         gpu_override,
-        als_summary,
         startup_songs,
     );
     event_loop.run_app(&mut shell)?;

@@ -255,7 +255,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(
-            "Add / queue .mp3 / .wav songs or import Ableton .als / .asd files.\nSibling .asd warp markers auto-lock BPM & beat grid.",
+            "Add / queue songs (.mp3, .wav, .flac, .ogg, .m4a) or Ableton .asd warp files.\nSibling .asd warp markers auto-lock exact BPM & beat grid.",
         );
     painter.rect_filled(
         song_btn_rect,
@@ -335,19 +335,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(match status.source.0 {
             SourceKind::Song => {
-                "Built-in Song player: playing audio to speakers & driving visuals in sync.\nClick to open the Songs & Queue tab."
+                "Built-in Song player: playing audio to speakers & driving visuals in sync (with .asd warp lock when available).\nClick to open the Songs & Queue tab."
             }
             SourceKind::Plugin => {
-                "Ableton Live Tap plugin on master: audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
+                "Audio bridge (ilanaVisual Tap on master): audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
             }
             SourceKind::Loopback if is_line_in => {
-                "Line-In / Microphone audio input: listening to your selected capture device.\nClick to open the Songs tab, or click '+Song' / drop an .mp3 or .wav file."
+                "Line-In / Microphone audio input: listening to your selected capture device.\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
             }
             SourceKind::Loopback => {
-                "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+Song' / drop an .mp3 or .wav file."
+                "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
             }
             SourceKind::Silent => {
-                "No audio detected yet.\nClick '+Song' or drop an .mp3/.wav file, or play music on your PC."
+                "No audio detected yet.\nClick '+' or drop an audio / .asd file, use the Tap bridge, or sync via MIDI."
             }
         });
     if source_resp.clicked() {
@@ -530,8 +530,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
 
     if plan.song > 0.0 {
-        let area = group(&mut x, plan.song, "SONG");
         let has_song = state.song.current.is_some();
+        let song_caption = if has_song && state.song.asd_bpm.is_some() {
+            "SONG · ASD"
+        } else {
+            "SONG"
+        };
+        let area = group(&mut x, plan.song, song_caption);
         let text_area = if has_song {
             let play_r = Rect::from_min_size(area.min, Vec2::new(26.0, area.height()));
             let playing = state.song.playing;
@@ -578,6 +583,31 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             theme::body(),
             if name.is_some() { theme::TEXT } else { theme::FAINT },
         );
+        if let Some(title) = name {
+            let tip = if let Some(bpm) = state.song.asd_bpm {
+                format!(
+                    "{title}\nAbleton .asd warp grid: {bpm:.1} BPM ({} markers)\nClick to open Songs & .asd Warp tab",
+                    state.song.asd_markers
+                )
+            } else if has_song {
+                format!(
+                    "{title}\nNo .asd warp grid attached — drop or load a matching .asd file to lock Ableton's beat grid.\nClick to open Songs & .asd Warp tab"
+                )
+            } else {
+                format!("{title}\nClick to open Songs tab")
+            };
+            let info_resp = ui
+                .interact(text_area, ui.scope_id().with("top_song_info"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if info_resp.clicked() {
+                state.perform_mode = false;
+                state.browser_tab = crate::editor::ui::BrowserTab::Songs;
+                if !model.panels().browser {
+                    out.push(Command::SetBrowser(true));
+                }
+            }
+        }
     }
 
     // Intensity: the continuous meter, and the level 1-4 it was quantized to.

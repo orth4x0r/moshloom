@@ -12,6 +12,5 @@ flate2 = "1.1"
 quick-xml = "0.42"
 
 [dev-dependencies]
-# The tests generate minimal gzipped `.als` fixtures at run time, so the encoder
-# has to be available to the integration tests too.
+# `tests/asd.rs` generates a gzipped-XML `.asd` fixture at run time.
 flate2 = "1.1"

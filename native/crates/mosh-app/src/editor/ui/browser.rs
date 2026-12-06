@@ -7,15 +7,16 @@
 //!   be put away. A filter opens every group that has a match.
 //!   Drag one onto a session slot or an arrangement lane to make a clip; double-click to use it
 //!   for the selected clip.
+//! * **Songs**: built-in Song Player, Up-Next queue, and Ableton `.asd` warp-grid sync.
 //! * **Presets**: saved looks. Drag one to make a clip of it; double-click to put it on the
 //!   selected clip.
-//! * **Show**: the project file (new, open, save, the recent list) and the Live-set import.
+//! * **Show**: the project file (new, open, save, the recent list) and panel layout.
 
 use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
 use mosh_core::EffectKind;
 
 use crate::core::SourceKind;
-use crate::editor::model::{ClipSource, Command, EditorModel, View, catalog, new_clip};
+use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
 use crate::editor::ui::{
@@ -48,9 +49,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         &[
             "Visualizers and shader packs (drag to slot or lane)",
             "Post-processing FX devices (click to add or drag to slot)",
-            "Built-in .mp3 / .wav Song Player & Up-Next Queue",
+            "Built-in Song Player, Up-Next Queue, and Ableton .asd warp-grid sync",
             "Saved clip look presets",
-            "Project file, recent shows, and Ableton Live (.als) import",
+            "Project file, recent shows, and panel layout",
         ],
     ) {
         state.browser_tab = tabs[index];
@@ -117,7 +118,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .show(ui, |ui| match state.browser_tab {
             BrowserTab::Visuals => draw_visuals(ui, state, model, &filter, out),
             BrowserTab::Fx => draw_fx(ui, state, model, &filter, out),
-            BrowserTab::Songs => draw_songs(ui, state, model, out),
+            BrowserTab::Songs => draw_songs(ui, state, model),
             BrowserTab::Presets => draw_presets(ui, state, model, &filter, out),
             BrowserTab::Show => show_file(ui, state, model, out),
         });
@@ -442,17 +443,16 @@ fn format_mm_ss(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-/// Built-in `.mp3` / `.wav` Song Player, Up-Next Queue, and Ableton Live Set (`.als`) importer.
+/// Built-in `.mp3` / `.wav` / `.flac` Song Player, Up-Next Queue, and Ableton `.asd` warp-grid sync.
 fn draw_songs(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
     model: &EditorModel,
-    out: &mut Vec<Command>,
 ) {
     let avail = ui.available_width();
     ui.add_space(2.0);
 
-    // Where songs come from: two equal, quiet buttons.
+    // Where songs and warp grids come from: two equal buttons.
     let (row, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
     let half = (avail - 4.0) * 0.5;
     if widgets::flat_button(
@@ -463,7 +463,7 @@ fn draw_songs(
         false,
     )
     .on_hover_text(
-        "Pick one or more songs (mp3, wav, flac, ogg, m4a), or drop them on the window.\nThe first plays at once; the rest join the queue.",
+        "Pick songs (.mp3, .wav, .flac, .ogg, .m4a), or drop them anywhere.\nSibling Ableton .asd files auto-lock exact warp markers & BPM.",
     )
     .clicked()
     {
@@ -472,16 +472,16 @@ fn draw_songs(
     if widgets::flat_button(
         ui,
         Rect::from_min_size(Pos2::new(row.right() - half, row.top()), Vec2::new(half, 24.0)),
-        "song_import_als",
-        "+ Ableton set",
+        "song_load_asd",
+        "+ .asd warp",
         false,
     )
     .on_hover_text(
-        "Import an Ableton Live 9–12 set (.als) or sample analysis (.asd):\n- .als imports song markers, time signatures, BPM, scenes & audio clips\n- .asd loads companion audio & locks exact Ableton warp-marker beat grid",
+        "Load an Ableton .asd warp-grid file:\n- Auto-loads its companion audio file when present\n- Attaches live onto the playing song without interrupting playback",
     )
     .clicked()
     {
-        state.actions.push(UiAction::PickAlsFile);
+        state.actions.push(UiAction::PickAsdFile);
     }
     ui.add_space(6.0);
 
@@ -510,7 +510,7 @@ fn draw_songs(
             0.0
         };
 
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 150.0), Sense::hover());
+        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 172.0), Sense::hover());
         ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
         let inner = card.shrink2(Vec2::new(10.0, 8.0));
         // Eject button top-right.
@@ -519,13 +519,7 @@ fn draw_songs(
             Pos2::new(inner.right() - eject_w, inner.top() - 1.0),
             Vec2::new(eject_w, 18.0),
         );
-        let warp_inline = inner.width() >= 165.0;
-        let badge_w = 54.0;
-        let status_right = if state.song.asd_bpm.is_some() && warp_inline {
-            eject_rect.left() - badge_w - 8.0
-        } else {
-            eject_rect.left() - 4.0
-        };
+        let status_right = eject_rect.left() - 4.0;
         let status_lbl = if playing { "Playing" } else { "Paused" };
         clipped_text(
             ui.painter(),
@@ -538,37 +532,9 @@ fn draw_songs(
             theme::small(),
             if playing { theme::ACCENT } else { theme::AMBER },
         );
-        let draw_warp = |ui: &mut egui::Ui, badge_rect: Rect, asd_bpm: f32| {
-            clipped_text(
-                ui.painter(),
-                badge_rect,
-                Align2::CENTER_CENTER,
-                &format!("Warp {asd_bpm:.0}"),
-                theme::tiny(),
-                theme::DIM,
-            );
-            ui.interact(
-                badge_rect,
-                ui.scope_id().with("song_asd_badge"),
-                Sense::hover(),
-            )
-            .on_hover_text(format!(
-                "Ableton warp grid active: {asd_bpm:.1} BPM ({} warp markers)",
-                state.song.asd_markers
-            ));
-        };
-        if let Some(asd_bpm) = state.song.asd_bpm
-            && warp_inline
-        {
-            let badge_rect = Rect::from_min_size(
-                Pos2::new(eject_rect.left() - badge_w - 4.0, inner.top() - 1.0),
-                Vec2::new(badge_w, 18.0),
-            );
-            draw_warp(ui, badge_rect, asd_bpm);
-        }
 
         let eject_resp = widgets::ghost_button(ui, eject_rect, "song_eject", "Eject", theme::FAINT, true)
-            .on_hover_text("Eject song and return audio input to Live / System Loopback");
+            .on_hover_text("Eject song and return audio input to Tap bridge / System Loopback");
         if eject_resp.clicked() {
             state.actions.push(UiAction::SongEject);
         }
@@ -587,9 +553,94 @@ fn draw_songs(
             theme::TEXT,
         );
 
+        // Dedicated clickable Ableton `.asd` warp-grid strip.
+        let warp_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.top() + 38.0),
+            Vec2::new(inner.width(), 20.0),
+        );
+        let warp_resp = ui
+            .interact(warp_rect, ui.scope_id().with("song_asd_strip"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let warp_resp = if let Some(asd_bpm) = state.song.asd_bpm {
+            let markers = state.song.asd_markers;
+            let fill = if warp_resp.hovered() {
+                theme::alpha(theme::ACCENT, 0.28)
+            } else {
+                theme::ACCENT_DIM
+            };
+            ui.painter().rect_filled(warp_rect, theme::RADIUS, fill);
+            ui.painter().rect_stroke(
+                warp_rect,
+                theme::RADIUS,
+                egui::Stroke::new(1.0, theme::alpha(theme::ACCENT, 0.45)),
+                egui::StrokeKind::Inside,
+            );
+            let label = if inner.width() >= 175.0 {
+                if markers > 0 {
+                    format!("ASD Warp · {asd_bpm:.1} BPM · {markers} mk")
+                } else {
+                    format!("ASD Warp · {asd_bpm:.1} BPM")
+                }
+            } else {
+                format!("ASD · {asd_bpm:.0} BPM")
+            };
+            clipped_text(
+                ui.painter(),
+                warp_rect.shrink2(Vec2::new(6.0, 0.0)),
+                Align2::LEFT_CENTER,
+                &label,
+                theme::small(),
+                theme::ACCENT,
+            );
+            warp_resp.on_hover_text(format!(
+                "Ableton .asd warp grid locked: {asd_bpm:.1} BPM ({markers} warp markers).\nVisuals follow Ableton's exact beat grid & tempo changes.\nClick to load a different .asd file."
+            ))
+        } else {
+            let fill = if warp_resp.hovered() { theme::HOVER } else { theme::SLOT };
+            ui.painter().rect_filled(warp_rect, theme::RADIUS, fill);
+            let action_w = 38.0;
+            let left_rect = Rect::from_min_max(
+                Pos2::new(warp_rect.left() + 6.0, warp_rect.top()),
+                Pos2::new(
+                    (warp_rect.right() - action_w - 4.0).max(warp_rect.left() + 12.0),
+                    warp_rect.bottom(),
+                ),
+            );
+            let right_rect = Rect::from_min_max(
+                Pos2::new((warp_rect.right() - action_w).max(warp_rect.left()), warp_rect.top()),
+                Pos2::new(warp_rect.right() - 6.0, warp_rect.bottom()),
+            );
+            clipped_text(
+                ui.painter(),
+                left_rect,
+                Align2::LEFT_CENTER,
+                if state.song.asd_markers > 0 {
+                    "ASD markers active"
+                } else {
+                    "No .asd warp"
+                },
+                theme::tiny(),
+                theme::FAINT,
+            );
+            clipped_text(
+                ui.painter(),
+                right_rect,
+                Align2::RIGHT_CENTER,
+                "+ .asd",
+                theme::small(),
+                if warp_resp.hovered() { theme::ACCENT } else { theme::DIM },
+            );
+            warp_resp.on_hover_text(
+                "Attach an Ableton .asd warp file to lock exact beat & tempo changes.\nTip: placing Song.wav.asd beside Song.wav loads it automatically.",
+            )
+        };
+        if warp_resp.clicked() {
+            state.actions.push(UiAction::PickAsdFile);
+        }
+
         // Interactive waveform + scrub bar.
         let scrub_hit = Rect::from_min_size(
-            Pos2::new(inner.left(), inner.top() + 38.0),
+            Pos2::new(inner.left(), inner.top() + 62.0),
             Vec2::new(inner.width(), 24.0),
         );
         let scrub_resp = ui
@@ -649,7 +700,7 @@ fn draw_songs(
         }
 
         // Time readout.
-        let time_y = inner.top() + 65.0;
+        let time_y = inner.top() + 89.0;
         ui.painter().text(
             Pos2::new(inner.left(), time_y),
             Align2::LEFT_TOP,
@@ -657,15 +708,6 @@ fn draw_songs(
             theme::small(),
             theme::DIM,
         );
-        if let Some(asd_bpm) = state.song.asd_bpm
-            && !warp_inline
-        {
-            let badge_rect = Rect::from_center_size(
-                Pos2::new(inner.center().x, time_y + 7.5),
-                Vec2::new(52.0, 15.0),
-            );
-            draw_warp(ui, badge_rect, asd_bpm);
-        }
         ui.painter().text(
             Pos2::new(inner.right(), time_y),
             Align2::RIGHT_TOP,
@@ -676,7 +718,7 @@ fn draw_songs(
 
         // Speaker volume bar (attenuates speakers only; visuals stay full-scale).
         let vol_rect = Rect::from_min_size(
-            Pos2::new(inner.left(), inner.top() + 83.0),
+            Pos2::new(inner.left(), inner.top() + 107.0),
             Vec2::new(inner.width(), 19.0),
         );
         let vol_resp = ui
@@ -751,21 +793,41 @@ fn draw_songs(
             state.actions.push(UiAction::SongNext);
         }
     } else {
-        let (empty_card, _) = ui.allocate_exact_size(Vec2::new(avail, 48.0), Sense::hover());
+        let (empty_card, _) = ui.allocate_exact_size(Vec2::new(avail, 62.0), Sense::hover());
         ui.painter().rect_filled(empty_card, theme::RADIUS, theme::SLOT);
-        ui.painter().text(
-            Pos2::new(empty_card.center().x, empty_card.top() + 16.0),
+        let empty_text = empty_card.shrink2(Vec2::new(8.0, 0.0));
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(empty_text.left(), empty_card.top() + 6.0),
+                Pos2::new(empty_text.right(), empty_card.top() + 24.0),
+            ),
             Align2::CENTER_CENTER,
             "No song loaded",
             theme::body(),
             theme::DIM,
         );
-        ui.painter().text(
-            Pos2::new(empty_card.center().x, empty_card.top() + 34.0),
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(empty_text.left(), empty_card.top() + 24.0),
+                Pos2::new(empty_text.right(), empty_card.top() + 40.0),
+            ),
             Align2::CENTER_CENTER,
-            "Drop audio files anywhere",
+            "Drop songs or Ableton .asd files",
             theme::small(),
             theme::FAINT,
+        );
+        clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(empty_text.left(), empty_card.top() + 40.0),
+                Pos2::new(empty_text.right(), empty_card.top() + 56.0),
+            ),
+            Align2::CENTER_CENTER,
+            "Sibling .asd auto-locks beat grid",
+            theme::tiny(),
+            theme::alpha(theme::ACCENT, 0.85),
         );
     }
 
@@ -865,190 +927,13 @@ fn draw_songs(
         }
     }
 
-    // Imported Ableton Live Set (.als) summary & quick actions.
-    if let Some(als) = state.als_summary.clone() {
-        ui.add_space(8.0);
-        let (card, _) = ui.allocate_exact_size(Vec2::new(avail, 86.0), Sense::hover());
-        ui.painter().rect_filled(card, theme::RADIUS, theme::RAISED);
-        let inner = card.shrink2(Vec2::new(9.0, 5.0));
-        ui.painter().text(
-            inner.min,
-            Align2::LEFT_TOP,
-            "ABLETON LIVE SET",
-            theme::tiny(),
-            theme::FAINT,
-        );
-        if let Some(creator) = als.creator.as_deref() {
-            let short = creator
-                .strip_prefix("Ableton ")
-                .unwrap_or(creator)
-                .split_whitespace()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ");
-            ui.painter().text(
-                Pos2::new(inner.right(), inner.top()),
-                Align2::RIGHT_TOP,
-                short,
-                theme::small(),
-                theme::FAINT,
-            );
-        }
-        clipped_text(
-            ui.painter(),
-            Rect::from_min_max(
-                Pos2::new(inner.left(), inner.top() + 16.0),
-                Pos2::new(inner.right(), inner.top() + 34.0),
-            ),
-            Align2::LEFT_CENTER,
-            &als.name,
-            theme::strong(),
-            theme::TEXT,
-        );
-        let bpm_str = als
-            .bpm
-            .map(|b| format!("{b:.1} BPM · "))
-            .unwrap_or_default();
-        clipped_text(
-            ui.painter(),
-            Rect::from_min_max(
-                Pos2::new(inner.left(), inner.top() + 34.0),
-                Pos2::new(inner.right(), inner.top() + 50.0),
-            ),
-            Align2::LEFT_CENTER,
-            &format!("{bpm_str}{} markers · {} sigs", als.markers, als.sigs),
-            theme::small(),
-            theme::DIM,
-        );
-
-        let btn_y = inner.bottom() - 19.0;
-        let scene_names: Vec<String> = if !als.scenes.is_empty() {
-            als.scenes.clone()
-        } else {
-            model
-                .project()
-                .arrangement
-                .songs
-                .iter()
-                .map(|m| m.name.clone())
-                .filter(|n| !n.trim().is_empty())
-                .collect()
-        };
-        let has_bpm = als.bpm.is_some();
-        let has_scenes = !scene_names.is_empty();
-        let count = 1 + usize::from(has_bpm) + usize::from(has_scenes);
-        let gap = 3.0;
-        let btn_w = (inner.width() - gap * (count as f32 - 1.0)) / count as f32;
-        let mut bx = inner.left();
-
-        let tl_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-        if widgets::flat_button(ui, tl_rect, "als_timeline", "Timeline", true)
-            .on_hover_text("Switch to Arrangement view to see imported song markers & time signatures")
-            .clicked()
-        {
-            out.push(Command::SelectView(View::Arrangement));
-        }
-        bx += btn_w + gap;
-
-        if let Some(bpm) = als.bpm {
-            let bpm_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-            if widgets::flat_button(ui, bpm_rect, "als_use_bpm", "Use BPM", true)
-                .on_hover_text(format!("Set tempo to {bpm:.1} BPM from this Live set"))
-                .clicked()
-            {
-                state.actions.push(UiAction::SetManualBpm(Some(bpm)));
-            }
-            bx += btn_w + gap;
-        }
-        if has_scenes {
-            let sc_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, 19.0));
-            if widgets::flat_button(ui, sc_rect, "als_sync_scenes", "Scenes", true)
-                .on_hover_text("Sync Live scene / marker names into Session grid rows")
-                .clicked()
-            {
-                out.push(Command::SyncSceneNames(scene_names));
-            }
-        }
-
-        if !als.audio_files.is_empty() {
-            ui.add_space(4.0);
-            let (ahdr, _) = ui.allocate_exact_size(Vec2::new(avail, 20.0), Sense::hover());
-            ui.painter().text(
-                Pos2::new(ahdr.left(), ahdr.center().y),
-                Align2::LEFT_CENTER,
-                format!("AUDIO IN SET · {}", als.audio_files.len()),
-                theme::tiny(),
-                theme::FAINT,
-            );
-            let qa_rect = Rect::from_min_size(
-                Pos2::new(ahdr.right() - 68.0, ahdr.top()),
-                Vec2::new(68.0, 20.0),
-            );
-            let qa_resp = ui
-                .interact(qa_rect, ui.scope_id().with("als_queue_all"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Add all discovered audio clips from this .als set to the Song Queue");
-            ui.painter().text(
-                qa_rect.center(),
-                Align2::CENTER_CENTER,
-                "Queue All",
-                theme::small(),
-                if qa_resp.hovered() {
-                    theme::ACCENT
-                } else {
-                    theme::DIM
-                },
-            );
-            if qa_resp.clicked() {
-                for p in &als.audio_files {
-                    state.actions.push(UiAction::EnqueueSongPath {
-                        path: p.clone(),
-                        play_now: false,
-                    });
-                }
-            }
-
-            for (i, p) in als.audio_files.iter().enumerate() {
-                let title = crate::song::display_name(p);
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(avail, 22.0), Sense::click());
-                let resp = resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("Click to play/queue: {}", p.display()));
-                ui.painter().rect_filled(
-                    r,
-                    theme::RADIUS,
-                    if resp.hovered() {
-                        theme::HOVER
-                    } else {
-                        theme::SLOT
-                    },
-                );
-                clipped_text(
-                    ui.painter(),
-                    r.shrink2(Vec2::new(6.0, 0.0)),
-                    Align2::LEFT_CENTER,
-                    &format!("+  {title}"),
-                    theme::small(),
-                    theme::TEXT,
-                );
-                if resp.clicked() {
-                    state.actions.push(UiAction::EnqueueSongPath {
-                        path: p.clone(),
-                        play_now: i == 0 && state.song.current.is_none(),
-                    });
-                }
-            }
-        }
-    }
-
-    // Audio Input Guide card (wrapping text so nothing clips down to 160px).
+    // Audio Input & Sync Guide card (wrapping text so nothing clips down to 160px).
     ui.add_space(10.0);
     let src = model.status().source.0;
     let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
     let (src_dot, src_name) = match src {
         SourceKind::Song => (theme::ACCENT, "Listening to: this player"),
-        SourceKind::Plugin => (theme::ACCENT, "Listening to: Ableton Live"),
+        SourceKind::Plugin => (theme::ACCENT, "Listening to: audio bridge (Tap)"),
         SourceKind::Loopback if is_line_in => (theme::ACCENT, "Listening to: line-in / mic"),
         SourceKind::Loopback => (theme::WARN, "Listening to: PC audio"),
         SourceKind::Silent => (theme::FAINT, "No audio yet"),
@@ -1066,7 +951,7 @@ fn draw_songs(
     );
     hint(
         ui,
-        "The visuals follow a song played here, whatever the PC is playing, or Ableton Live with ilanaVisual Tap on the master.",
+        "Drive visuals three ways: play songs here (auto-locks sibling Ableton .asd warp grids), send audio through the Tap bridge or PC audio, or play on another device and sync via MIDI.",
     );
 }
 
@@ -1457,17 +1342,6 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
     ) {
         request_destructive(state, model, PendingDestructive::NewShow, out);
     }
-    ui.add_space(2.0);
-    let (row3, _) = ui.allocate_exact_size(Vec2::new(avail, 24.0), Sense::hover());
-    if show_action_btn(
-        ui,
-        row3,
-        "show_import_als",
-        "Import Ableton (.als)…",
-        "Import song markers, time signatures, BPM & audio clips from Ableton Live 9–12",
-    ) {
-        state.actions.push(UiAction::PickAlsFile);
-    }
 
     if !state.recent.is_empty() {
         ui.add_space(theme::GAP * 2.0);
@@ -1519,7 +1393,7 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             Pos2::new(drop_rect.right() - 6.0, drop_rect.bottom() - 6.0),
         ),
         Align2::CENTER_CENTER,
-        "Songs · Ableton · Video · Shaders",
+        "Songs · .asd Warp · Video · Shaders",
         theme::small(),
         theme::DIM,
     );
