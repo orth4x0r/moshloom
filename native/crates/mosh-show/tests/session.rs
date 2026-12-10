@@ -460,3 +460,125 @@ fn removing_layer_preserves_surviving_playing_clips() {
     let plan = show.update(&frame(0.5, 2, EventFlags::empty()), &[]);
     assert_eq!(ids(&plan), vec![Some(1), Some(3)]);
 }
+
+#[test]
+fn autopilot_matches_energy_tiers_evolves_on_phrases_and_swells_layer2() {
+    use mosh_core::{EffectKind, EffectSlot, TransitionKind};
+
+    let mosh_clip = |id: u32, mosh: f32| {
+        let mut c = clip(id);
+        c.effects = vec![EffectSlot {
+            kind: EffectKind::Mosh,
+            amount: mosh,
+            param: 0.0,
+        }];
+        c
+    };
+    let proj = project(
+        ShowMode::Autopilot,
+        vec![
+            mosh_clip(1, 0.50),
+            mosh_clip(2, 0.90),
+            mosh_clip(3, 0.40),
+            mosh_clip(4, 0.85),
+            mosh_clip(11, 0.50),
+            mosh_clip(12, 0.90),
+            mosh_clip(13, 0.40),
+            mosh_clip(14, 0.85),
+        ],
+        grid(
+            &[
+                &[Some(1), Some(11)], // scene 0: calm/mid
+                &[Some(2), Some(12)], // scene 1: peak
+                &[Some(3), Some(13)], // scene 2: calm
+                &[Some(4), Some(14)], // scene 3: peak
+            ],
+            LaunchQuantize::Bar,
+        ),
+    );
+    let mut show = mosh_show::Show::new(proj);
+
+    // Level 1 start: scene 0 launches, Layer 2 accent opacity starts at 0.0 (GPU culled!).
+    let p0 = show.update(&frame(0.0, 1, bar()), &[]);
+    assert_eq!(p0.layers[0].clip, Some(1));
+    assert_eq!(p0.layers[1].opacity, 0.0);
+
+    // DROP to level 4 -> picks peak scene 1 (clip 2), snaps Layer 2 opacity to full immediately.
+    let p_drop = show.update(&frame(4.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert_eq!(p_drop.layers[0].clip, Some(2));
+    assert!((p_drop.layers[1].opacity - 1.0).abs() < 1e-4);
+
+    // BREAKDOWN back to level 1 -> picks calm scene 2 (clip 3) with Crossfade transition.
+    let p_bd = show.update(
+        &frame(8.0, 1, EventFlags::BAR | EventFlags::BREAKDOWN),
+        &[],
+    );
+    assert_eq!(p_bd.layers[0].clip, Some(3));
+    assert_eq!(
+        p_bd.layers[0].transition.map(|t| t.kind),
+        Some(TransitionKind::Crossfade)
+    );
+
+    // Sustained 8+ bars in calm tier followed by PHRASE -> evolves without repeating recent scene 2.
+    let mut ppq = 12.0;
+    for _ in 0..8 {
+        show.update(&frame(ppq, 1, bar()), &[]);
+        ppq += 4.0;
+    }
+    let p_phrase = show.update(&frame(ppq, 1, EventFlags::BAR | EventFlags::PHRASE), &[]);
+    assert_ne!(p_phrase.layers[0].clip, Some(3));
+}
+
+#[test]
+fn autopilot_build_ramps_tension_and_swells_accent_into_drop() {
+    use mosh_core::{EffectKind, EffectSlot, ParamRange};
+
+    let mut c0 = clip(1);
+    c0.ranges = [[ParamRange { lo: 0.1, hi: 0.9 }; 8]; 4];
+    c0.pulse_depth = [0.2; 4];
+    c0.effects = vec![EffectSlot {
+        kind: EffectKind::Mosh,
+        amount: 0.45,
+        param: 0.0,
+    }];
+    let mut c1 = clip(2);
+    c1.effects = vec![EffectSlot {
+        kind: EffectKind::Mosh,
+        amount: 0.90,
+        param: 0.0,
+    }];
+    let proj = project(
+        ShowMode::Autopilot,
+        vec![c0, c1, clip(11), clip(12)],
+        grid(&[&[Some(1), Some(11)], &[Some(2), Some(12)]], LaunchQuantize::Bar),
+    );
+    let mut show = mosh_show::Show::new(proj);
+
+    // Calm start at level 1: Layer 2 starts at 0.0 opacity.
+    let calm = show.update(&frame(0.0, 1, bar()), &[]);
+    assert_eq!(calm.layers[0].clip, Some(1));
+    assert_eq!(calm.layers[1].opacity, 0.0);
+    let base_p0 = calm.layers[0].params.p[0];
+
+    // BUILD_START ramps tension and swells Layer 2 while pushing Layer 0 parameters upward.
+    show.update(&frame(4.0, 1, EventFlags::BAR | EventFlags::BUILD_START), &[]);
+    let mut mid_build = show.update(&frame(8.0, 1, bar()), &[]);
+    for b in 0..2 {
+        mid_build = show.update(&frame(12.0 + f64::from(b) * 4.0, 1, bar()), &[]);
+    }
+    assert!(
+        mid_build.layers[0].params.p[0] > base_p0,
+        "build tension should ramp Layer 0 parameter ({} > {})",
+        mid_build.layers[0].params.p[0],
+        base_p0
+    );
+    assert!(
+        mid_build.layers[1].opacity > 0.2,
+        "build should swell Layer 2 accent opacity ({})",
+        mid_build.layers[1].opacity
+    );
+
+    // DROP releases held build into peak scene 1.
+    let drop = show.update(&frame(20.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert_eq!(drop.layers[0].clip, Some(2));
+}

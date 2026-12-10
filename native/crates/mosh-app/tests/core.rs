@@ -766,3 +766,107 @@ fn scrub_arrangement_in_loopback_and_silent_advances_beat_clock_and_quantized_la
     assert!(launched_at_bar, "Bar-quantized launch stalled after scrub in Silent mode");
 }
 
+#[test]
+fn plugin_playback_start_clears_stale_manual_bpm_and_exits_low_power_idle() {
+    let plugin = Script::with_block(AudioBlock::default());
+    let handle = plugin.clone();
+    let mut core = AppCore::new(
+        default_project(),
+        InputMux::new(Some(Box::new(plugin)), None),
+        Controls::new(Vec::new()),
+    );
+    let t0 = Instant::now();
+
+    // Cold stopped/silent frame enters low_power_idle.
+    let idle = core.step(t0);
+    assert!(idle.low_power_idle, "stopped silent state should enter low_power_idle");
+
+    // Set a manual BPM override (e.g. leftover tap tempo before opening Live).
+    core.set_manual_bpm(Some(138.0), t0 + Duration::from_millis(16));
+    let manual = core.step(t0 + Duration::from_millis(32));
+    assert!(manual.manual_bpm);
+
+    // Rising edge of Ableton Live Tap transport playback clears manual_bpm and exits idle.
+    handle.set_block(transport_block(0.0));
+    let live = core.step(t0 + Duration::from_millis(48));
+    assert_eq!(live.source, SourceKind::Plugin);
+    assert!(!live.manual_bpm, "Ableton playback start should clear stale manual_bpm");
+    assert!(!live.low_power_idle, "playing transport must exit low_power_idle");
+}
+
+struct MockMidiClockControl {
+    snap: Arc<Mutex<Option<mosh_midi::MidiClockSnapshot>>>,
+}
+
+impl ControlSource for MockMidiClockControl {
+    fn poll(&mut self, _out: &mut Vec<ControlEvent>) {}
+
+    fn label(&self) -> &'static str {
+        "mock-midi"
+    }
+
+    fn midi_clock(&self, _now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
+        *self.snap.lock().unwrap()
+    }
+}
+
+#[test]
+fn external_midi_clock_drives_grid_and_clears_stale_manual_bpm() {
+    let snap = Arc::new(Mutex::new(None));
+    let mut core = AppCore::new(
+        default_project(),
+        InputMux::new(None, None),
+        Controls::new(vec![Box::new(MockMidiClockControl {
+            snap: Arc::clone(&snap),
+        })]),
+    );
+    let t0 = Instant::now();
+    core.set_manual_bpm(Some(142.0), t0);
+    assert!(core.step(t0 + Duration::from_millis(16)).manual_bpm);
+
+    // Incoming MIDI Clock Start (126 BPM at beat 0.0 -> 4.1) clears stale manual BPM and locks grid.
+    *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
+        playing: true,
+        bpm: 126.0,
+        ppq: 0.0,
+    });
+    let f0 = core.step(t0 + Duration::from_millis(32));
+    assert!(f0.midi_sync);
+    assert!(!f0.manual_bpm);
+    assert!(!f0.low_power_idle);
+    assert_eq!(f0.analysis.source, TransportSource::Plugin);
+    assert!((f0.analysis.tempo_bpm - 126.0).abs() < 0.01);
+
+    *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
+        playing: true,
+        bpm: 126.0,
+        ppq: 4.1,
+    });
+    let f1 = core.step(t0 + Duration::from_millis(48));
+    assert!(f1.midi_sync);
+    assert!(f1.analysis.events.contains(EventFlags::BAR));
+    assert!(f1.analysis.events.contains(EventFlags::BEAT));
+    assert_eq!(f1.analysis.bar_index, 1);
+
+    // Stopping and restarting MIDI Clock back to beat 0.0 must still emit downbeat BEAT | BAR.
+    *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
+        playing: false,
+        bpm: 126.0,
+        ppq: 4.1,
+    });
+    let stopped = core.step(t0 + Duration::from_millis(64));
+    assert!(stopped.midi_sync);
+    assert!(!stopped.analysis.playing);
+
+    *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
+        playing: true,
+        bpm: 126.0,
+        ppq: 0.0,
+    });
+    let restarted = core.step(t0 + Duration::from_millis(80));
+    assert!(restarted.midi_sync);
+    assert!(restarted.analysis.events.contains(EventFlags::BEAT));
+    assert!(restarted.analysis.events.contains(EventFlags::BAR));
+    assert_eq!(restarted.analysis.bar_index, 0);
+}
+

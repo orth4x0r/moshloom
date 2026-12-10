@@ -358,7 +358,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         }
     }
 
-    let area = group(&mut x, TEMPO, if status.manual_bpm { "MAN" } else { "BPM" });
+    let tempo_heading = if status.manual_bpm {
+        "MAN"
+    } else if status.midi_sync {
+        "MIDI"
+    } else {
+        "BPM"
+    };
+    let area = group(&mut x, TEMPO, tempo_heading);
     // Number, then one row of three equal cells: half, double, tap.
     let cell_w = 22.0;
     let cells = Rect::from_min_max(
@@ -453,6 +460,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
             .on_hover_text(if status.manual_bpm {
                 "Manual BPM override active.\nDrag up/down to adjust, click to type BPM, double-click for Auto."
+            } else if status.midi_sync {
+                "Synced to external MIDI Clock.\nDrag up/down or click to type manual override, or press T / click Tap."
             } else {
                 "Live/loopback tempo.\nDrag up/down or click to type BPM, or press T / click Tap."
             });
@@ -464,7 +473,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             theme::big(),
             if status.manual_bpm {
                 theme::AMBER
-            } else if bpm_resp.hovered() || bpm_resp.dragged() {
+            } else if bpm_resp.hovered() || bpm_resp.dragged() || status.midi_sync {
                 theme::ACCENT
             } else {
                 theme::TEXT

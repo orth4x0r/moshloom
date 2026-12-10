@@ -66,7 +66,9 @@ pub struct EditorWindow {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     painter: egui_glow::Painter,
-    /// Minimum interval between repaints matched to the active monitor's refresh rate.
+    /// Native refresh interval of the monitor hosting the control window.
+    monitor_period: Duration,
+    /// Minimum interval between repaints matched to the active monitor + power budget.
     frame_period: Duration,
     /// When the next frame is wanted; `None` while nothing asks for one.
     next_paint: Option<Instant>,
@@ -150,7 +152,7 @@ impl EditorWindow {
             Some(painter.max_texture_side()),
         );
 
-        let frame_period = monitor_frame_period(&window);
+        let monitor_period = monitor_frame_period(&window);
         Ok(EditorWindow {
             window,
             egui,
@@ -158,7 +160,8 @@ impl EditorWindow {
             surface,
             context,
             painter,
-            frame_period,
+            monitor_period,
+            frame_period: monitor_period,
             next_paint: Some(Instant::now()),
             last_paint: None,
             error: None,
@@ -172,6 +175,12 @@ impl EditorWindow {
     /// Frame interval matching the current monitor's refresh rate.
     pub fn frame_period(&self) -> Duration {
         self.frame_period
+    }
+
+    /// Cap control-window repaint cadence under Battery / Balanced iGPU power profiles.
+    pub fn set_max_hz(&mut self, hz: u32) {
+        let cap = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
+        self.frame_period = self.monitor_period.max(cap);
     }
 
     /// Detected refresh rate of the monitor hosting the control window, in Hz.

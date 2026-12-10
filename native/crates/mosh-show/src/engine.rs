@@ -57,7 +57,25 @@ impl Action {
     }
 }
 
-/// A launch waiting for its quantize boundary.
+/// An open build: automated launches wait for the drop, for at most `BUILD_HOLD_BARS` bars.
+#[derive(Clone, Copy, Debug)]
+struct BuildHold {
+    bars: u32,
+}
+
+/// Musical intent behind an automated `Autopilot` scene change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoLaunchKind {
+    Start,
+    LevelUp,
+    Drop,
+    LevelDown,
+    Breakdown,
+    PhraseEvolve,
+    SongStart,
+}
+
+/// What a queued launch will do.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     action: Action,
@@ -67,12 +85,7 @@ struct Pending {
     since_ppq: f64,
     quantize: LaunchQuantize,
     manual: bool,
-}
-
-/// An open build: automated launches wait for the drop, for at most `BUILD_HOLD_BARS` bars.
-#[derive(Clone, Copy, Debug)]
-struct BuildHold {
-    bars: u32,
+    auto_kind: Option<AutoLaunchKind>,
 }
 
 /// What one layer is doing.
@@ -156,6 +169,16 @@ pub struct Show {
     scene: Option<usize>,
     /// A strobe transition asked for a full-frame flash this frame.
     flash: bool,
+    /// Ring buffer of recently played Autopilot scenes (oldest first, max 6) to avoid repeats.
+    recent_scenes: Vec<usize>,
+    /// Musical intent of the most recent automated Autopilot launch.
+    last_auto_kind: Option<AutoLaunchKind>,
+    /// Dynamic accent multiplier (`0.0` at Level 1/Breakdown .. `1.0` at Peak/Drop) for secondary layers.
+    accent_gain: f32,
+    /// Continuous 0..1 musical tension accumulated during a `BUILD_START` ramp into the drop.
+    build_tension: f32,
+    /// Bar index when Autopilot last performed an automated switch (anti-flicker hysteresis).
+    last_auto_switch_bar: Option<i64>,
 }
 
 impl Show {
@@ -180,6 +203,11 @@ impl Show {
             song: None,
             scene: None,
             flash: false,
+            recent_scenes: Vec::new(),
+            last_auto_kind: None,
+            accent_gain: 0.0,
+            build_tension: 0.0,
+            last_auto_switch_bar: None,
         }
     }
 
@@ -361,6 +389,7 @@ impl Show {
         if self.scene.is_some_and(|s| s >= scene_count) {
             self.scene = None;
         }
+        self.recent_scenes.retain(|&s| s < scene_count);
         let max_songs = project.arrangement.songs.len().max(scene_count);
         if self.song.is_some_and(|s| s >= max_songs) {
             self.song = None;
@@ -408,8 +437,8 @@ impl Show {
         }
 
         // 4. Builds: a build counts the bars that complete after it started, is released after
-        //    `BUILD_HOLD_BARS` of them, and ends early on a drop. A drop ends a build before the
-        //    automation below runs, so the change the build held lands on the drop's downbeat.
+        //    `BUILD_HOLD_BARS` of them, and ends early on a drop or breakdown. A drop ends a build
+        //    before the automation below runs, so the change the build held lands on the downbeat.
         if boundary.bar
             && let Some(build) = self.build.as_mut()
         {
@@ -421,17 +450,24 @@ impl Show {
         if f.events.contains(EventFlags::BUILD_START) {
             self.build = Some(BuildHold { bars: 0 });
         }
-        if f.events.contains(EventFlags::DROP) {
+        if f.events.intersects(EventFlags::DROP | EventFlags::BREAKDOWN) {
             self.build = None;
+            self.build_tension = 0.0;
+        } else if let Some(build) = self.build {
+            let target = ((build.bars as f32 + f.bar_phase.clamp(0.0, 1.0)) / 4.0).clamp(0.0, 1.0);
+            self.build_tension = self.build_tension.max(target);
+        } else {
+            self.build_tension = (self.build_tension - 0.08).max(0.0);
         }
+        self.update_accent_gain(f, prev.as_ref(), level);
 
         // 5. Automation, unless the human has locked it.
         if !self.locked {
             if boundary.bar {
                 self.timed_follows(f, bar_len);
             }
-            self.event_launches(f, bar_len);
-            self.autopilot_start(f, bar_len);
+            self.event_launches(f, bar_len, boundary, level);
+            self.autopilot_start(f, bar_len, level);
         }
 
         // 6. Launches that came due, before the arrangement is read.
@@ -534,6 +570,18 @@ impl Show {
         f: &AnalysisFrame,
         bar_len: f64,
     ) {
+        self.queue_with_kind(action, manual, None, quantize, f, bar_len);
+    }
+
+    fn queue_with_kind(
+        &mut self,
+        action: Action,
+        manual: bool,
+        auto_kind: Option<AutoLaunchKind>,
+        quantize: LaunchQuantize,
+        f: &AnalysisFrame,
+        bar_len: f64,
+    ) {
         match action.layer() {
             Some(layer) => {
                 self.pending
@@ -559,6 +607,7 @@ impl Show {
             since_ppq: f.ppq,
             quantize,
             manual,
+            auto_kind,
         });
     }
 
@@ -584,8 +633,12 @@ impl Show {
         self.pending = keep;
         for pending in due {
             match pending.action {
-                Action::Cell { layer, scene } => self.launch_cell(layer, scene, pending.manual, level),
-                Action::Scene(scene) => self.launch_scene(scene, pending.manual, level),
+                Action::Cell { layer, scene } => {
+                    self.launch_cell(layer, scene, pending.manual, level, pending.auto_kind)
+                }
+                Action::Scene(scene) => {
+                    self.launch_scene(scene, pending.manual, level, pending.auto_kind, f.bar_index)
+                }
                 Action::Stop(layer) => self.stop_layer(layer, pending.manual),
             }
         }
@@ -593,29 +646,67 @@ impl Show {
 
     /// Launch the clip in a cell. An empty cell leaves the layer playing: Live's scene and clip
     /// slots behave the same way, and stopping is `StopLayer`'s job.
-    fn launch_cell(&mut self, layer: usize, scene: usize, manual: bool, level: u8) {
+    fn launch_cell(
+        &mut self,
+        layer: usize,
+        scene: usize,
+        manual: bool,
+        level: u8,
+        auto_kind: Option<AutoLaunchKind>,
+    ) {
         let Some(id) = session::cell(&self.project.session, layer, scene) else { return };
-        self.set_clip(layer, id, Some(scene), manual, level);
+        self.set_clip(layer, id, Some(scene), manual, level, auto_kind);
     }
 
-    fn launch_scene(&mut self, scene: usize, manual: bool, level: u8) {
+    fn launch_scene(
+        &mut self,
+        scene: usize,
+        manual: bool,
+        level: u8,
+        auto_kind: Option<AutoLaunchKind>,
+        bar_index: i64,
+    ) {
         for layer in 0..self.layers.len() {
-            self.launch_cell(layer, scene, manual, level);
+            self.launch_cell(layer, scene, manual, level, auto_kind);
         }
         self.scene = Some(scene);
+        if auto_kind.is_some() {
+            self.record_recent_scene(scene);
+            self.last_auto_kind = auto_kind;
+            self.last_auto_switch_bar = Some(bar_index);
+        } else {
+            self.last_auto_kind = None;
+        }
     }
 
-    /// Point a layer at a clip. Procedural clips draw a fresh seed here, so a manual launch of one
-    /// gives a new look too, which is what makes them useful while building.
-    fn set_clip(&mut self, layer: usize, id: ClipId, scene: Option<usize>, manual: bool, level: u8) {
+    fn record_recent_scene(&mut self, scene: usize) {
+        self.recent_scenes.retain(|&s| s != scene);
+        self.recent_scenes.push(scene);
+        while self.recent_scenes.len() > 6 {
+            self.recent_scenes.remove(0);
+        }
+    }
+
+    /// Point a layer at a clip. Procedural clips (and automated Autopilot scene launches) draw a
+    /// fresh seed here so recurring visual looks stay varied within the clip's energy ranges.
+    fn set_clip(
+        &mut self,
+        layer: usize,
+        id: ClipId,
+        scene: Option<usize>,
+        manual: bool,
+        level: u8,
+        auto_kind: Option<AutoLaunchKind>,
+    ) {
         let Some(clip) = self.project.clips.iter().find(|c| c.id == id).cloned() else { return };
-        let (seed, base) = if clip.follow == FollowAction::RandomProcedural {
+        let auto_procedural = !manual && self.mode == ShowMode::Autopilot;
+        let (seed, base) = if clip.follow == FollowAction::RandomProcedural || auto_procedural {
             let seed = self.rng.next_u64();
             (seed, procedural::positions(&clip, level, seed))
         } else {
             (clip.params.seed, authored_positions(&clip))
         };
-        let tr = self.effective_transition(&clip);
+        let tr = self.effective_transition_for(&clip, auto_kind);
         let (transition, transition_beats) = match self.layers[layer].clip {
             Some(from) if cuts_into(tr) => (
                 Some(ActiveTransition {
@@ -700,25 +791,70 @@ impl Show {
         }
     }
 
-    /// Launches driven by intensity: autopilot advances the scene, Session clips that asked for it
-    /// fire their follow action. Both land on the next downbeat.
-    fn event_launches(&mut self, f: &AnalysisFrame, bar_len: f64) {
-        let events = f.events;
-        if !(events.contains(EventFlags::LEVEL_UP) || events.contains(EventFlags::DROP)) {
-            return;
-        }
-        // A build holds the change back so it lands on the drop.
+    /// Launches driven by musical structure: Autopilot switches scenes on drops, breakdowns,
+    /// energy shifts, song changes, and sustained phrases; Session clips that asked for it fire
+    /// their follow action. Both land on the next bar boundary.
+    fn event_launches(
+        &mut self,
+        f: &AnalysisFrame,
+        bar_len: f64,
+        boundary: Boundary,
+        level: u8,
+    ) {
+        // A build holds the change back so it lands on the drop (or breakdown / 8-bar release).
         if self.build.is_some() {
             return;
         }
+        let events = f.events;
         let level_event = LaunchQuantize::Bar;
         match self.mode {
             ShowMode::Autopilot => {
-                if let Some(scene) = self.scene_advance() {
-                    self.queue(Action::Scene(scene), false, level_event, f, bar_len);
+                if events.contains(EventFlags::SONG_START) {
+                    self.recent_scenes.clear();
+                }
+                let bars_playing = self.layers.first().map_or(0, |l| l.bars_playing);
+                let cooled_down = self
+                    .last_auto_switch_bar
+                    .is_none_or(|b| f.bar_index.saturating_sub(b) >= 2);
+                let phrase_due = self.scene.is_some()
+                    && self.pending.is_empty()
+                    && ((events.contains(EventFlags::PHRASE) && bars_playing >= 8)
+                        || (boundary.bar && bars_playing >= 16));
+
+                let kind = if events.contains(EventFlags::SONG_START) {
+                    Some(AutoLaunchKind::SongStart)
+                } else if events.contains(EventFlags::DROP) {
+                    Some(AutoLaunchKind::Drop)
+                } else if events.contains(EventFlags::BREAKDOWN) {
+                    Some(AutoLaunchKind::Breakdown)
+                } else if events.contains(EventFlags::LEVEL_UP) {
+                    Some(AutoLaunchKind::LevelUp)
+                } else if events.contains(EventFlags::LEVEL_DOWN) && bars_playing >= 2 && cooled_down
+                {
+                    Some(AutoLaunchKind::LevelDown)
+                } else if phrase_due {
+                    Some(AutoLaunchKind::PhraseEvolve)
+                } else {
+                    None
+                };
+
+                if let Some(kind) = kind
+                    && let Some(scene) = self.pick_autopilot_scene(kind, level)
+                {
+                    self.queue_with_kind(
+                        Action::Scene(scene),
+                        false,
+                        Some(kind),
+                        level_event,
+                        f,
+                        bar_len,
+                    );
                 }
             }
             ShowMode::Session | ShowMode::Arrangement => {
+                if !(events.contains(EventFlags::LEVEL_UP) || events.contains(EventFlags::DROP)) {
+                    return;
+                }
                 for layer in 0..self.layers.len() {
                     if self.queued_for(layer) || !self.automation_allowed(layer) {
                         continue;
@@ -734,23 +870,151 @@ impl Show {
     }
 
     /// Autopilot with nothing playing starts the show by itself: hands-free from the first bar.
-    fn autopilot_start(&mut self, f: &AnalysisFrame, bar_len: f64) {
+    fn autopilot_start(&mut self, f: &AnalysisFrame, bar_len: f64, level: u8) {
         if self.mode != ShowMode::Autopilot || !self.pending.is_empty() {
             return;
         }
         if self.layers.iter().any(|l| l.clip.is_some()) {
             return;
         }
-        if let Some(scene) = self.scene_advance() {
-            self.queue(Action::Scene(scene), false, LaunchQuantize::Bar, f, bar_len);
+        if let Some(scene) = self.pick_autopilot_scene(AutoLaunchKind::Start, level) {
+            self.queue_with_kind(
+                Action::Scene(scene),
+                false,
+                Some(AutoLaunchKind::Start),
+                LaunchQuantize::Bar,
+                f,
+                bar_len,
+            );
         }
     }
 
-    /// The next scene autopilot should play, and therefore the scene a level change advances to.
-    fn scene_advance(&self) -> Option<usize> {
-        match self.scene {
-            Some(current) => session::next_scene_with_content(&self.project.session, current),
-            None => session::first_scene_with_content(&self.project.session),
+    /// Pick the next Autopilot scene matching `kind` and `level`, skipping up to 6 recent scenes
+    /// to prevent repetitive ping-pong while scanning deterministically from the current row.
+    fn pick_autopilot_scene(&mut self, kind: AutoLaunchKind, level: u8) -> Option<usize> {
+        let grid = &self.project.session;
+        let Some(current) = self.scene else {
+            return session::first_scene_with_content(grid);
+        };
+        let n = grid.scenes.len();
+        if n == 0 {
+            return None;
+        }
+        let has_content = |s: usize| grid.scenes[s].cells.iter().any(|c| c.is_some());
+        let (lo, hi) = target_energy_range(kind, level);
+
+        let start = current % n;
+        let ordered_other: Vec<usize> = (1..n)
+            .map(|step| (start + step) % n)
+            .filter(|&s| s != current && has_content(s))
+            .collect();
+
+        if ordered_other.is_empty() {
+            return session::next_scene_with_content(grid, current);
+        }
+
+        // 1. Fresh (non-recent) scene inside the target musical energy window.
+        if let Some(&scene) = ordered_other.iter().find(|&&s| {
+            !self.recent_scenes.contains(&s) && {
+                let e = self.scene_energy(s);
+                e >= lo && e <= hi
+            }
+        }) {
+            return Some(scene);
+        }
+        // 2. Any fresh scene before revisiting recent scenes.
+        if let Some(&scene) = ordered_other
+            .iter()
+            .find(|&&s| !self.recent_scenes.contains(&s))
+        {
+            return Some(scene);
+        }
+        // 3. Oldest-visited scene matching energy, then oldest-visited overall.
+        if let Some(&scene) = self
+            .recent_scenes
+            .iter()
+            .find(|&&s| ordered_other.contains(&s) && {
+                let e = self.scene_energy(s);
+                e >= lo && e <= hi
+            })
+        {
+            return Some(scene);
+        }
+        self.recent_scenes
+            .iter()
+            .copied()
+            .find(|s| ordered_other.contains(s))
+            .or_else(|| ordered_other.first().copied())
+    }
+
+    fn scene_energy(&self, scene: usize) -> f32 {
+        let Some(id) = session::cell(&self.project.session, 0, scene).or_else(|| {
+            self.project
+                .session
+                .scenes
+                .get(scene)
+                .and_then(|row| row.cells.iter().flatten().copied().next())
+        }) else {
+            return 0.5;
+        };
+        let Some(clip) = self.project.clips.iter().find(|c| c.id == id) else {
+            return 0.5;
+        };
+        if let Some(mosh) = clip
+            .effects
+            .iter()
+            .find(|e| e.kind == mosh_core::EffectKind::Mosh)
+        {
+            return mosh.amount.clamp(0.0, 1.0);
+        }
+        let max_pulse = clip.pulse_depth.iter().copied().fold(0.0_f32, f32::max);
+        if max_pulse > 0.0 {
+            max_pulse.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    }
+
+    fn update_accent_gain(
+        &mut self,
+        f: &AnalysisFrame,
+        prev: Option<&AnalysisFrame>,
+        level: u8,
+    ) {
+        let mut target: f32 = if f.events.contains(EventFlags::BREAKDOWN) || level <= 1 {
+            0.0
+        } else {
+            match level {
+                2 => 0.45,
+                3 => 0.78,
+                _ => 1.0,
+            }
+        };
+        if !f.events.contains(EventFlags::BREAKDOWN) && self.build_tension > 0.01 {
+            target = target.max(0.45 + 0.55 * self.build_tension);
+        }
+        if prev.is_none() {
+            self.accent_gain = target;
+            return;
+        }
+        if self.mode != ShowMode::Autopilot || self.locked {
+            return;
+        }
+        if f.events.contains(EventFlags::DROP) {
+            self.accent_gain = self.accent_gain.max(target);
+        }
+        let raw_dt = prev.map_or(0.0, |p| f.time_s - p.time_s);
+        let dt_s = if raw_dt > 1e-5 {
+            raw_dt.clamp(0.001, 0.25) as f32
+        } else {
+            1.0 / 60.0
+        };
+        let alpha = (dt_s * 4.5).clamp(0.06, 1.0);
+        self.accent_gain += (target - self.accent_gain) * alpha;
+        if target == 0.0 && self.accent_gain < 0.015 {
+            self.accent_gain = 0.0;
+        } else if target == 1.0 && self.accent_gain > 0.985 {
+            self.accent_gain = 1.0;
         }
     }
 
@@ -811,7 +1075,7 @@ impl Show {
                 .and_then(|lane| arrangement::clip_at(lane, f.ppq));
             match wanted {
                 Some(id) if self.layers[layer].clip != Some(id) => {
-                    self.set_clip(layer, id, None, false, level)
+                    self.set_clip(layer, id, None, false, level, None)
                 }
                 Some(_) => {}
                 None if self.layers[layer].clip.is_some() => self.stop_layer(layer, false),
@@ -870,6 +1134,65 @@ impl Show {
     /// Resolve which transition applies when `clip` enters: its per-clip override when
     /// `custom_transition` is set (or when show default transitions are disabled), otherwise the
     /// Resolume-style show `default_transition`.
+    fn effective_transition_for(
+        &self,
+        clip: &Clip,
+        auto_kind: Option<AutoLaunchKind>,
+    ) -> Transition {
+        if clip.custom_transition {
+            return clip.transition_in;
+        }
+        if let Some(kind) = auto_kind {
+            let base = if self.project.session.use_default_transition {
+                self.project.session.default_transition
+            } else {
+                clip.transition_in
+            };
+            match kind {
+                AutoLaunchKind::Breakdown => {
+                    return Transition {
+                        kind: TransitionKind::Crossfade,
+                        beats: 4.0,
+                    };
+                }
+                AutoLaunchKind::LevelDown => {
+                    return Transition {
+                        kind: TransitionKind::Crossfade,
+                        beats: 3.0,
+                    };
+                }
+                AutoLaunchKind::PhraseEvolve => {
+                    return Transition {
+                        kind: if base.kind == TransitionKind::Cut {
+                            TransitionKind::Melt
+                        } else {
+                            base.kind
+                        },
+                        beats: base.beats.max(2.0),
+                    };
+                }
+                AutoLaunchKind::SongStart => {
+                    return Transition {
+                        kind: TransitionKind::Crossfade,
+                        beats: 2.0,
+                    };
+                }
+                AutoLaunchKind::Drop => {
+                    return Transition {
+                        kind: if base.kind == TransitionKind::Cut {
+                            TransitionKind::Datamosh
+                        } else {
+                            base.kind
+                        },
+                        beats: base.beats.max(1.5),
+                    };
+                }
+                AutoLaunchKind::Start | AutoLaunchKind::LevelUp => {}
+            }
+        }
+        self.effective_transition(clip)
+    }
+
     fn effective_transition(&self, clip: &Clip) -> Transition {
         if clip.custom_transition || !self.project.session.use_default_transition {
             clip.transition_in
@@ -881,7 +1204,12 @@ impl Show {
     fn layer_state(&self, layer: usize, f: &AnalysisFrame, level: u8) -> LayerState {
         let config = self.project.session.layers.get(layer).copied().unwrap_or_default();
         let state = &self.layers[layer];
-        let opacity = state.opacity.unwrap_or(config.opacity);
+        let base_opacity = state.opacity.unwrap_or(config.opacity);
+        let opacity = if self.mode == ShowMode::Autopilot && layer > 0 && state.opacity.is_none() {
+            (base_opacity * self.accent_gain).clamp(0.0, 1.0)
+        } else {
+            base_opacity
+        };
         let Some(clip) = state.clip.and_then(|id| self.project.clips.iter().find(|c| c.id == id))
         else {
             return LayerState {
@@ -897,8 +1225,20 @@ impl Show {
             };
         };
         // The bias may push the pulse by up to half again, never below silence.
-        let pulse = mapping::beat_pulse(f.beat_phase) * (1.0 + 0.5 * self.bias).max(0.0);
-        let mut p = mapping::resolve_params_modulated(clip, level, pulse, &state.base, f);
+        let tension = if self.mode == ShowMode::Autopilot && !self.locked {
+            self.build_tension
+        } else {
+            0.0
+        };
+        let pulse = mapping::beat_pulse(f.beat_phase)
+            * (1.0 + 0.5 * self.bias).max(0.0)
+            * (1.0 + 0.35 * tension);
+        let lifted_base = if tension > 0.0 {
+            state.base.map(|v| (v + 0.18 * tension).min(1.0))
+        } else {
+            state.base
+        };
+        let mut p = mapping::resolve_params_modulated(clip, level, pulse, &lifted_base, f);
         for (slot, manual) in p.iter_mut().zip(state.manual_p.iter()) {
             if let Some(value) = manual {
                 *slot = *value;
@@ -915,6 +1255,32 @@ impl Show {
             opacity,
             seed: state.seed,
         }
+    }
+}
+
+fn target_energy_range(kind: AutoLaunchKind, level: u8) -> (f32, f32) {
+    match kind {
+        AutoLaunchKind::Breakdown => (0.0, 0.56),
+        AutoLaunchKind::LevelDown => {
+            if level <= 1 {
+                (0.0, 0.56)
+            } else {
+                (0.35, 0.70)
+            }
+        }
+        AutoLaunchKind::Drop => (0.70, 1.0),
+        AutoLaunchKind::LevelUp => match level {
+            0..=2 => (0.48, 0.75),
+            3 => (0.60, 0.88),
+            _ => (0.70, 1.0),
+        },
+        AutoLaunchKind::SongStart => (0.0, 0.65),
+        AutoLaunchKind::Start | AutoLaunchKind::PhraseEvolve => match level {
+            0..=1 => (0.0, 0.58),
+            2 => (0.48, 0.75),
+            3 => (0.62, 0.88),
+            _ => (0.70, 1.0),
+        },
     }
 }
 

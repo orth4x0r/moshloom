@@ -89,6 +89,17 @@ impl PreviewClock {
         }
     }
 
+    /// Update the clock cadence without resetting the last timestamp.
+    pub fn set_fps(&mut self, fps: u32) {
+        self.period = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    }
+
+    /// Remaining wait duration until the next due frame at `now`.
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.last
+            .map_or(Duration::ZERO, |last| self.period.saturating_sub(now.saturating_duration_since(last)))
+    }
+
     /// Whether a frame is due at `now`; a due frame is counted as taken.
     pub fn due(&mut self, now: Instant) -> bool {
         if self

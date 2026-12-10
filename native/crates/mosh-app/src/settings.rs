@@ -182,6 +182,176 @@ pub struct AppSettings {
     pub reduced_motion: bool,
     /// Global Datamosh FX disable preference (`false` = enabled, `true` = disabled across all clips).
     pub mosh_disabled: bool,
+    /// Power / iGPU optimization profile (`Auto` adapts automatically to battery & integrated GPUs).
+    pub power_profile: PowerProfile,
+}
+
+/// Power / thermal budget mode for running alongside Ableton Live on laptops and iGPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerProfile {
+    #[default]
+    Auto,
+    Battery,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub const ALL: [PowerProfile; 4] = [
+        PowerProfile::Auto,
+        PowerProfile::Battery,
+        PowerProfile::Balanced,
+        PowerProfile::Performance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Battery => "Battery",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Battery => "battery",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "battery" | "eco" | "low" => Self::Battery,
+            "balanced" | "igpu" => Self::Balanced,
+            "performance" | "perf" | "high" => Self::Performance,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolve concrete frame-rate, scale, and cadence limits from live power & GPU state.
+    pub fn resolve(self, on_battery: bool, integrated_gpu: bool, cli_fps: u32) -> PowerBudget {
+        let tier = match self {
+            Self::Auto => {
+                if on_battery {
+                    Self::Battery
+                } else if integrated_gpu {
+                    Self::Balanced
+                } else {
+                    Self::Performance
+                }
+            }
+            explicit => explicit,
+        };
+        let mut budget = match tier {
+            Self::Battery => PowerBudget {
+                active_label: "Battery",
+                stage_fps: 30,
+                preview_fps: 15,
+                max_layer_scale: 0.40,
+                ui_max_hz: 30,
+                status_interval_ms: 250,
+                adaptive_scaling: true,
+            },
+            Self::Balanced | Self::Auto => PowerBudget {
+                active_label: "Balanced",
+                stage_fps: 45,
+                preview_fps: 24,
+                max_layer_scale: 0.50,
+                ui_max_hz: 45,
+                status_interval_ms: 150,
+                adaptive_scaling: true,
+            },
+            Self::Performance => PowerBudget {
+                active_label: "Performance",
+                stage_fps: 60,
+                preview_fps: 30,
+                max_layer_scale: 1.00,
+                ui_max_hz: 60,
+                status_interval_ms: 100,
+                adaptive_scaling: false,
+            },
+        };
+        if cli_fps == 0 {
+            if tier == Self::Performance {
+                budget.stage_fps = 0;
+            }
+        } else if cli_fps < budget.stage_fps {
+            budget.stage_fps = cli_fps;
+        }
+        budget
+    }
+}
+
+/// Active hardware-aware power limits enforced by the render thread and control window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerBudget {
+    pub active_label: &'static str,
+    pub stage_fps: u32,
+    pub preview_fps: u32,
+    pub max_layer_scale: f32,
+    pub ui_max_hz: u32,
+    pub status_interval_ms: u64,
+    pub adaptive_scaling: bool,
+}
+
+impl Default for PowerBudget {
+    fn default() -> Self {
+        PowerProfile::Auto.resolve(false, false, mosh_render::DEFAULT_MAX_FPS)
+    }
+}
+
+/// Heuristic detection of integrated GPUs or software adapters from the Vulkan adapter name.
+pub fn is_integrated_gpu_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let discrete_hints = [
+        "nvidia",
+        "geforce",
+        "rtx",
+        "gtx",
+        "quadro",
+        "titan",
+        "radeon rx",
+        "radeon pro",
+        "rx 5",
+        "rx 6",
+        "rx 7",
+        "rx 8",
+        "rx 9",
+        "arc a",
+        "arc b",
+    ];
+    if discrete_hints.iter().any(|h| lower.contains(h)) {
+        return false;
+    }
+    let igpu_hints = [
+        "intel",
+        "uhd",
+        "iris",
+        "arc(tm)",
+        "arc graphics",
+        "radeon(tm)",
+        "radeon graphics",
+        "vega",
+        "780m",
+        "680m",
+        "880m",
+        "890m",
+        "610m",
+        "660m",
+        "qualcomm",
+        "adreno",
+        "apple",
+        "llvmpipe",
+        "swiftshader",
+        "integrated",
+    ];
+    igpu_hints.iter().any(|h| lower.contains(h))
 }
 
 impl Default for AppSettings {
@@ -200,6 +370,7 @@ impl Default for AppSettings {
             ui_scale: 1.0,
             reduced_motion: false,
             mosh_disabled: false,
+            power_profile: PowerProfile::Auto,
         }
     }
 }
@@ -244,6 +415,7 @@ impl AppSettings {
         ));
         out.push_str(&format!("reduced_motion={}\n", self.reduced_motion));
         out.push_str(&format!("mosh_disabled={}\n", self.mosh_disabled));
+        out.push_str(&format!("power_profile={}\n", self.power_profile.as_str()));
         out
     }
 
@@ -290,6 +462,7 @@ impl AppSettings {
                 }
                 "reduced_motion" => s.reduced_motion = v == "true" || v == "1",
                 "mosh_disabled" => s.mosh_disabled = v == "true" || v == "1",
+                "power_profile" => s.power_profile = PowerProfile::parse(v),
                 _ => {}
             }
         }
@@ -452,6 +625,7 @@ mod tests {
             ui_scale: 1.30,
             reduced_motion: true,
             mosh_disabled: true,
+            power_profile: PowerProfile::Battery,
         };
         let text = original.format_text();
         let parsed = AppSettings::parse_text(&text);
@@ -468,6 +642,30 @@ mod tests {
         assert!((parsed.ui_scale - 1.30).abs() < 0.01);
         assert!(parsed.reduced_motion);
         assert!(parsed.mosh_disabled);
+        assert_eq!(parsed.power_profile, PowerProfile::Battery);
+    }
+
+    #[test]
+    fn power_profile_resolves_battery_and_igpu_budgets() {
+        let bat = PowerProfile::Auto.resolve(true, false, 60);
+        assert_eq!(bat.active_label, "Battery");
+        assert_eq!(bat.stage_fps, 30);
+        assert!(bat.adaptive_scaling);
+
+        let igpu = PowerProfile::Auto.resolve(false, true, 60);
+        assert_eq!(igpu.active_label, "Balanced");
+        assert_eq!(igpu.stage_fps, 45);
+        assert!(igpu.adaptive_scaling);
+
+        let ac_dgpu = PowerProfile::Auto.resolve(false, false, 60);
+        assert_eq!(ac_dgpu.active_label, "Performance");
+        assert_eq!(ac_dgpu.stage_fps, 60);
+        assert!(!ac_dgpu.adaptive_scaling);
+
+        assert!(is_integrated_gpu_name("Intel(R) Iris(R) Xe Graphics"));
+        assert!(is_integrated_gpu_name("AMD Radeon(TM) 780M Graphics"));
+        assert!(!is_integrated_gpu_name("NVIDIA GeForce RTX 4070 Laptop GPU"));
+        assert!(!is_integrated_gpu_name("AMD Radeon RX 7700S"));
     }
 
     #[test]

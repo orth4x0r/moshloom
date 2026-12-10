@@ -860,7 +860,7 @@ fn playback_loop_memory(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
         }
@@ -868,7 +868,7 @@ fn playback_loop_memory(
 
         if cursor >= total {
             ctl.finished.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
         }
@@ -988,8 +988,21 @@ fn playback_loop_streaming(
                 if let Some(w) = wave.as_mut() {
                     w.reset();
                 }
+                if let Ok(guard) = ctl.asd.lock()
+                    && let Some(info) = guard.as_ref()
+                {
+                    let time_s = cursor as f64 / f64::from(sample_rate.max(1));
+                    if let Some(transport) = info.transport_at(time_s, cursor as u64, false) {
+                        let _ = tx.try_send(AudioBlock {
+                            sample_rate,
+                            channels: 2,
+                            samples: vec![0.0; ANALYSIS_BLOCK * 2],
+                            transport: Some(transport),
+                        });
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
         }
@@ -1044,7 +1057,7 @@ fn playback_loop_streaming(
 
         if pending.is_empty() {
             ctl.finished.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
         }

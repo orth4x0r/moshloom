@@ -28,7 +28,7 @@ use crate::monitor::{
     control_plan_standalone, recall, remember, setup_key, stage_window_for_mode, usable,
 };
 use crate::preview::{PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT};
-use crate::settings::{AppSettings, GpuChoice};
+use crate::settings::{AppSettings, GpuChoice, PowerBudget, is_integrated_gpu_name};
 use crate::song::is_supported_audio;
 use crate::win::WindowHandle;
 
@@ -38,7 +38,7 @@ use render_thread::{Command, RenderHandle, RenderThread, UserEvent, render_main}
 use scene::Scene;
 
 const MONITOR_CHECK: Duration = Duration::from_secs(2);
-const STATUS_PAINT: Duration = Duration::from_millis(16);
+const POWER_CHECK: Duration = Duration::from_secs(10);
 const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
 /// The window thread's state.
 struct Shell {
@@ -83,6 +83,13 @@ struct Shell {
     pending_quit_after_save: bool,
     startup_songs: Vec<PathBuf>,
     started: bool,
+    control_focused: bool,
+    control_occluded: bool,
+    on_battery: bool,
+    battery_percent: Option<u8>,
+    integrated_gpu: bool,
+    last_power_check: Instant,
+    power_budget: PowerBudget,
 }
 
 impl Shell {
@@ -100,6 +107,9 @@ impl Shell {
         if let Some(gpu) = gpu_override {
             settings.gpu_choice = gpu;
         }
+        let ps = crate::win::power_status();
+        let on_battery = ps.on_battery || ps.battery_saver;
+        let power_budget = settings.power_profile.resolve(on_battery, false, fps);
         let custom_shader_paths = project.custom_shaders.clone();
         let layer_mix = LayerMix::from_saved(&project.layer_mix, project.session.layers.len());
         let autosave_available = path.is_none()
@@ -112,6 +122,9 @@ impl Shell {
             input_devices: mosh_capture::list_input_devices(),
             midi_ports: mosh_midi::port_names().unwrap_or_default(),
             tap_status: crate::settings::tap_plugin_status(),
+            on_battery,
+            battery_percent: ps.percent,
+            active_power_label: power_budget.active_label,
             autosave_available,
             ..EditorUi::default()
         };
@@ -160,6 +173,13 @@ impl Shell {
             pending_quit_after_save: false,
             startup_songs,
             started: false,
+            control_focused: true,
+            control_occluded: false,
+            on_battery,
+            battery_percent: ps.percent,
+            integrated_gpu: false,
+            last_power_check: Instant::now(),
+            power_budget,
         }
     }
 
@@ -529,6 +549,7 @@ impl Shell {
                     self.editor_ui.settings = next.clone();
                     self.send(Command::SetMasterMix(self.editor_ui.master));
                     self.send(Command::UpdateSettings(next));
+                    self.sync_power_budget();
                 }
                 UiAction::RefreshDevices => {
                     self.editor_ui.render_devices = mosh_capture::list_render_devices();
@@ -739,11 +760,40 @@ impl Shell {
         }
     }
 
+    fn sync_power_budget(&mut self) {
+        let ps = crate::win::power_status();
+        let on_battery = ps.on_battery || ps.battery_saver;
+        self.on_battery = on_battery;
+        self.battery_percent = ps.percent;
+        let next = self.editor_ui.settings.power_profile.resolve(
+            on_battery,
+            self.integrated_gpu,
+            self.fps,
+        );
+        let ui_dirty = self.editor_ui.on_battery != on_battery
+            || self.editor_ui.battery_percent != ps.percent
+            || self.editor_ui.active_power_label != next.active_label;
+        self.editor_ui.on_battery = on_battery;
+        self.editor_ui.battery_percent = ps.percent;
+        self.editor_ui.active_power_label = next.active_label;
+        if next != self.power_budget {
+            self.power_budget = next;
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_max_hz(next.ui_max_hz);
+            }
+            self.send(Command::SetPowerBudget(next));
+        }
+        if ui_dirty && let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
+        }
+    }
+
     fn sync_preview(&mut self) {
         let visible = self
             .editor
             .as_ref()
-            .is_some_and(|editor| !editor.is_hidden());
+            .is_some_and(|editor| !editor.is_hidden())
+            && !self.control_occluded;
         let wanted = visible && self.editor_ui.wants_preview();
         if wanted != self.preview_sent {
             self.preview_sent = wanted;
@@ -1295,7 +1345,11 @@ impl ApplicationHandler<UserEvent> for Shell {
         self.chrome = Chrome::estimate(self.control_scale());
         // Resolume startup default: only open the control window; never auto-open a stage window.
         self.create_control_window(event_loop);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.set_max_hz(self.power_budget.ui_max_hz);
+        }
         self.start_render();
+        self.sync_power_budget();
         for sp in &self.custom_shader_paths {
             let p = PathBuf::from(sp);
             if p.is_file() {
@@ -1382,6 +1436,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.sync_preview();
                 }
             }
+            WindowEvent::Focused(focused) if is_control => {
+                self.control_focused = focused;
+                self.sync_preview();
+            }
+            WindowEvent::Occluded(occluded) if is_control => {
+                self.control_occluded = occluded;
+                self.sync_preview();
+            }
             WindowEvent::HoveredFile(path) if is_control => {
                 let name = path
                     .file_name()
@@ -1418,11 +1480,23 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Status(status) => {
+                self.editor_ui.midi_sync = status.midi_sync;
                 let changed = self.model.set_status(status);
+                let visible = self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| !editor.is_hidden())
+                    && !self.control_occluded;
+                let min_interval = if !self.control_focused {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_millis(self.power_budget.status_interval_ms)
+                };
                 let due = self
                     .last_status_paint
-                    .is_none_or(|at| at.elapsed() >= STATUS_PAINT);
+                    .is_none_or(|at| at.elapsed() >= min_interval);
                 if changed
+                    && visible
                     && due
                     && let Some(editor) = self.editor.as_mut()
                 {
@@ -1517,10 +1591,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                 gpu_name,
                 connected_midi,
             } => {
-                let changed = self.editor_ui.gpu_name != gpu_name
-                    || self.editor_ui.connected_midi != connected_midi;
-                self.editor_ui.gpu_name = gpu_name;
+                let gpu_changed = self.editor_ui.gpu_name != gpu_name;
+                let changed = gpu_changed || self.editor_ui.connected_midi != connected_midi;
+                self.editor_ui.gpu_name = gpu_name.clone();
                 self.editor_ui.connected_midi = connected_midi;
+                if gpu_changed {
+                    self.integrated_gpu = is_integrated_gpu_name(&gpu_name);
+                    self.sync_power_budget();
+                }
                 if changed
                     && let Some(editor) = self.editor.as_mut()
                 {
@@ -1627,6 +1705,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.sync_stage_window(event_loop);
             self.sync_preview();
             self.save_layout();
+            if now.saturating_duration_since(self.last_power_check) >= POWER_CHECK {
+                self.last_power_check = now;
+                self.sync_power_budget();
+            }
             // Crash-recovery autosave every 30s whenever the project has unsaved edits.
             if self.model.modified() && self.last_autosave.elapsed() >= Duration::from_secs(30) {
                 self.last_autosave = now;

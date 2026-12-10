@@ -60,6 +60,56 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
 }
 
+/// `SYSTEM_POWER_STATUS` (winbase.h).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+}
+
+/// Windows battery / AC line status for iGPU power-budget selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerStatus {
+    pub on_battery: bool,
+    pub battery_saver: bool,
+    pub percent: Option<u8>,
+}
+
+/// Query current OS AC/battery power status.
+pub fn power_status() -> PowerStatus {
+    #[cfg(windows)]
+    {
+        let mut raw = SystemPowerStatus::default();
+        let ok = unsafe { GetSystemPowerStatus(&mut raw) };
+        if ok != 0 {
+            return PowerStatus {
+                on_battery: raw.ac_line_status == 0,
+                battery_saver: raw.system_status_flag != 0,
+                percent: (raw.battery_life_percent <= 100).then_some(raw.battery_life_percent),
+            };
+        }
+    }
+    PowerStatus::default()
+}
+
+/// `true` when running unplugged on battery or when Windows Battery Saver is active.
+pub fn is_on_battery() -> bool {
+    let s = power_status();
+    s.on_battery || s.battery_saver
+}
+
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmSetWindowAttribute(
@@ -438,5 +488,11 @@ mod tests {
             assert!(MEDIA_FILES_FILTER.contains(ext), "missing {ext}");
         }
         assert!(MEDIA_FILES_FILTER.ends_with("\0\0"));
+    }
+
+    #[test]
+    fn power_status_returns_valid_percentage() {
+        let status = power_status();
+        assert!(status.percent.is_none_or(|p| p <= 100));
     }
 }

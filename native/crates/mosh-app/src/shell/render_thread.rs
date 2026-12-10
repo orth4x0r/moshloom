@@ -14,10 +14,10 @@ use crate::budget::{BudgetWatch, WARMUP_FRAMES};
 use crate::core::{AppCore, AudioCaptureConfig, Lamps, Status};
 use crate::monitor::{LayerMix, MasterMix};
 use crate::preview::{
-    PREVIEW_FPS, PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT, Picture, PreviewClock, ThumbQueue,
-    ThumbRequest, has_thumbnail,
+    PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT, Picture, PreviewClock, ThumbQueue, ThumbRequest,
+    has_thumbnail,
 };
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, PowerBudget};
 use crate::shaders_watch::ShaderWatcher;
 use crate::song::{AsdLoadOutcome, SongDeck, SongState};
 use crate::virtual_out::{SHM_NAME, SPOUT_SENDER_NAME, VirtualOutput};
@@ -26,10 +26,23 @@ use crate::win::WindowHandle;
 use super::persistence::recording_output_path;
 use super::scene::{Pictures, Scene, VideoBank, render_frame};
 
-const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 const ERROR_REPEAT: Duration = Duration::from_secs(10);
 const IDLE_TICK: Duration = Duration::from_millis(16);
+const HIDDEN_AUDIO_TICK: Duration = Duration::from_millis(40);
+const DEEP_IDLE_TICK: Duration = Duration::from_millis(100);
+
+fn target_pacer_fps(base_fps: u32, budget: PowerBudget) -> u32 {
+    if base_fps == 0 {
+        if budget.active_label == "Performance" {
+            0
+        } else {
+            budget.stage_fps
+        }
+    } else {
+        budget.stage_fps.min(base_fps)
+    }
+}
 /// Maximum width of UI preview frames forwarded while full-res export (`MP4` / `Spout2`) runs.
 const EXPORT_UI_PREVIEW_MAX_WIDTH: u32 = 480;
 /// Commands from the window thread to the render thread.
@@ -96,6 +109,8 @@ pub(super) enum Command {
     SongClearQueue,
     /// Eject current song and return audio input to Live / System Loopback.
     SongEject,
+    /// Apply resolved battery / iGPU power budget limits live.
+    SetPowerBudget(PowerBudget),
     /// Send preview frames of the stage, or stop sending them.
     SetPreview(bool),
     /// Adjust live preview readback width (`PREVIEW_WIDTH_COMPACT` vs `PREVIEW_WIDTH`).
@@ -194,6 +209,20 @@ pub(super) struct RenderThread {
     budget_log: Option<Instant>,
     /// The frame rate cap: renders at most this many frames a second.
     pacer: FramePacer,
+    /// CLI `--fps` baseline (before Battery / Balanced tier caps are applied).
+    base_fps: u32,
+    /// Currently configured `pacer` cap (avoids re-creating `FramePacer` when unchanged).
+    current_pacer_fps: u32,
+    /// Active battery / iGPU budget resolved by the shell.
+    power_budget: PowerBudget,
+    /// Adaptive resolution multiplier (`1.0`, `0.80`, `0.65`) driven by sustained GPU load.
+    adaptive_scale: f32,
+    over_budget_since: Option<Instant>,
+    under_budget_since: Option<Instant>,
+    /// 12 FPS cap used while audio is silent and Ableton/Song transport is stopped.
+    idle_clock: PreviewClock,
+    /// Cadence for sending `UserEvent::Status` updates to the UI thread.
+    status_interval: Duration,
     /// Target FPS for recording metadata (`--fps`, or 60 when uncapped).
     record_fps: u32,
     /// High-resolution waitable timer for frame pacing.
@@ -265,6 +294,10 @@ impl RenderThread {
             gain: settings.audio_gain,
         });
         core.set_midi_port(settings.midi_port.clone());
+        let power_budget = settings
+            .power_profile
+            .resolve(crate::win::is_on_battery(), false, fps);
+        let pacer_fps = target_pacer_fps(fps, power_budget);
         RenderThread {
             core,
             project_layers,
@@ -283,7 +316,15 @@ impl RenderThread {
             proxy,
             budget: BudgetWatch::new(),
             budget_log: std::env::var_os("ILANAVISUAL_BUDGET_LOG").map(|_| Instant::now()),
-            pacer: FramePacer::new(fps),
+            pacer: FramePacer::new(pacer_fps),
+            base_fps: fps,
+            current_pacer_fps: pacer_fps,
+            power_budget,
+            adaptive_scale: 1.0,
+            over_budget_since: None,
+            under_budget_since: None,
+            idle_clock: PreviewClock::new(12),
+            status_interval: Duration::from_millis(power_budget.status_interval_ms),
             record_fps: if fps == 0 { 60 } else { fps.clamp(15, 60) },
             timer: WaitTimer::new(),
             paced_frames: 0,
@@ -291,8 +332,8 @@ impl RenderThread {
             preview_width: PREVIEW_WIDTH_COMPACT,
             hold_dirty: false,
             hold_flush_frames: 0,
-            preview_clock: PreviewClock::new(PREVIEW_FPS),
-            preview_send_clock: PreviewClock::new(PREVIEW_FPS),
+            preview_clock: PreviewClock::new(power_budget.preview_fps),
+            preview_send_clock: PreviewClock::new(power_budget.preview_fps),
             shader_watcher: ShaderWatcher::new(),
             song_deck,
             last_song_changes: 0,
@@ -314,6 +355,65 @@ impl RenderThread {
         }
     }
 
+    fn effective_layers(&self) -> Vec<Layer> {
+        let has_stage = self.handle.is_some();
+        let export_active = self.recorder.is_some() || self.virtual_out.is_some();
+        let offscreen_cap = if !has_stage && !export_active {
+            (self.preview_width.max(320) as f32 / self.size.0.max(1) as f32).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let max_scale = self.power_budget.max_layer_scale.min(offscreen_cap);
+        let adapt = self.adaptive_scale;
+        self.project_layers
+            .iter()
+            .copied()
+            .map(|mut layer| {
+                layer.internal_scale = (layer.internal_scale.min(max_scale) * adapt).clamp(0.25, 1.0);
+                layer
+            })
+            .collect()
+    }
+
+    fn effective_scales(&self) -> Vec<f32> {
+        self.effective_layers()
+            .iter()
+            .map(|layer| layer.internal_scale)
+            .collect()
+    }
+
+    fn rebuild_slots_for_power(&mut self) {
+        let effective = self.effective_layers();
+        if let Some(scene) = self.scene.as_mut() {
+            scene.rebuild_slots(&effective);
+        }
+    }
+
+    fn sync_effective_slots(&mut self, old_scales: &[f32]) {
+        if self.effective_scales() != old_scales {
+            self.rebuild_slots_for_power();
+        }
+    }
+
+    fn apply_power_budget(&mut self, budget: PowerBudget) {
+        let old_scales = self.effective_scales();
+        self.power_budget = budget;
+        if !budget.adaptive_scaling {
+            self.adaptive_scale = 1.0;
+            self.over_budget_since = None;
+            self.under_budget_since = None;
+        }
+        self.status_interval = Duration::from_millis(budget.status_interval_ms);
+        self.preview_clock.set_fps(budget.preview_fps);
+        self.preview_send_clock.set_fps(budget.preview_fps);
+        let next_fps = target_pacer_fps(self.base_fps, budget);
+        if next_fps != self.current_pacer_fps {
+            self.pacer = FramePacer::new(next_fps);
+            self.current_pacer_fps = next_fps;
+        }
+        self.sync_effective_slots(&old_scales);
+    }
+
     fn apply(&mut self, command: Command) {
         match command {
             Command::Resize(width, height) => {
@@ -321,8 +421,9 @@ impl RenderThread {
                     return;
                 }
                 self.size = (width, height);
+                let effective = self.effective_layers();
                 let result = match self.scene.as_mut() {
-                    Some(scene) => scene.rescale(self.size, &self.project_layers),
+                    Some(scene) => scene.rescale(self.size, &effective),
                     None => Ok(false),
                 };
                 match result {
@@ -345,10 +446,11 @@ impl RenderThread {
                     self.build();
                     return;
                 }
+                let effective = self.effective_layers();
                 let result = match self.scene.as_mut() {
                     Some(scene) => scene
                         .attach_stage(handle, self.monitor)
-                        .and_then(|()| scene.rescale(self.size, &self.project_layers)),
+                        .and_then(|()| scene.rescale(self.size, &effective)),
                     None => Ok(false),
                 };
                 match result {
@@ -362,24 +464,20 @@ impl RenderThread {
                 }
             }
             Command::DetachSurface => {
+                let old_scales = self.effective_scales();
                 self.handle = None;
                 self.monitor = None;
                 if let Some(scene) = self.scene.as_mut() {
                     scene.detach_stage();
                 }
+                self.sync_effective_slots(&old_scales);
             }
             Command::SetMode(mode) => self.core.set_mode(mode),
             Command::SetProject(project) => {
                 self.videos.retain_clips(&project.clips);
-                let shape = |layers: &[Layer]| -> Vec<f32> {
-                    layers.iter().map(|layer| layer.internal_scale).collect()
-                };
-                if shape(&project.session.layers) != shape(&self.project_layers) {
-                    let layers = project.session.layers.clone();
-                    if let Some(scene) = self.scene.as_mut() {
-                        scene.rebuild_slots(&layers);
-                    }
-                }
+                let old_scales = self.effective_scales();
+                self.project_layers = project.session.layers.clone();
+                self.sync_effective_slots(&old_scales);
                 // If a currently playing clip switched visualizers (e.g. tunnel -> loom), drop its
                 // carried mosh buffer so the new look appears immediately without smearing the old one.
                 if let Some(scene) = self.scene.as_mut()
@@ -402,7 +500,6 @@ impl RenderThread {
                         }
                     }
                 }
-                self.project_layers = project.session.layers.clone();
                 let before_mix = self.layer_mix;
                 self.layer_mix.clamp_layers(self.project_layers.len());
                 if self.layer_mix != before_mix {
@@ -558,6 +655,7 @@ impl RenderThread {
                 self.status_note("song ejected — listening to Live / System Loopback".to_string());
                 self.send_song_state(true);
             }
+            Command::SetPowerBudget(budget) => self.apply_power_budget(budget),
             Command::SetPreview(on) => {
                 self.preview_on = on;
                 if on && self.master.hold {
@@ -567,10 +665,12 @@ impl RenderThread {
             Command::SetPreviewWidth(w) => {
                 let clamped = w.clamp(128, PREVIEW_WIDTH);
                 if self.preview_width != clamped {
+                    let old_scales = self.effective_scales();
                     self.preview_width = clamped;
                     if self.master.hold {
                         self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                     }
+                    self.sync_effective_slots(&old_scales);
                 }
             }
             Command::Thumb(request) => {
@@ -749,17 +849,21 @@ impl RenderThread {
         // In offscreen mode (`OutputMode::Off`, no export):
         // - If nobody is watching (minimized / preview off & no thumbs), skip GPU rendering (0%).
         // - If Master HOLD has finished flushing its frozen frame (& no thumbs), skip GPU rendering (0%).
-        // - Otherwise pace rendering to `preview_clock` (30 FPS) so zero rendered frames are discarded.
+        // - When Ableton / audio transport is stopped and silent, drop GPU work to 12 FPS idle.
+        // - Otherwise pace offscreen rendering to `preview_clock` (15-30 FPS).
         let offscreen_idle = !has_stage && !export_active && !self.preview_on && !thumb_work;
         let offscreen_held = !has_stage
             && !export_active
             && self.master.hold
             && self.hold_flush_frames == 0
             && !thumb_work;
-        let offscreen_due = if !has_stage && !export_active {
-            !offscreen_idle
-                && !offscreen_held
-                && (self.preview_clock.due(frame_start) || thumb_work)
+        let low_power_wait = frame.low_power_idle && !export_active && !thumb_work;
+        let offscreen_due = if offscreen_idle || offscreen_held {
+            false
+        } else if low_power_wait {
+            self.idle_clock.due(frame_start)
+        } else if !has_stage && !export_active {
+            self.preview_clock.due(frame_start) || thumb_work
         } else {
             true
         };
@@ -871,17 +975,86 @@ impl RenderThread {
             for key in self.thumb_queue.lost() {
                 let _ = self.proxy.send_event(UserEvent::ThumbRetry(key));
             }
+            if self.power_budget.adaptive_scaling && !frame.low_power_idle && gpu_ms > 0.0 {
+                let target_fps = target_pacer_fps(self.base_fps, self.power_budget).max(15) as f32;
+                let budget_ms = 1000.0 / target_fps;
+                let prev_scale = self.adaptive_scale;
+                if gpu_ms > budget_ms * 0.72 && gpu_ms < 500.0 {
+                    self.under_budget_since = None;
+                    let since = *self.over_budget_since.get_or_insert(frame_start);
+                    if frame_start.saturating_duration_since(since) >= Duration::from_secs(2)
+                        && self.adaptive_scale > 0.66
+                    {
+                        self.adaptive_scale = if self.adaptive_scale > 0.85 {
+                            0.80
+                        } else {
+                            0.65
+                        };
+                        self.over_budget_since = Some(frame_start);
+                    }
+                } else if gpu_ms < budget_ms * 0.35 {
+                    self.over_budget_since = None;
+                    let since = *self.under_budget_since.get_or_insert(frame_start);
+                    if frame_start.saturating_duration_since(since) >= Duration::from_secs(6)
+                        && self.adaptive_scale < 0.99
+                    {
+                        self.adaptive_scale = if self.adaptive_scale < 0.75 {
+                            0.80
+                        } else {
+                            1.0
+                        };
+                        self.under_budget_since = Some(frame_start);
+                    }
+                } else {
+                    self.over_budget_since = None;
+                    self.under_budget_since = None;
+                }
+                if (self.adaptive_scale - prev_scale).abs() > 1e-3 {
+                    self.rebuild_slots_for_power();
+                }
+            } else {
+                self.over_budget_since = None;
+                self.under_budget_since = None;
+            }
             if !has_stage && !self.pacer.is_capped() {
-                // Without vsync or a frame cap, yield briefly so offscreen mode never spins hot.
-                std::thread::sleep(IDLE_TICK);
+                // Without vsync or a frame cap, yield precisely so offscreen mode never spins hot.
+                let wait = if low_power_wait {
+                    self.idle_clock
+                        .remaining(frame_start)
+                        .clamp(Duration::from_millis(1), Duration::from_millis(50))
+                } else {
+                    IDLE_TICK
+                };
+                self.timer.wait(wait);
             }
         } else {
-            // No GPU device yet, or offscreen frame skipped (idle / HOLD / pacing): yield cleanly.
-            std::thread::sleep(if offscreen_idle || offscreen_held {
-                IDLE_TICK
+            // No GPU device yet, or frame skipped (idle / HOLD / stopped-transport / preview pace).
+            let status_rem = self.last_status.map_or(Duration::ZERO, |at| {
+                self.status_interval
+                    .saturating_sub(frame_start.saturating_duration_since(at))
+            });
+            let render_rem = if offscreen_idle || offscreen_held {
+                if frame.low_power_idle {
+                    DEEP_IDLE_TICK
+                } else {
+                    HIDDEN_AUDIO_TICK
+                }
+            } else if low_power_wait {
+                self.idle_clock.remaining(frame_start)
+            } else if !has_stage && !export_active {
+                self.preview_clock.remaining(frame_start)
             } else {
                 Duration::from_millis(8)
-            });
+            };
+            let max_wait = if offscreen_idle && frame.low_power_idle {
+                DEEP_IDLE_TICK
+            } else {
+                Duration::from_millis(50)
+            };
+            let wait = render_rem
+                .min(status_rem.max(Duration::from_millis(1)))
+                .clamp(Duration::from_millis(1), max_wait);
+            self.timer.wait(wait);
         }
 
         for line in self.budget.sample(cpu_ms, gpu_ms, Instant::now()) {
@@ -900,7 +1073,7 @@ impl RenderThread {
 
         if self
             .last_status
-            .is_none_or(|at| frame_start.saturating_duration_since(at) >= STATUS_INTERVAL)
+            .is_none_or(|at| frame_start.saturating_duration_since(at) >= self.status_interval)
         {
             self.last_status = Some(frame_start);
             let status =
@@ -962,6 +1135,7 @@ impl RenderThread {
     }
 
     fn toggle_recording(&mut self) {
+        let old_scales = self.effective_scales();
         if let Some(rec) = self.recorder.take() {
             let path = rec.path().to_path_buf();
             match rec.finish() {
@@ -1001,10 +1175,12 @@ impl RenderThread {
                 Err(err) => self.status_note(format!("could not start MP4 recording: {err}")),
             }
         }
+        self.sync_effective_slots(&old_scales);
         self.send_stream_state();
     }
 
     fn toggle_virtual_out(&mut self) {
+        let old_scales = self.effective_scales();
         if self.virtual_out.take().is_some() {
             self.status_note("virtual output (Spout2 / SHM) stopped".to_string());
         } else {
@@ -1024,6 +1200,7 @@ impl RenderThread {
                 Err(err) => self.status_note(format!("could not open virtual output: {err}")),
             }
         }
+        self.sync_effective_slots(&old_scales);
         self.send_stream_state();
     }
 
@@ -1093,14 +1270,15 @@ impl RenderThread {
 
     fn build(&mut self) {
         self.scene = None;
-        match Scene::new_with_gpu(self.size, &self.project_layers, self.settings.gpu_choice) {
+        let effective = self.effective_layers();
+        match Scene::new_with_gpu(self.size, &effective, self.settings.gpu_choice) {
             Ok(mut scene) => {
                 if let Some(handle) = self.handle
                     && let Err(error) = scene.attach_stage(handle, self.monitor)
                 {
                     self.note_once(format!("stage could not be built: {error}"));
                 }
-                if let Err(error) = scene.rescale(self.size, &self.project_layers) {
+                if let Err(error) = scene.rescale(self.size, &effective) {
                     self.note_once(format!("layer stack could not be built: {error}"));
                 }
                 let gpu_name = scene.adapter_name();
@@ -1150,8 +1328,9 @@ impl RenderThread {
                 _ => Err(RenderError::Stage("no surface".into())),
             };
             if stage_step.is_ok() {
+                let effective = self.effective_layers();
                 let rescale = match self.scene.as_mut() {
-                    Some(scene) => scene.rescale(self.size, &self.project_layers),
+                    Some(scene) => scene.rescale(self.size, &effective),
                     None => Ok(false),
                 };
                 if let Ok(rebuilt) = rescale {

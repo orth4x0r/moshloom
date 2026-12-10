@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use mosh_analysis::{AnalysisConfig, Analyzer};
 use mosh_capture::{CaptureKind, Loopback};
 use mosh_core::{
-    ArrClip, AudioBlock, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind, EffectSlot,
-    EventFlags, FollowAction, LaunchQuantize, Layer, MidiBinding, MidiEvent, ParamRange, Project,
-    RenderPlan, SceneRow, SessionGrid, ShowMode, ShowRole, SongMarker, Transition, TransitionKind,
+    ArrClip, AudioBlock, AudioModSource, BlendMode, Clip, ClipId, ClipParams, ControlEvent,
+    EffectKind, EffectSlot, EventFlags, FollowAction, LaunchQuantize, Layer, MidiBinding,
+    MidiEvent, ParamMod, ParamRange, Project, RenderPlan, SceneRow, SessionGrid, ShowMode,
+    ShowRole, SongMarker, TransformMotionMode, TransformReact, Transition, TransitionKind,
     TransportSource,
 };
 use mosh_ipc::IpcReader;
@@ -40,8 +41,14 @@ use crate::monitor::{MonitorInfo, StagePlacement};
 /// flap on a stalled audio callback and short enough that a set does not sit on stale audio.
 pub const PLUGIN_GRACE: Duration = Duration::from_secs(2);
 
-/// How often a missing plugin writer or controller is looked for again.
+/// How often a missing plugin writer is looked for again (1 s for snappy Live plug-and-play).
+pub const PLUGIN_REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a missing controller is looked for again.
 pub const REOPEN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the Ableton Tap plugin must stream stably before dropping redundant WASAPI loopback.
+const LOOPBACK_DROP_AFTER: Duration = Duration::from_secs(2);
 
 /// A writer that has been dead this long is let go, so the plugin can be removed and loaded again
 /// mid-set (a fresh writer may publish a fresh region and the old mapping would never see it).
@@ -114,6 +121,10 @@ pub trait ControlSource: Send {
     /// False if a USB MIDI port has been unplugged since it was opened.
     fn is_alive(&self) -> bool {
         true
+    }
+    /// Latest incoming MIDI Clock (`0xF8`) sync snapshot, if active on this source.
+    fn midi_clock(&self, _now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
+        None
     }
 }
 
@@ -307,6 +318,10 @@ impl ControlSource for ApcInput {
     fn is_alive(&self) -> bool {
         self.controller.is_port_present()
     }
+
+    fn midi_clock(&self, now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
+        self.controller.midi_clock(now)
+    }
 }
 
 /// The audio inputs, with the built-in song player and loopback/line-in fallback policy.
@@ -319,6 +334,7 @@ pub struct InputMux {
     loopback_scratch: Vec<AudioBlock>,
     active: SourceKind,
     plugin_dead_since: Option<Instant>,
+    plugin_live_since: Option<Instant>,
     grace: Duration,
     /// The shell's mux opens its sources itself; a test's mux is handed them.
     auto_open: bool,
@@ -341,6 +357,7 @@ impl InputMux {
             loopback_scratch: Vec::new(),
             active: SourceKind::Silent,
             plugin_dead_since: None,
+            plugin_live_since: None,
             grace: PLUGIN_GRACE,
             auto_open: false,
             capture_cfg: AudioCaptureConfig::default(),
@@ -459,7 +476,7 @@ impl InputMux {
         if self.plugin.is_none()
             && self.auto_open
             && self.capture_cfg.allow_plugin
-            && retry_due(&mut self.plugin_retry_at, now)
+            && retry_due_every(&mut self.plugin_retry_at, now, PLUGIN_REOPEN_INTERVAL)
         {
             self.plugin = PluginInput::open().map(|input| Box::new(input) as Box<dyn AudioSource>);
         }
@@ -477,6 +494,22 @@ impl InputMux {
         };
 
         let kind = self.decide(plugin_alive, now);
+
+        if kind == SourceKind::Plugin && plugin_alive {
+            let since = *self.plugin_live_since.get_or_insert(now);
+            if self.auto_open
+                && self.loopback.is_some()
+                && now.saturating_duration_since(since) >= LOOPBACK_DROP_AFTER
+            {
+                // Release WASAPI capture once Ableton Tap has streamed cleanly so the OS audio
+                // engine is not kept awake redundantly on battery.
+                self.loopback = None;
+                self.loopback_scratch.clear();
+                self.loopback_retry_at = None;
+            }
+        } else {
+            self.plugin_live_since = None;
+        }
 
         // A writer that has been gone for a while is released: if the plugin was removed and
         // loaded again, a fresh reader is the only way back to its transport.
@@ -641,15 +674,20 @@ impl Stems {
     }
 }
 
-/// `true` when a deferred open may be tried again at `now`, and records the attempt.
-fn retry_due(stamp: &mut Option<Instant>, now: Instant) -> bool {
+/// `true` when a deferred open may be tried again after `interval` at `now`.
+fn retry_due_every(stamp: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
     match *stamp {
-        Some(at) if now.saturating_duration_since(at) < REOPEN_INTERVAL => false,
+        Some(at) if now.saturating_duration_since(at) < interval => false,
         _ => {
             *stamp = Some(now);
             true
         }
     }
+}
+
+/// `true` when a deferred open may be tried again at `now`, and records the attempt.
+fn retry_due(stamp: &mut Option<Instant>, now: Instant) -> bool {
+    retry_due_every(stamp, now, REOPEN_INTERVAL)
 }
 
 /// The control inputs: the Control plugin's MIDI ring and an APC mini / generic MIDI controller.
@@ -759,6 +797,11 @@ impl Controls {
     /// Whether a pad controller (the APC mini) is attached.
     pub fn has_pads(&self) -> bool {
         self.sources.iter().any(|source| source.is_pad_controller())
+    }
+
+    /// Snapshot from the first controller actively receiving external MIDI Clock (`0xF8`).
+    pub fn midi_clock(&self, now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
+        self.sources.iter().find_map(|s| s.midi_clock(now))
     }
 
     /// Light a pad on every pad controller.
@@ -908,6 +951,10 @@ pub struct Frame {
     pub pads: bool,
     /// Whether manual / tap-tempo BPM override is currently active.
     pub manual_bpm: bool,
+    /// True when transport/BPM is synced to external MIDI Clock (`0xF8`).
+    pub midi_sync: bool,
+    /// True when transport is stopped, audio is silent, and no events/transitions are active.
+    pub low_power_idle: bool,
     /// Live performance events from MIDI/controllers for the render thread (crossfader, blackout, etc.).
     pub live_events: Vec<ControlEvent>,
     /// A newly learned MIDI binding captured this frame, if MIDI Learn was armed.
@@ -959,6 +1006,14 @@ pub struct AppCore {
     leds_sent_at: Option<Instant>,
     /// Monotonic wall clock origin so `analysis.time_s` keeps advancing during silence/pause.
     wall_start: Option<Instant>,
+    /// Tracks rising edge of Ableton Live transport start to clear stale manual BPM overrides.
+    last_plugin_playing: bool,
+    /// Tracks rising edge & beat/bar/phrase crossings for incoming external MIDI Clock (`0xF8`).
+    last_midi_playing: bool,
+    midi_last_beat: i64,
+    midi_last_bar: i64,
+    midi_last_phrase: i64,
+    midi_was_active: bool,
 }
 
 impl AppCore {
@@ -998,6 +1053,12 @@ impl AppCore {
             leds: None,
             leds_sent_at: None,
             wall_start: None,
+            last_plugin_playing: false,
+            last_midi_playing: false,
+            midi_last_beat: 0,
+            midi_last_bar: 0,
+            midi_last_phrase: 0,
+            midi_was_active: false,
         }
     }
 
@@ -1175,11 +1236,20 @@ impl AppCore {
 
         let gain = self.inputs.audio_gain();
         let apply_gain = (gain - 1.0).abs() > 1e-3 && source != SourceKind::Song;
+        let mut saw_transport = false;
+        let mut plugin_playing_now = false;
         for index in 0..self.blocks.len() {
             if let Some(transport) = self.blocks[index].transport {
+                saw_transport = true;
                 if source == SourceKind::Plugin && transport.playing {
+                    plugin_playing_now = true;
                     self.manual_ppq = None;
                     self.manual_ppq_last_tick = None;
+                    if !self.last_plugin_playing {
+                        // Rising edge of Ableton playback: clear stale manual/tap tempo override
+                        // so visuals lock immediately to Live's transport clock.
+                        self.clock.set_bpm(None, now);
+                    }
                 }
                 if source == SourceKind::Plugin || self.manual_ppq.is_none() {
                     self.note_playhead(transport.ppq);
@@ -1197,6 +1267,11 @@ impl AppCore {
                 self.analyzer.push(&self.blocks[index]);
             }
         }
+        if source != SourceKind::Plugin {
+            self.last_plugin_playing = false;
+        } else if saw_transport {
+            self.last_plugin_playing = plugin_playing_now;
+        }
 
         let mut analysis = self.analyzer.take_frame();
         // Keep `analysis.time_s` advancing monotonically from wall time even when no audio blocks
@@ -1210,6 +1285,60 @@ impl AppCore {
         if source == SourceKind::Song && self.song_paused {
             analysis.playing = false;
         }
+        let song_has_asd =
+            source == SourceKind::Song && analysis.source == TransportSource::Plugin;
+        let midi_can_drive = source != SourceKind::Plugin && !song_has_asd;
+        let mut midi_sync = false;
+        if midi_can_drive && let Some(mc) = self.controls.midi_clock(now) {
+            midi_sync = true;
+            let midi_started = mc.playing && !self.last_midi_playing;
+            if midi_started {
+                self.clock.set_bpm(None, now);
+                self.manual_ppq = None;
+                self.manual_ppq_last_tick = None;
+            }
+            self.last_midi_playing = mc.playing;
+            if self.clock.bpm().is_none() {
+                let beat_index = mc.ppq.floor() as i64;
+                let bar_index = beat_index.div_euclid(4);
+                let phrase_index = bar_index.div_euclid(8);
+                analysis.tempo_bpm = mc.bpm;
+                analysis.ppq = mc.ppq;
+                analysis.beat_index = beat_index;
+                analysis.bar_index = bar_index;
+                analysis.beat_phase = mc.ppq.rem_euclid(1.0) as f32;
+                analysis.bar_phase = (mc.ppq.rem_euclid(4.0) / 4.0) as f32;
+                analysis.playing = mc.playing;
+                analysis.source = TransportSource::Plugin;
+                analysis
+                    .events
+                    .remove(EventFlags::BEAT | EventFlags::BAR | EventFlags::PHRASE);
+                if mc.playing
+                    && beat_index == 0
+                    && (!self.midi_was_active || midi_started || beat_index < self.midi_last_beat)
+                {
+                    analysis.events |= EventFlags::BEAT | EventFlags::BAR;
+                } else if self.midi_was_active && mc.playing {
+                    if beat_index > self.midi_last_beat {
+                        analysis.events |= EventFlags::BEAT;
+                    }
+                    if bar_index > self.midi_last_bar {
+                        analysis.events |= EventFlags::BAR;
+                    }
+                    if phrase_index > self.midi_last_phrase {
+                        analysis.events |= EventFlags::PHRASE;
+                    }
+                }
+                self.midi_last_beat = beat_index;
+                self.midi_last_bar = bar_index;
+                self.midi_last_phrase = phrase_index;
+                self.midi_was_active = true;
+                self.note_playhead(mc.ppq);
+            }
+        } else {
+            self.last_midi_playing = false;
+            self.midi_was_active = false;
+        }
         if self.clock.bpm().is_some() {
             self.clock.apply(&mut analysis, now);
             if self.manual_ppq.is_some() {
@@ -1220,7 +1349,8 @@ impl AppCore {
                 self.manual_ppq_last_phrase = analysis.bar_index.div_euclid(8);
                 self.note_playhead(analysis.ppq);
             }
-        } else if let Some(mut ppq) = self.manual_ppq
+        } else if !midi_sync
+            && let Some(mut ppq) = self.manual_ppq
             && source != SourceKind::Plugin
         {
             let tempo_bpm = if analysis.tempo_bpm.is_finite() && analysis.tempo_bpm >= 40.0 {
@@ -1287,6 +1417,10 @@ impl AppCore {
         self.last = Some(analysis);
         self.frames += 1;
         self.send_leds(now);
+        let low_power_idle = !analysis.playing
+            && analysis.loudness < 0.02
+            && self.events.is_empty()
+            && !plan.layers.iter().any(|l| l.transition.is_some());
         Frame {
             analysis,
             plan,
@@ -1297,6 +1431,8 @@ impl AppCore {
             locked: self.show.locked(),
             pads: self.controls.has_pads(),
             manual_bpm: self.clock.bpm().is_some(),
+            midi_sync,
+            low_power_idle,
             live_events,
             learned_midi,
         }
@@ -1581,6 +1717,8 @@ pub fn default_project() -> Project {
         "swarm",
     ];
 
+    const SCENE_PALETTES: [u16; 16] = [0, 3, 5, 1, 6, 2, 4, 7, 1, 4, 6, 2, 5, 0, 7, 3];
+
     let layers = vec![
         Layer::default(),
         Layer {
@@ -1591,6 +1729,24 @@ pub fn default_project() -> Project {
         },
     ];
 
+    let mut default_mods = [ParamMod::default(); 8];
+    default_mods[1] = ParamMod {
+        source: AudioModSource::Low,
+        amount: 0.28,
+    };
+    default_mods[2] = ParamMod {
+        source: AudioModSource::Mid,
+        amount: 0.22,
+    };
+    default_mods[3] = ParamMod {
+        source: AudioModSource::Onset,
+        amount: 0.30,
+    };
+    default_mods[4] = ParamMod {
+        source: AudioModSource::Brightness,
+        amount: 0.20,
+    };
+
     let mut clips = Vec::with_capacity(SCENES.len() * layers.len());
     let mut scenes = Vec::with_capacity(SCENES.len());
     for (row, _scene) in SCENES.iter().enumerate() {
@@ -1598,14 +1754,42 @@ pub fn default_project() -> Project {
         for layer in 0..layers.len() {
             let id = (row * layers.len() + layer) as u32 + 1;
             let visualizer = SCENES[(row + layer * 5) % SCENES.len()];
+            let base_pal = SCENE_PALETTES[row];
+            let palette = if layer == 0 {
+                base_pal
+            } else {
+                (base_pal + 2) % 8
+            };
+            let pulse_depth = if layer == 0 {
+                [0.12, 0.24, 0.38, 0.52]
+            } else {
+                [0.18, 0.32, 0.46, 0.62]
+            };
+            let transform_react = if layer == 1 {
+                TransformReact {
+                    source: AudioModSource::Beat,
+                    mode: TransformMotionMode::Wiggle,
+                    move_x: 0.08,
+                    move_y: 0.08,
+                    scale: 0.12,
+                    rotation: 0.06,
+                    variability: 0.45,
+                    smooth: 0.65,
+                }
+            } else {
+                TransformReact::default()
+            };
             clips.push(Clip {
                 id,
                 name: format!("{visualizer} {row}"),
                 visualizer: visualizer.to_string(),
-                params: ClipParams::default(),
-                ranges: [[ParamRange::default(); 8]; 4],
-                pulse_depth: [0.25; 4],
-                param_mods: [mosh_core::ParamMod::default(); 8],
+                params: ClipParams {
+                    palette,
+                    ..ClipParams::default()
+                },
+                ranges: default_clip_ranges(row, layer),
+                pulse_depth,
+                param_mods: default_mods,
                 effects: vec![EffectSlot {
                     kind: EffectKind::Mosh,
                     amount: default_mosh(visualizer).0,
@@ -1618,7 +1802,7 @@ pub fn default_project() -> Project {
                 react_to_events: true,
                 video: None,
                 transform: mosh_core::ClipTransform::default(),
-                transform_react: mosh_core::TransformReact::default(),
+                transform_react,
             });
             cells.push(Some(id));
         }
@@ -1702,6 +1886,26 @@ fn default_transition(row: usize, visualizer: &str) -> Transition {
             beats: default_mosh(visualizer).1,
         }
     }
+}
+
+/// Four escalating `[lo..hi]` intensity brackets so Level 1 stays restrained and Level 4 hits peak.
+fn default_clip_ranges(row: usize, layer: usize) -> [[ParamRange; 8]; 4] {
+    const TIERS: [(f32, f32); 4] = [
+        (0.14, 0.46),
+        (0.24, 0.64),
+        (0.34, 0.80),
+        (0.44, 0.92),
+    ];
+    let mut out = [[ParamRange::default(); 8]; 4];
+    for (tier_idx, &(base_lo, base_hi)) in TIERS.iter().enumerate() {
+        for (param_idx, slot) in out[tier_idx].iter_mut().enumerate() {
+            let spread = ((row + param_idx) % 3) as f32 * 0.02;
+            let lo = (base_lo + spread).clamp(0.05, 0.80);
+            let hi = (base_hi + (layer as f32) * 0.05 + spread).clamp(lo + 0.15, 0.98);
+            *slot = ParamRange { lo, hi };
+        }
+    }
+    out
 }
 
 /// A clip with nothing set but its visualizer, for tests and defaults.
@@ -1819,6 +2023,8 @@ pub struct Status {
     pub pads: bool,
     /// Manual / tap-tempo BPM override is currently active.
     pub manual_bpm: bool,
+    /// True when transport/BPM is synced to external MIDI Clock (`0xF8`).
+    pub midi_sync: bool,
     /// 24-band Mel spectrum quantized to 32 steps (0..=248), so silent/idle frames compare equal.
     pub mel: [u8; 24],
     /// Quantized live modulation signals `[low, mid, high, loudness, brightness, onset, beat]` (0..=248).
@@ -1864,6 +2070,7 @@ impl Status {
             locked: frame.locked,
             pads: frame.pads,
             manual_bpm: frame.manual_bpm,
+            midi_sync: frame.midi_sync,
             mel,
             mod_levels,
         }

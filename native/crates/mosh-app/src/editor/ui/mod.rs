@@ -368,12 +368,20 @@ pub struct EditorUi {
     pub midi_ports: Vec<String>,
     /// Currently connected hardware MIDI port name, if any.
     pub connected_midi: Option<String>,
+    /// True when transport/BPM is currently locked to external MIDI Clock (`0xF8`).
+    pub midi_sync: bool,
     /// Active Vulkan GPU name reported by the render thread.
     pub gpu_name: String,
     /// True when the native Spout2 sender (`ilanaVisual`) is actively broadcasting.
     pub spout_active: bool,
     /// Ableton Tap VST3 plugin installation status.
     pub tap_status: crate::settings::TapPluginStatus,
+    /// True when the system is running on battery or Windows Battery Saver.
+    pub on_battery: bool,
+    /// Battery charge percentage (0..=100), if reported by the OS.
+    pub battery_percent: Option<u8>,
+    /// Active resolved power tier label (`"Battery"`, `"Balanced"`, `"Performance"`).
+    pub active_power_label: &'static str,
     /// True when an unsaved crash-recovery `autosave.ron` exists on disk.
     pub autosave_available: bool,
     /// True when the user clicked Close with unsaved changes.
@@ -487,9 +495,13 @@ impl Default for EditorUi {
             input_devices: Vec::new(),
             midi_ports: Vec::new(),
             connected_midi: None,
+            midi_sync: false,
             gpu_name: String::new(),
             spout_active: false,
             tap_status: crate::settings::TapPluginStatus::default(),
+            on_battery: false,
+            battery_percent: None,
+            active_power_label: "Balanced",
             autosave_available: false,
             quit_confirm_open: false,
             confirm_delete_layer: None,
@@ -1780,7 +1792,32 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                 state.actions.push(UiAction::RefreshDevices);
             }
         }
-        left_edge = setup.right() + pad;
+        let pwr = button(setup.right() + 2.0, 40.0);
+        let (pwr_label, pwr_color) = match state.active_power_label {
+            "Battery" => ("BAT", theme::AMBER),
+            "Balanced" => ("ECO", theme::ACCENT),
+            _ => ("PERF", theme::DIM),
+        };
+        let bat_note = if state.on_battery {
+            match state.battery_percent {
+                Some(pct) => format!("on battery {pct}%"),
+                None => "on battery".to_string(),
+            }
+        } else {
+            "on AC".to_string()
+        };
+        let pwr_tip = format!(
+            "Power mode: {} ({bat_note}) — click to adjust Battery / iGPU limits",
+            state.active_power_label
+        );
+        if widgets::ghost_button(ui, pwr, "status_power", pwr_label, pwr_color, false)
+            .on_hover_text(pwr_tip)
+            .clicked()
+        {
+            state.settings_open = true;
+            state.actions.push(UiAction::RefreshDevices);
+        }
+        left_edge = pwr.right() + pad;
         divider(ui, left_edge);
         left_edge += pad;
     }

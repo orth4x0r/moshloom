@@ -418,14 +418,14 @@ interfaces and tests: `docs/superpowers/plans/2026-11-17-native-port.md`.
 | `mosh-tap` | the VST3 plugins **ilanaVisual Tap** (master, pass-through) and **ilanaVisual Control** (MIDI), vendor Ilana Audio, one bundle `ilanaVisual.vst3` |
 | `mosh-capture` | WASAPI loopback fallback |
 | `mosh-analysis` | causal features, beat grid, intensity model, tempo tracker, `mosh-analyze` CLI |
-| `mosh-show` | Session, Arrangement, Autopilot, follow actions, seeded procedural looks, RON projects |
-| `mosh-als` | Live set import: locators, time signatures, tempo automation |
-| `mosh-midi` | APC mini mk1/mk2, MIDI learn, Control-plugin notes |
+| `mosh-show` | Session, Arrangement, energy-tiered Autopilot (build tension, intent-based transitions, secondary-layer accent swell), follow actions, seeded procedural looks, RON projects |
+| `mosh-als` | Ableton `.asd` warp-grid parsing and companion audio transport interpolation |
+| `mosh-midi` | APC mini mk1/mk2, MIDI learn, Control-plugin notes, external MIDI Clock (`0xF8` / Start / Continue / Stop / SPP) sync |
 | `mosh-video` | Media Foundation overlay decoding |
 | `mosh-shaders` | the web app's WGSL (34 modules) compiled to SPIR-V; the layer uniform layout |
 | `mosh-render` | Vulkan core (ash): device on the integrated GPU, targets, pipelines, compositor, swapchain, flash limiter |
 | `mosh-visuals` | one layer = scene / fluid / video -> datamosh -> effects (one pass) -> transition; all five stages in |
-| `mosh-app` | the app, `ilanaVisual.exe`. Control window (UI by Fable, #52, design notes and pictures in `docs/ui/README.md`): Ableton-style, `Tab` switches Arrangement (timeline, song markers, lanes, clip blocks with thumbnails, playhead following Live) and Session (clip grid, scene launch, stop); top bar (source, BPM, bar.beat, show mode Follow/Manual/Autopilot with `M`, intensity meter, event lamps, stage preview `P`); browser (every visualizer from the catalog, presets); clip detail panel (`Shift+Tab`); layer kind/blend/opacity per lane; undo/redo; `?` shortcuts; APC mini LEDs. On one screen the stage opens beside the controls (`F11` fullscreen, `Esc` back); with a second monitor it goes fullscreen there. Own OpenGL context with egui, painted only on change at <= 30 fps; edits reach the running show at the next bar; input fallback (plugin -> loopback after 2 s), Autopilot by default, stage + control windows, budgets, self-recovery; `mosh-feed` streams a file into shared memory as the Tap plugin would |
+| `mosh-app` | the app, `ilanaVisual.exe`. Control window (UI by Fable, #52, design notes and pictures in `docs/ui/README.md`): Ableton-style, `Tab` switches Arrangement (timeline, song markers, lanes, clip blocks with thumbnails, playhead following Live) and Session (clip grid, scene launch, stop); top bar (source, BPM/`MIDI` clock sync indicator, bar.beat, show mode Follow/Manual/Autopilot with `M`, intensity meter, event lamps, stage preview `P`); browser (every visualizer from the catalog, presets); clip detail panel (`Shift+Tab`); layer kind/blend/opacity per lane; undo/redo; `?` shortcuts; APC mini LEDs; settings modal (`PowerProfile` `Auto`/`Battery`/`Balanced`/`Performance` with adaptive scaling & low-power idle pacing, `MIDI` clock sync status). On one screen the stage opens beside the controls (`F11` fullscreen, `Esc` back); with a second monitor it goes fullscreen there. Own OpenGL context with egui, painted only on change at <= 30 fps; edits reach the running show at the next bar; input fallback (plugin -> loopback after 2 s), Autopilot by default, stage + control windows, budgets, self-recovery; `mosh-feed` streams a file into shared memory as the Tap plugin would |
 
 ### Build and test
 

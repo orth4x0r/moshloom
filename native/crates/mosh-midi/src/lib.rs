@@ -20,17 +20,19 @@
 //! ```
 
 pub mod apc_mini;
+pub mod clock;
 pub mod learn;
 
 pub use apc_mini::{
     ApcModel, PadColor, bipolar, decode_apc_mini, decode_apc_mini_model, decode_control_note,
     normalise, pad_led_bytes,
 };
+pub use clock::{MidiClock, MidiClockEvent, MidiClockSnapshot, decode_clock};
 pub use learn::{LearnBinding, MidiLearn};
 
 use std::fmt;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
 use mosh_core::ControlEvent;
@@ -40,10 +42,10 @@ pub const CLIENT_NAME: &str = "moshloom";
 
 /// Messages buffered between the MIDI backend thread and `poll`.
 ///
-/// The backend callback never blocks; when the app has not polled for a while the oldest
-/// messages are already gone. A controller sends a handful of messages per gesture, so a full
-/// queue means the app is not running, not that the queue is small.
-const QUEUE: usize = 256;
+/// The backend callback never blocks; 512 slots hold over 7 seconds even at 180 BPM × 24 PPQN so
+/// real-time clock ticks are not dropped when the UI/render loop sleeps deeply while idle.
+const QUEUE: usize = 512;
+type MidiPacket = (Instant, Vec<u8>);
 
 /// What can go wrong while opening a controller.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,9 +80,10 @@ pub struct Controller {
     port_name: String,
     learn: MidiLearn,
     /// Held for its lifetime: dropping the connection closes the port.
-    _input: Option<MidiInputConnection<SyncSender<Vec<u8>>>>,
+    _input: Option<MidiInputConnection<SyncSender<MidiPacket>>>,
     output: Option<MidiOutputConnection>,
-    rx: Receiver<Vec<u8>>,
+    rx: Receiver<MidiPacket>,
+    clock: MidiClock,
 }
 
 impl Controller {
@@ -90,8 +93,8 @@ impl Controller {
     /// A machine with no APC mini gets [`MidiError::NoApcMini`].
     pub fn open_apc_mini() -> Result<Controller, MidiError> {
         let mut midi_in = MidiInput::new(CLIENT_NAME).map_err(|e| MidiError::Init(e.to_string()))?;
-        // Only notes, CCs and program changes matter; skip sysex, clock and active sensing.
-        midi_in.ignore(Ignore::All);
+        // Keep real-time Clock/Start/Continue/Stop/SPP (`Ignore::Time` would filter 0xF8).
+        midi_in.ignore(Ignore::SysexAndActiveSense);
 
         let ports = midi_in.ports();
         let (port, model, port_name) = find_apc_port(&midi_in, &ports).ok_or(MidiError::NoApcMini)?;
@@ -101,9 +104,9 @@ impl Controller {
             .connect(
                 &port,
                 CLIENT_NAME,
-                move |_timestamp, message, tx: &mut SyncSender<Vec<u8>>| {
+                move |_timestamp, message, tx: &mut SyncSender<MidiPacket>| {
                     // Never block the MIDI backend thread.
-                    if let Err(TrySendError::Full(_)) = tx.try_send(message.to_vec()) {
+                    if let Err(TrySendError::Full(_)) = tx.try_send((Instant::now(), message.to_vec())) {
                         // Dropped: the app has not polled in a long time.
                     }
                 },
@@ -121,6 +124,7 @@ impl Controller {
             _input: Some(input),
             output,
             rx,
+            clock: MidiClock::new(),
         })
     }
 
@@ -128,7 +132,7 @@ impl Controller {
     /// Automatically enables APC mini pad mapping and LED feedback if the port is an APC mini.
     pub fn open_port(wanted: &str) -> Result<Controller, MidiError> {
         let mut midi_in = MidiInput::new(CLIENT_NAME).map_err(|e| MidiError::Init(e.to_string()))?;
-        midi_in.ignore(Ignore::All);
+        midi_in.ignore(Ignore::SysexAndActiveSense);
         let ports = midi_in.ports();
         let needle = wanted.to_lowercase();
         let mut chosen: Option<(MidiInputPort, String)> = None;
@@ -151,8 +155,8 @@ impl Controller {
             .connect(
                 &port,
                 CLIENT_NAME,
-                move |_timestamp, message, tx: &mut SyncSender<Vec<u8>>| {
-                    if let Err(TrySendError::Full(_)) = tx.try_send(message.to_vec()) {}
+                move |_timestamp, message, tx: &mut SyncSender<MidiPacket>| {
+                    if let Err(TrySendError::Full(_)) = tx.try_send((Instant::now(), message.to_vec())) {}
                 },
                 tx,
             )
@@ -166,6 +170,7 @@ impl Controller {
             _input: Some(input),
             output,
             rx,
+            clock: MidiClock::new(),
         })
     }
 
@@ -176,7 +181,7 @@ impl Controller {
             return Ok(apc);
         }
         let mut midi_in = MidiInput::new(CLIENT_NAME).map_err(|e| MidiError::Init(e.to_string()))?;
-        midi_in.ignore(Ignore::All);
+        midi_in.ignore(Ignore::SysexAndActiveSense);
         let ports = midi_in.ports();
         let port = ports.first().ok_or(MidiError::NoApcMini)?;
         let port_name = midi_in.port_name(port).unwrap_or_else(|_| "MIDI".to_string());
@@ -185,8 +190,8 @@ impl Controller {
             .connect(
                 port,
                 CLIENT_NAME,
-                move |_timestamp, message, tx: &mut SyncSender<Vec<u8>>| {
-                    if let Err(TrySendError::Full(_)) = tx.try_send(message.to_vec()) {}
+                move |_timestamp, message, tx: &mut SyncSender<MidiPacket>| {
+                    if let Err(TrySendError::Full(_)) = tx.try_send((Instant::now(), message.to_vec())) {}
                 },
                 tx,
             )
@@ -199,6 +204,7 @@ impl Controller {
             _input: Some(input),
             output: None,
             rx,
+            clock: MidiClock::new(),
         })
     }
 
@@ -231,7 +237,11 @@ impl Controller {
     /// Every control event received since the last call.
     pub fn poll(&mut self) -> Vec<ControlEvent> {
         let mut events = Vec::new();
-        while let Ok(message) = self.rx.try_recv() {
+        while let Ok((at, message)) = self.rx.try_recv() {
+            if let Some(clock_ev) = decode_clock(&message) {
+                self.clock.feed(clock_ev, at);
+                continue;
+            }
             if let Some(event) = self.decode(&message) {
                 events.push(event);
             }
@@ -248,7 +258,11 @@ impl Controller {
     ) -> (Vec<ControlEvent>, Option<mosh_core::MidiBinding>) {
         let mut events = Vec::new();
         let mut learned = None;
-        while let Ok(message) = self.rx.try_recv() {
+        while let Ok((at, message)) = self.rx.try_recv() {
+            if let Some(clock_ev) = decode_clock(&message) {
+                self.clock.feed(clock_ev, at);
+                continue;
+            }
             if let Some(template) = *arm_target
                 && let Some((status, data1)) = learnable_message(&message)
             {
@@ -266,6 +280,21 @@ impl Controller {
             }
         }
         (events, learned)
+    }
+
+    /// Snapshot of external MIDI Clock sync at `now`, if ticks arrived within [`clock::CLOCK_TIMEOUT`].
+    pub fn midi_clock(&self, now: Instant) -> Option<MidiClockSnapshot> {
+        self.clock.snapshot(now)
+    }
+
+    /// Feed a raw MIDI message with an explicit arrival timestamp (clock-sync or control event).
+    pub fn feed_raw_at(&mut self, at: Instant, message: &[u8]) -> Option<ControlEvent> {
+        if let Some(clock_ev) = decode_clock(message) {
+            self.clock.feed(clock_ev, at);
+            None
+        } else {
+            self.decode(message)
+        }
     }
 
     /// Lights the pad at `(x, y)`, with `y` counted from the top row.
@@ -394,7 +423,30 @@ mod tests {
             _input: None,
             output: None,
             rx: sync_channel(QUEUE).1,
+            clock: MidiClock::new(),
         }
+    }
+
+    #[test]
+    fn clock_messages_never_hijack_midi_learn_and_update_clock() {
+        let (tx, rx) = sync_channel(QUEUE);
+        let mut controller = Controller {
+            rx,
+            ..headless()
+        };
+        let t0 = Instant::now();
+        tx.send((t0, vec![0xFA])).unwrap();
+        tx.send((t0 + Duration::from_millis(20), vec![0xF8])).unwrap();
+        tx.send((t0 + Duration::from_millis(40), vec![0xF8])).unwrap();
+        let mut armed = Some(ControlEvent::ToggleBlackout);
+        let (events, learned) = controller.poll_with_learn(&mut armed);
+        assert!(events.is_empty());
+        assert!(learned.is_none(), "0xF8/0xFA must never bind MIDI Learn");
+        assert!(armed.is_some(), "MIDI Learn stays armed across clock messages");
+        let snap = controller
+            .midi_clock(t0 + Duration::from_millis(45))
+            .expect("clock synced");
+        assert!(snap.playing);
     }
 
     #[test]

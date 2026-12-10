@@ -8,7 +8,9 @@ use crate::editor::theme;
 use crate::editor::ui::{
     EditorUi, PendingDestructive, UiAction, draw_modal_backdrop, execute_destructive,
 };
-use crate::settings::{AudioCaptureMode, GpuChoice, RecordResolution, default_record_dir};
+use crate::settings::{
+    AudioCaptureMode, GpuChoice, PowerProfile, RecordResolution, default_record_dir,
+};
 
 /// Modal settings dialog opened via `Ctrl+,`, the Status Bar `Setup` pill, or Output menu.
 pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
@@ -175,8 +177,8 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
 
                     ui.separator();
 
-                    // -- 2. MIDI CONTROLLER --
-                    section_heading(ui, "MIDI CONTROLLER (HOT-PLUG ENABLED)");
+                    // -- 2. MIDI CONTROLLER & CLOCK SYNC --
+                    section_heading(ui, "MIDI CONTROLLER & CLOCK SYNC (HOT-PLUG)");
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Input Port:").color(theme::DIM));
                         let current = state
@@ -220,6 +222,15 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                         ),
                     };
                     ui.label(egui::RichText::new(midi_txt).font(theme::small()).color(midi_col));
+                    let (clk_txt, clk_col) = if state.midi_sync {
+                        ("MIDI Clock sync LOCKED (receiving 0xF8 transport)", theme::ACCENT)
+                    } else {
+                        (
+                            "Receives MIDI Clock (0xF8), Start/Stop/SPP & MIDI Learn on the active port.",
+                            theme::FAINT,
+                        )
+                    };
+                    ui.label(egui::RichText::new(clk_txt).font(theme::small()).color(clk_col));
 
                     ui.separator();
 
@@ -345,7 +356,53 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
 
                     ui.separator();
 
-                    // -- 5. ABLETON LIVE TAP PLUGIN (VST3) --
+                    // -- 5. POWER & BATTERY (iGPU OPTIMIZATION) --
+                    section_heading(ui, "POWER & BATTERY (iGPU OPTIMIZATION)");
+                    ui.horizontal_wrapped(|ui| {
+                        for profile in PowerProfile::ALL {
+                            let sel = state.settings.power_profile == profile;
+                            if ui.selectable_label(sel, profile.label()).clicked() && !sel {
+                                state.settings.power_profile = profile;
+                                changed = true;
+                            }
+                        }
+                    });
+                    let resolved = state.settings.power_profile.resolve(
+                        state.on_battery,
+                        crate::settings::is_integrated_gpu_name(&state.gpu_name),
+                        60,
+                    );
+                    let supply = if state.on_battery {
+                        match state.battery_percent {
+                            Some(pct) => format!("On battery ({pct}%)"),
+                            None => "On battery".to_string(),
+                        }
+                    } else {
+                        "On AC power".to_string()
+                    };
+                    let fps_text = if resolved.stage_fps == 0 {
+                        "uncapped".to_string()
+                    } else {
+                        format!("{} fps", resolved.stage_fps)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active: {} ({fps_text} · {:.2}x scale · {} fps preview) · {supply}",
+                            resolved.active_label,
+                            resolved.max_layer_scale,
+                            resolved.preview_fps,
+                        ))
+                        .font(theme::small())
+                        .color(if state.on_battery {
+                            theme::WARN
+                        } else {
+                            theme::DIM
+                        }),
+                    );
+
+                    ui.separator();
+
+                    // -- 6. ABLETON LIVE TAP PLUGIN (VST3) --
                     section_heading(ui, "ABLETON LIVE TAP PLUGIN (VST3)");
                     match state.tap_status.installed_path.as_ref() {
                         Some(path) => {
