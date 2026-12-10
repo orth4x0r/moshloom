@@ -57,6 +57,8 @@ pub fn decode_clock(message: &[u8]) -> Option<MidiClockEvent> {
 #[derive(Clone, Debug, Default)]
 pub struct MidiClock {
     playing: bool,
+    explicit_stop: bool,
+    awaiting_first_tick: bool,
     ticks: u64,
     bpm: Option<f32>,
     last_tick_at: Option<Instant>,
@@ -77,19 +79,26 @@ impl MidiClock {
         match event {
             MidiClockEvent::Start => {
                 self.playing = true;
+                self.explicit_stop = false;
                 self.ticks = 0;
+                self.awaiting_first_tick = true;
                 self.last_step_at = Some(at);
             }
             MidiClockEvent::Continue => {
                 self.playing = true;
+                self.explicit_stop = false;
+                self.awaiting_first_tick = false;
                 self.last_step_at = Some(at);
             }
             MidiClockEvent::Stop => {
                 self.playing = false;
+                self.explicit_stop = true;
+                self.awaiting_first_tick = false;
                 self.last_step_at = Some(at);
             }
             MidiClockEvent::SongPosition(spp) => {
                 self.ticks = u64::from(spp) * 6;
+                self.awaiting_first_tick = false;
                 self.last_step_at = Some(at);
             }
             MidiClockEvent::Tick => {
@@ -117,7 +126,13 @@ impl MidiClock {
                     }
                 }
                 self.last_tick_at = Some(at);
-                if self.playing {
+                if !self.playing && !self.explicit_stop {
+                    self.playing = true;
+                }
+                if self.awaiting_first_tick {
+                    self.awaiting_first_tick = false;
+                    self.last_step_at = Some(at);
+                } else if self.playing {
                     self.ticks = self.ticks.saturating_add(1);
                     self.last_step_at = Some(at);
                 }
@@ -193,7 +208,8 @@ mod tests {
         let base_us: f64 = 500_000.0 / 24.0;
         clock.feed(MidiClockEvent::Start, t0);
         let mut t = t0;
-        for i in 0..24u64 {
+        // Tick 0 lands on beat 0.0 (`awaiting_first_tick`), so 24 intervals (ticks 0..=24) = 1.0 beat.
+        for i in 0..=24u64 {
             let jitter_us = match i % 4 {
                 0 => -600.0,
                 1 => 400.0,
@@ -213,16 +229,32 @@ mod tests {
     }
 
     #[test]
-    fn start_continue_stop_and_song_position_pointer_drive_ppq() {
+    fn ticks_only_stream_without_start_runs_and_advances_ppq() {
         let mut clock = MidiClock::new();
         let t0 = Instant::now();
         let tick_dur = Duration::from_micros(20_833);
         clock.feed(MidiClockEvent::Tick, t0);
         clock.feed(MidiClockEvent::Tick, t0 + tick_dur);
-        // Stopped clock should not advance ppq when ticks arrive before Start.
-        let before = clock.snapshot(t0 + tick_dur).expect("bpm known while stopped");
-        assert!(!before.playing);
-        assert_eq!(before.ppq, 0.0);
+        let snap = clock
+            .snapshot(t0 + tick_dur)
+            .expect("ticks-only stream should sync without Start");
+        assert!(snap.playing);
+        assert!(snap.ppq > 0.0, "ppq = {}", snap.ppq);
+
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur * 2);
+        let next = clock.snapshot(t0 + tick_dur * 2).expect("advancing ppq");
+        assert!(next.playing);
+        assert!(next.ppq > snap.ppq, "ppq did not advance: {} -> {}", snap.ppq, next.ppq);
+    }
+
+    #[test]
+    fn start_first_tick_lands_at_zero_and_explicit_stop_freezes_clock() {
+        let mut clock = MidiClock::new();
+        let t0 = Instant::now();
+        let tick_dur = Duration::from_micros(20_833);
+        // Prime BPM estimate first.
+        clock.feed(MidiClockEvent::Tick, t0);
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur);
 
         // Song Position Pointer = 16 sixteenth notes = 4 beats = 96 ticks.
         clock.feed(MidiClockEvent::SongPosition(16), t0 + tick_dur * 2);
@@ -231,14 +263,37 @@ mod tests {
         assert!(resumed.playing);
         assert!((resumed.ppq - 4.0).abs() < 1e-6);
 
-        // Start resets beat cursor back to 0.
+        // Start followed by the first Tick must stay at ticks == 0 (ppq == 0.0, not 1/24).
         clock.feed(MidiClockEvent::Start, t0 + tick_dur * 3);
-        let restarted = clock.snapshot(t0 + tick_dur * 3).expect("restarted");
-        assert!(restarted.playing);
-        assert!(restarted.ppq < 0.05);
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur * 3);
+        let first_tick = clock.snapshot(t0 + tick_dur * 3).expect("restarted at first tick");
+        assert!(first_tick.playing);
+        assert!(
+            first_tick.ppq.abs() < 1e-9,
+            "first tick after Start must land at ppq 0.0, got {}",
+            first_tick.ppq
+        );
 
-        clock.feed(MidiClockEvent::Stop, t0 + tick_dur * 4);
-        assert!(!clock.snapshot(t0 + tick_dur * 4).unwrap().playing);
+        // Second Tick after Start advances to 1/24 beat.
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur * 4);
+        let second_tick = clock.snapshot(t0 + tick_dur * 4).expect("second tick");
+        assert!(
+            (second_tick.ppq - (1.0 / PULSES_PER_QUARTER)).abs() < 1e-9,
+            "second tick ppq = {}",
+            second_tick.ppq
+        );
+
+        // Explicit Stop freezes playing == false even if ticks keep arriving.
+        clock.feed(MidiClockEvent::Stop, t0 + tick_dur * 5);
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur * 6);
+        clock.feed(MidiClockEvent::Tick, t0 + tick_dur * 7);
+        let stopped = clock.snapshot(t0 + tick_dur * 7).expect("stopped clock");
+        assert!(!stopped.playing);
+        assert!(
+            (stopped.ppq - (1.0 / PULSES_PER_QUARTER)).abs() < 1e-9,
+            "ticks after explicit Stop must not advance ppq: {}",
+            stopped.ppq
+        );
     }
 
     #[test]

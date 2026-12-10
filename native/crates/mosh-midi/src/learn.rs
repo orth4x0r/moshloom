@@ -75,15 +75,36 @@ impl MidiLearn {
     /// The event a message triggers, with the value applied to continuous templates.
     ///
     /// `status` is matched exactly, so a binding made on one MIDI channel does not fire on
-    /// another.
+    /// another. For discrete templates, release messages (`Note On` velocity 0 and `CC` value
+    /// below 64) return `None` so releasing a momentary button never double-triggers toggles.
     pub fn map(&self, status: u8, data1: u8, value: u8) -> Option<ControlEvent> {
         let event = self
             .bindings
             .iter()
             .find(|b| b.status == status && b.data1 == data1)
             .map(|b| b.event)?;
+        if !is_continuous(event) {
+            let kind = status & 0xF0;
+            if (kind == 0x90 && value == 0) || (kind == 0xB0 && value < 64) {
+                return None;
+            }
+        }
         Some(with_value(event, value))
     }
+}
+
+/// Whether a template `ControlEvent` maps incoming MIDI values continuously rather than firing
+/// as a discrete trigger/toggle.
+fn is_continuous(event: ControlEvent) -> bool {
+    matches!(
+        event,
+        ControlEvent::SetParam { .. }
+            | ControlEvent::SetOpacity { .. }
+            | ControlEvent::IntensityBias(_)
+            | ControlEvent::SetCrossfader(_)
+            | ControlEvent::SetMasterOpacity(_)
+            | ControlEvent::SetDefaultTransitionBeats(_)
+    )
 }
 
 /// Replaces a continuous template's value with what the control sent.
@@ -137,5 +158,20 @@ mod tests {
         learn.learn(0xB0, 7, ControlEvent::SetOpacity { layer: 3, value: 0.5 });
         assert_eq!(learn.map(0xB0, 7, 0), Some(ControlEvent::SetOpacity { layer: 3, value: 0.0 }));
         assert_eq!(learn.map(0xB0, 7, 127), Some(ControlEvent::SetOpacity { layer: 3, value: 1.0 }));
+    }
+
+    #[test]
+    fn discrete_templates_ignore_cc_release_and_note_on_vel_zero() {
+        let mut learn = MidiLearn::default();
+        learn.learn(0xB0, 20, ControlEvent::ToggleBlackout);
+        assert_eq!(learn.map(0xB0, 20, 127), Some(ControlEvent::ToggleBlackout));
+        assert_eq!(learn.map(0xB0, 20, 64), Some(ControlEvent::ToggleBlackout));
+        assert_eq!(learn.map(0xB0, 20, 63), None);
+        assert_eq!(learn.map(0xB0, 20, 0), None);
+
+        learn.learn(0x90, 36, ControlEvent::ToggleBlackout);
+        assert_eq!(learn.map(0x90, 36, 100), Some(ControlEvent::ToggleBlackout));
+        assert_eq!(learn.map(0x90, 36, 1), Some(ControlEvent::ToggleBlackout));
+        assert_eq!(learn.map(0x90, 36, 0), None);
     }
 }

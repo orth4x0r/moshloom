@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use mosh_app::core::{
     AppCore, AudioSource, ControlSource, Controls, InputMux, ModeName, SourceKind, SourceName,
-    Status, arrangement_project, default_project, simple_clip, stage_placement_label, title_for,
+    Status, TempoSource, arrangement_project, default_project, simple_clip, stage_placement_label,
+    title_for,
 };
 use mosh_app::monitor::{MonitorInfo, StagePlacement, monitor_choice as choose_monitor};
 use mosh_core::{
@@ -52,6 +53,10 @@ impl Script {
 
     fn set_block(&self, block: AudioBlock) {
         self.state.lock().unwrap().block = Some(block);
+    }
+
+    fn clear_block(&self) {
+        self.state.lock().unwrap().block = None;
     }
 }
 
@@ -832,6 +837,7 @@ fn external_midi_clock_drives_grid_and_clears_stale_manual_bpm() {
     });
     let f0 = core.step(t0 + Duration::from_millis(32));
     assert!(f0.midi_sync);
+    assert_eq!(f0.tempo_source, TempoSource::Midi);
     assert!(!f0.manual_bpm);
     assert!(!f0.low_power_idle);
     assert_eq!(f0.analysis.source, TransportSource::Plugin);
@@ -844,18 +850,21 @@ fn external_midi_clock_drives_grid_and_clears_stale_manual_bpm() {
     });
     let f1 = core.step(t0 + Duration::from_millis(48));
     assert!(f1.midi_sync);
+    assert_eq!(f1.tempo_source, TempoSource::Midi);
     assert!(f1.analysis.events.contains(EventFlags::BAR));
     assert!(f1.analysis.events.contains(EventFlags::BEAT));
     assert_eq!(f1.analysis.bar_index, 1);
 
-    // Stopping and restarting MIDI Clock back to beat 0.0 must still emit downbeat BEAT | BAR.
+    // Stopping MIDI Clock reports MidiStopped without overwriting analysis; restarting back to
+    // beat 0.0 must still emit downbeat BEAT | BAR.
     *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
         playing: false,
         bpm: 126.0,
         ppq: 4.1,
     });
     let stopped = core.step(t0 + Duration::from_millis(64));
-    assert!(stopped.midi_sync);
+    assert!(!stopped.midi_sync);
+    assert_eq!(stopped.tempo_source, TempoSource::MidiStopped);
     assert!(!stopped.analysis.playing);
 
     *snap.lock().unwrap() = Some(mosh_midi::MidiClockSnapshot {
@@ -865,8 +874,230 @@ fn external_midi_clock_drives_grid_and_clears_stale_manual_bpm() {
     });
     let restarted = core.step(t0 + Duration::from_millis(80));
     assert!(restarted.midi_sync);
+    assert_eq!(restarted.tempo_source, TempoSource::Midi);
     assert!(restarted.analysis.events.contains(EventFlags::BEAT));
     assert!(restarted.analysis.events.contains(EventFlags::BAR));
     assert_eq!(restarted.analysis.bar_index, 0);
+}
+
+#[test]
+fn single_tap_leaves_manual_bpm_off_and_seeds_ppq_from_plugin() {
+    let mut block = transport_block(64.0);
+    block.transport.as_mut().unwrap().tempo_bpm = 128.0;
+    let plugin = Script::with_block(block.clone());
+    let handle = plugin.clone();
+    let mut core = AppCore::new(
+        arrangement_project(&[(1, 0.0, 64.0), (2, 64.0, 128.0)], &[]),
+        InputMux::new(Some(Box::new(plugin)), None),
+        Controls::new(Vec::new()),
+    );
+    let t0 = Instant::now();
+
+    let f0 = core.step(t0);
+    assert_eq!(f0.tempo_source, TempoSource::Live);
+    assert!(!f0.manual_bpm);
+    assert!((f0.analysis.ppq - 64.0).abs() < 1e-6);
+
+    // One tap MUST NOT engage manual BPM override or disturb Live's continuous ppq.
+    core.tap_tempo(t0 + Duration::from_millis(20));
+    let mut next_block = transport_block(64.08);
+    next_block.transport.as_mut().unwrap().tempo_bpm = 128.0;
+    handle.set_block(next_block);
+    let f1 = core.step(t0 + Duration::from_millis(36));
+    assert!(!f1.manual_bpm, "a single tap must not engage manual BPM");
+    assert_eq!(f1.tempo_source, TempoSource::Live);
+    assert!(
+        (f1.analysis.ppq - 64.08).abs() < 1e-3,
+        "ppq jumped after single tap: {}",
+        f1.analysis.ppq
+    );
+
+    // Second tap within 2.5 s engages manual BPM while continuing smoothly from ppq ~64.
+    let mut b2 = transport_block(65.04);
+    b2.transport.as_mut().unwrap().tempo_bpm = 128.0;
+    handle.set_block(b2);
+    let _ = core.step(t0 + Duration::from_millis(480));
+    core.tap_tempo(t0 + Duration::from_millis(488));
+    let f2 = core.step(t0 + Duration::from_millis(488));
+    assert!(f2.manual_bpm);
+    assert_eq!(f2.tempo_source, TempoSource::Manual);
+    assert!(
+        (f2.analysis.ppq - 65.0).abs() < 0.5,
+        "engaging tap tempo jumped playhead away from 65: ppq = {}",
+        f2.analysis.ppq
+    );
+    assert_eq!(f2.plan.layers[0].clip, Some(2));
+}
+
+#[test]
+fn late_taps_round_to_nearest_beat_without_skipping_beats() {
+    let mut core = AppCore::new(
+        default_project(),
+        InputMux::new(None, Some(Box::new(Script::silent()))),
+        Controls::new(Vec::new()),
+    );
+    let t0 = Instant::now();
+    // Start manual clock at 120 BPM (500 ms/beat) at beat 0.
+    core.set_manual_bpm(Some(120.0), t0);
+    let start_frame = core.step(t0);
+    assert_eq!(start_frame.analysis.beat_index, 0);
+
+    // 4 taps landing 20 ms after beats 0, 1, 2, 3 (elapsed beats = 3).
+    let tap_times_ms = [20u64, 520, 1_020, 1_520];
+    let mut next_tap = 0usize;
+    let mut last_frame = start_frame;
+    for ms in (16u64..=1_536).step_by(16) {
+        while next_tap < tap_times_ms.len() && tap_times_ms[next_tap] <= ms {
+            core.tap_tempo(t0 + Duration::from_millis(tap_times_ms[next_tap]));
+            next_tap += 1;
+        }
+        last_frame = core.step(t0 + Duration::from_millis(ms));
+    }
+    assert_eq!(next_tap, 4);
+    assert!(
+        last_frame.analysis.beat_index <= 3,
+        "4 late taps skipped beats forward: beat_index = {} (expected <= 3)",
+        last_frame.analysis.beat_index
+    );
+}
+
+/// Deterministic 120 BPM kick-pulse loopback stream (48 kHz, 256 stereo frames per block) so the
+/// real audio `TempoTracker` locks and emits `EventFlags::BEAT`.
+struct ClickLoopback {
+    sample_index: u64,
+}
+
+impl ClickLoopback {
+    fn new() -> Self {
+        Self { sample_index: 0 }
+    }
+}
+
+impl AudioSource for ClickLoopback {
+    fn poll(&mut self, out: &mut Vec<AudioBlock>) -> bool {
+        const SR: u32 = 48_000;
+        const FRAMES_PER_BLOCK: usize = 256;
+        const BEAT_SAMPLES: u64 = 24_000; // 120 BPM = 0.5 s per beat at 48 kHz
+        const PULSE_LEN: u64 = 1_200; // 25 ms burst per beat
+        for _ in 0..3 {
+            let mut samples = Vec::with_capacity(FRAMES_PER_BLOCK * 2);
+            for _ in 0..FRAMES_PER_BLOCK {
+                let pos = self.sample_index % BEAT_SAMPLES;
+                let s = if pos < PULSE_LEN {
+                    let t = pos as f32 / SR as f32;
+                    let env = 1.0 - (pos as f32 / PULSE_LEN as f32);
+                    (2.0 * std::f32::consts::PI * 90.0 * t).sin() * env * 0.9
+                } else {
+                    0.0
+                };
+                samples.push(s);
+                samples.push(s);
+                self.sample_index += 1;
+            }
+            out.push(AudioBlock {
+                transport: None,
+                sample_rate: SR,
+                channels: 2,
+                samples,
+            });
+        }
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "click-loopback"
+    }
+}
+
+#[test]
+fn stopped_midi_clock_preserves_audio_tracker_beats_and_reports_midi_stopped() {
+    let snap = Arc::new(Mutex::new(Some(mosh_midi::MidiClockSnapshot {
+        playing: false,
+        bpm: 128.0,
+        ppq: 4.0,
+    })));
+    let mut core = AppCore::new(
+        default_project(),
+        InputMux::new(None, Some(Box::new(ClickLoopback::new()))),
+        Controls::new(vec![Box::new(MockMidiClockControl { snap })]),
+    );
+    let t0 = Instant::now();
+    let mut saw_beat = false;
+    // 3 blocks * 256 frames = 16 ms/step -> 500 steps = 8 s (well past TempoTracker lock window).
+    for step in 0..500u64 {
+        let frame = core.step(t0 + Duration::from_millis(step * 16));
+        assert_eq!(frame.source, SourceKind::Loopback);
+        assert!(!frame.midi_sync);
+        assert_eq!(frame.tempo_source, TempoSource::MidiStopped);
+        if frame.analysis.events.contains(EventFlags::BEAT) {
+            saw_beat = true;
+        }
+    }
+    assert!(
+        saw_beat,
+        "stopped external MIDI clock must not strip audio-tracker BEAT events"
+    );
+}
+
+#[test]
+fn paused_song_zeroes_reactive_audio_and_enters_low_power_idle() {
+    let mut samples = Vec::with_capacity(512);
+    for i in 0..256 {
+        let t = i as f32 / 48_000.0;
+        let s = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.85;
+        samples.push(s);
+        samples.push(s);
+    }
+    let loud_song_block = AudioBlock {
+        transport: Some(Transport {
+            tempo_bpm: 124.0,
+            ppq: 2.0,
+            bar_start_ppq: 0.0,
+            sig_num: 4,
+            sig_den: 4,
+            playing: true,
+            sample_pos: 0,
+        }),
+        sample_rate: 48_000,
+        channels: 2,
+        samples,
+    };
+    let song = Script::with_block(loud_song_block);
+    let song_handle = song.clone();
+    let mut mux = InputMux::new(None, None);
+    mux.set_song(Box::new(song));
+    let mut core = AppCore::new(session_project(), mux, Controls::new(Vec::new()));
+    let t0 = Instant::now();
+
+    let mut playing_frame = core.step(t0);
+    for step in 1..20u64 {
+        playing_frame = core.step(t0 + Duration::from_millis(step * 16));
+    }
+    assert_eq!(playing_frame.source, SourceKind::Song);
+    assert_eq!(playing_frame.tempo_source, TempoSource::SongAsd);
+    assert!(playing_frame.analysis.playing);
+    assert!(
+        playing_frame.analysis.loudness > 0.02,
+        "expected loud song before pause, got loudness = {}",
+        playing_frame.analysis.loudness
+    );
+    assert!(!playing_frame.low_power_idle);
+
+    // Pausing the song player stops emitting audio blocks and zeroes all reactive audio fields.
+    core.set_song_paused(true);
+    song_handle.clear_block();
+    let paused = core.step(t0 + Duration::from_millis(20 * 16));
+    assert_eq!(paused.source, SourceKind::Song);
+    assert!(!paused.analysis.playing);
+    assert_eq!(paused.analysis.loudness, 0.0);
+    assert_eq!(paused.analysis.bands, [0.0; 3]);
+    assert_eq!(paused.analysis.mel, [0.0; 24]);
+    assert_eq!(paused.analysis.onset, 0.0);
+    assert_eq!(paused.analysis.brightness, 0.0);
+    assert_eq!(paused.analysis.intensity, 0.0);
+    assert!(
+        paused.low_power_idle,
+        "paused song must engage low_power_idle cleanly"
+    );
 }
 

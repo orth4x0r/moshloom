@@ -331,11 +331,15 @@ impl Controller {
 
     /// A learned binding wins over the built-in APC map; generic ports only fire learned bindings.
     fn decode(&self, message: &[u8]) -> Option<ControlEvent> {
-        if let (Some(&status), Some(&data1)) = (message.first(), message.get(1)) {
+        if let (Some(&status), Some(&data1)) = (message.first(), message.get(1))
+            && self
+                .learn
+                .bindings()
+                .iter()
+                .any(|b| b.status == status && b.data1 == data1)
+        {
             let value = message.get(2).copied().unwrap_or(0);
-            if let Some(event) = self.learn.map(status, data1, value) {
-                return Some(event);
-            }
+            return self.learn.map(status, data1, value);
         }
         if self.is_apc {
             decode_apc_mini_model(self.model, message)
@@ -346,17 +350,18 @@ impl Controller {
 }
 
 /// Extract `(status, data1)` from a raw MIDI message eligible for MIDI Learn (Note On with
-/// velocity > 0, Control Change, or Program Change). Note Off is ignored so releasing a pad
-/// never hijacks a fresh learn arm.
+/// velocity > 0, Control Change with value > 0, or Program Change). Note Off, Note On velocity 0,
+/// and CC value 0 are ignored so releasing a pad or momentary button never hijacks a fresh learn
+/// arm.
 pub fn learnable_message(message: &[u8]) -> Option<(u8, u8)> {
     let status = *message.first()?;
     let data1 = *message.get(1)?;
     match status & 0xF0 {
-        0x90 => {
-            let vel = message.get(2).copied().unwrap_or(0);
-            (vel > 0).then_some((status, data1))
+        0x90 | 0xB0 => {
+            let value = message.get(2).copied().unwrap_or(0);
+            (value > 0).then_some((status, data1))
         }
-        0xB0 | 0xC0 => Some((status, data1)),
+        0xC0 => Some((status, data1)),
         _ => None,
     }
 }
@@ -488,5 +493,15 @@ mod tests {
         assert_eq!(MidiError::NoApcMini.to_string(), "no APC mini MIDI port found");
         assert!(MidiError::Init("x".into()).to_string().contains('x'));
         assert!(MidiError::Connect("y".into()).to_string().contains('y'));
+    }
+
+    #[test]
+    fn learnable_message_rejects_cc_zero_and_note_on_vel_zero() {
+        assert_eq!(learnable_message(&[0xB0, 20, 0]), None);
+        assert_eq!(learnable_message(&[0xB0, 20, 127]), Some((0xB0, 20)));
+        assert_eq!(learnable_message(&[0x90, 36, 0]), None);
+        assert_eq!(learnable_message(&[0x90, 36, 100]), Some((0x90, 36)));
+        assert_eq!(learnable_message(&[0x80, 36, 64]), None);
+        assert_eq!(learnable_message(&[0xC0, 5]), Some((0xC0, 5)));
     }
 }
