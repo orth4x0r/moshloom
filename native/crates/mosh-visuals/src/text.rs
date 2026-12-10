@@ -206,6 +206,14 @@ impl TextLayer {
         })
     }
 
+    /// True when `layer` currently has non-empty text configured.
+    pub fn has_text(&self, layer: usize) -> bool {
+        self.layers
+            .get(layer)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| !entry.text.trim().is_empty())
+    }
+
     /// The words `layer` shows (`\n` separates lines). Called by the app when a text clip starts
     /// or its text changes; laying out the glyphs happens here, not per frame.
     ///

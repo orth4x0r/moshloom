@@ -88,6 +88,16 @@ struct Pending {
     auto_kind: Option<AutoLaunchKind>,
 }
 
+/// Outgoing clip runtime snapshot preserved for the duration of an active transition so the
+/// renderer can keep animating the previous clip live while blending into the new one.
+#[derive(Clone, Debug)]
+struct FromClipRt {
+    clip: ClipId,
+    base: [f32; 8],
+    seed: u64,
+    manual_p: [Option<f32>; 8],
+}
+
 /// What one layer is doing.
 #[derive(Clone, Debug)]
 struct LayerRt {
@@ -101,6 +111,8 @@ struct LayerRt {
     transition: Option<ActiveTransition>,
     /// Beat duration of the active transition (resolved at launch from clip or default transition).
     transition_beats: f32,
+    /// Outgoing clip parameter/seed snapshot kept while `transition` is active.
+    from_rt: Option<FromClipRt>,
     /// Bar boundaries the clip has been playing.
     bars_playing: u32,
     /// A Session launch holds this layer against the arrangement.
@@ -118,6 +130,7 @@ impl Default for LayerRt {
             seed: 0,
             transition: None,
             transition_beats: 0.0,
+            from_rt: None,
             bars_playing: 0,
             overridden: false,
             manual_p: [None; 8],
@@ -331,6 +344,7 @@ impl Show {
                         state.seed = 0;
                         state.transition = None;
                         state.transition_beats = 0.0;
+                        state.from_rt = None;
                         state.bars_playing = 0;
                         state.manual_p = [None; 8];
                     }
@@ -391,6 +405,7 @@ impl Show {
             {
                 state.transition = None;
                 state.transition_beats = 0.0;
+                state.from_rt = None;
             }
         }
 
@@ -747,12 +762,23 @@ impl Show {
         }
 
         let state = &mut self.layers[layer];
+        let prev_from = if transition.is_some() {
+            state.clip.map(|from| FromClipRt {
+                clip: from,
+                base: state.base,
+                seed: state.seed,
+                manual_p: state.manual_p,
+            })
+        } else {
+            None
+        };
         state.clip = Some(id);
         state.scene = scene;
         state.base = base;
         state.seed = seed;
         state.transition = transition;
         state.transition_beats = transition_beats;
+        state.from_rt = prev_from;
         state.bars_playing = 0;
         state.manual_p = [None; 8];
         state.overridden = state.overridden || (manual && self.mode == ShowMode::Arrangement);
@@ -769,6 +795,7 @@ impl Show {
         state.seed = 0;
         state.transition = None;
         state.transition_beats = 0.0;
+        state.from_rt = None;
         state.bars_playing = 0;
         state.manual_p = [None; 8];
         state.overridden = state.overridden || (manual && self.mode == ShowMode::Arrangement);
@@ -1178,6 +1205,7 @@ impl Show {
             if done {
                 self.layers[layer].transition = None;
                 self.layers[layer].transition_beats = 0.0;
+                self.layers[layer].from_rt = None;
             }
         }
     }
@@ -1252,15 +1280,93 @@ impl Show {
         }
     }
 
-    fn layer_state(&self, layer: usize, f: &AnalysisFrame, level: u8) -> LayerState {
+    /// Live [`LayerState`] for the outgoing clip during an active transition on `layer`, so the
+    /// renderer can keep animating the outgoing clip alongside the incoming one.
+    pub fn transition_from_state(&self, layer: usize, f: &AnalysisFrame) -> Option<LayerState> {
+        let state = self.layers.get(layer)?;
+        let from_id = state.transition.and_then(|tr| tr.from)?;
+        let clip = self.project.clips.iter().find(|c| c.id == from_id)?;
         let config = self.project.session.layers.get(layer).copied().unwrap_or_default();
-        let state = &self.layers[layer];
-        let base_opacity = state.opacity.unwrap_or(config.opacity);
-        let opacity = if self.mode == ShowMode::Autopilot && layer > 0 && state.opacity.is_none() {
+        let opacity = self.resolved_layer_opacity(layer, state, config.opacity);
+        let (base, seed, manual_p) = match state.from_rt.as_ref().filter(|rt| rt.clip == from_id) {
+            Some(rt) => (rt.base, rt.seed, rt.manual_p),
+            None => (authored_positions(clip), clip.params.seed, [None; 8]),
+        };
+        let level = self.effective_level(f);
+        Some(self.resolve_clip_layer_state(
+            layer,
+            clip,
+            config.blend,
+            opacity,
+            &base,
+            seed,
+            &manual_p,
+            None,
+            f,
+            level,
+        ))
+    }
+
+    fn resolved_layer_opacity(&self, layer: usize, state: &LayerRt, config_opacity: f32) -> f32 {
+        let base_opacity = state.opacity.unwrap_or(config_opacity);
+        if self.mode == ShowMode::Autopilot && layer > 0 && state.opacity.is_none() {
             (base_opacity * self.accent_gain).clamp(0.0, 1.0)
         } else {
             base_opacity
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_clip_layer_state(
+        &self,
+        layer: usize,
+        clip: &Clip,
+        blend: mosh_core::BlendMode,
+        opacity: f32,
+        base: &[f32; 8],
+        seed: u64,
+        manual_p: &[Option<f32>; 8],
+        transition: Option<ActiveTransition>,
+        f: &AnalysisFrame,
+        level: u8,
+    ) -> LayerState {
+        // The bias may push the pulse by up to half again, never below silence.
+        let tension = if self.mode == ShowMode::Autopilot && !self.locked {
+            self.build_tension
+        } else {
+            0.0
         };
+        let pulse = mapping::beat_pulse(f.beat_phase)
+            * (1.0 + 0.5 * self.bias).max(0.0)
+            * (1.0 + 0.35 * tension);
+        let lifted_base = if tension > 0.0 {
+            base.map(|v| (v + 0.18 * tension).min(1.0))
+        } else {
+            *base
+        };
+        let mut p = mapping::resolve_params_modulated(clip, level, pulse, &lifted_base, f);
+        for (slot, manual) in p.iter_mut().zip(manual_p.iter()) {
+            if let Some(value) = manual {
+                *slot = *value;
+            }
+        }
+        LayerState {
+            layer,
+            clip: Some(clip.id),
+            visualizer: Some(clip.visualizer.clone()),
+            params: ClipParams { p, palette: clip.params.palette, seed },
+            effects: clip.effects.clone(),
+            transition,
+            blend,
+            opacity,
+            seed,
+        }
+    }
+
+    fn layer_state(&self, layer: usize, f: &AnalysisFrame, level: u8) -> LayerState {
+        let config = self.project.session.layers.get(layer).copied().unwrap_or_default();
+        let state = &self.layers[layer];
+        let opacity = self.resolved_layer_opacity(layer, state, config.opacity);
         let Some(clip) = state.clip.and_then(|id| self.project.clips.iter().find(|c| c.id == id))
         else {
             return LayerState {
@@ -1275,37 +1381,18 @@ impl Show {
                 seed: state.seed,
             };
         };
-        // The bias may push the pulse by up to half again, never below silence.
-        let tension = if self.mode == ShowMode::Autopilot && !self.locked {
-            self.build_tension
-        } else {
-            0.0
-        };
-        let pulse = mapping::beat_pulse(f.beat_phase)
-            * (1.0 + 0.5 * self.bias).max(0.0)
-            * (1.0 + 0.35 * tension);
-        let lifted_base = if tension > 0.0 {
-            state.base.map(|v| (v + 0.18 * tension).min(1.0))
-        } else {
-            state.base
-        };
-        let mut p = mapping::resolve_params_modulated(clip, level, pulse, &lifted_base, f);
-        for (slot, manual) in p.iter_mut().zip(state.manual_p.iter()) {
-            if let Some(value) = manual {
-                *slot = *value;
-            }
-        }
-        LayerState {
+        self.resolve_clip_layer_state(
             layer,
-            clip: Some(clip.id),
-            visualizer: Some(clip.visualizer.clone()),
-            params: ClipParams { p, palette: clip.params.palette, seed: state.seed },
-            effects: clip.effects.clone(),
-            transition: state.transition,
-            blend: config.blend,
+            clip,
+            config.blend,
             opacity,
-            seed: state.seed,
-        }
+            &state.base,
+            state.seed,
+            &state.manual_p,
+            state.transition,
+            f,
+            level,
+        )
     }
 }
 

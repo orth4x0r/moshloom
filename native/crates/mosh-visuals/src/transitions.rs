@@ -101,26 +101,38 @@ impl TransitionPass {
         layer: usize,
         from: &LayerTarget,
     ) -> Result<(), RenderError> {
-        if layer >= MAX_LAYERS {
-            return Ok(());
+        let _ = self.ensure_saved(rec.gpu(), layer, from.width(), from.height());
+        if let Some(Some(saved)) = self.saved.get(layer) {
+            rec.draw(&self.copy, &saved.target, &[], &[from])?;
+        }
+        Ok(())
+    }
+
+    /// Ensures the scratch target for `layer` exists at `width x height` and returns it so the
+    /// facade can draw a live outgoing clip directly into it before blending.
+    pub(crate) fn ensure_saved(
+        &mut self,
+        gpu: &Gpu,
+        layer: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<&LayerTarget> {
+        if layer >= MAX_LAYERS || width == 0 || height == 0 {
+            return None;
         }
         if self.saved.len() <= layer {
             self.saved.resize_with(layer + 1, || None);
         }
         let stale = match &self.saved[layer] {
             None => true,
-            Some(saved) => {
-                saved.target.width() != from.width() || saved.target.height() != from.height()
-            }
+            Some(saved) => saved.target.width() != width || saved.target.height() != height,
         };
         if stale {
             self.saved[layer] = Some(SavedLayer {
-                target: LayerTarget::new_single(rec.gpu(), from.width(), from.height()),
+                target: LayerTarget::new_single(gpu, width, height),
             });
         }
-        let saved = self.saved[layer].as_ref().expect("saved above");
-        rec.draw(&self.copy, &saved.target, &[], &[from])?;
-        Ok(())
+        self.saved[layer].as_ref().map(|saved| &saved.target)
     }
 
     /// Blend from the saved picture to `src` by `transition.progress`, writing `dst`.
@@ -129,6 +141,37 @@ impl TransitionPass {
         &mut self,
         rec: &mut FrameRecorder<'_>,
         layer: usize,
+        src: &LayerTarget,
+        dst: &LayerTarget,
+        transition: &ActiveTransition,
+        frame: &AnalysisFrame,
+        flash: &mut FlashLimiter,
+    ) -> Result<bool, RenderError> {
+        self.apply_with_target(rec, layer, None, src, dst, transition, frame, flash)
+    }
+
+    /// Blend from an explicit `from` target (such as an effected live outgoing scene) to `src`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_from(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        layer: usize,
+        from: &LayerTarget,
+        src: &LayerTarget,
+        dst: &LayerTarget,
+        transition: &ActiveTransition,
+        frame: &AnalysisFrame,
+        flash: &mut FlashLimiter,
+    ) -> Result<bool, RenderError> {
+        self.apply_with_target(rec, layer, Some(from), src, dst, transition, frame, flash)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_with_target(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        layer: usize,
+        from_override: Option<&LayerTarget>,
         src: &LayerTarget,
         dst: &LayerTarget,
         transition: &ActiveTransition,
@@ -148,7 +191,7 @@ impl TransitionPass {
         }
         // Without a saved picture (no `begin`, or a layer index past MAX_LAYERS) there is nothing
         // to blend from, and the layer keeps showing this frame's picture.
-        if !self.saved.get(layer).is_some_and(Option::is_some) {
+        if from_override.is_none() && !self.saved.get(layer).is_some_and(Option::is_some) {
             return Ok(false);
         }
         let progress = transition.progress.clamp(0.0, 1.0);
@@ -177,12 +220,14 @@ impl TransitionPass {
             pad0: 0.0,
             pad1: 0.0,
         };
-        let saved = self.saved[layer].as_ref().expect("checked above");
+        let from_target = from_override.unwrap_or_else(|| {
+            &self.saved[layer].as_ref().expect("checked above").target
+        });
         rec.draw(
             &self.blend,
             dst,
             &uniforms.as_bytes(),
-            &[&saved.target, src],
+            &[from_target, src],
         )?;
         Ok(true)
     }

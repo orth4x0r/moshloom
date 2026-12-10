@@ -418,6 +418,26 @@ impl FluidVisualizer {
     pub fn velocity(&self) -> Option<&LayerTarget> {
         self.started.then_some(&self.flow)
     }
+
+    /// Present the already-stepped dye field into `dst` with `params` without running the fluid
+    /// solver again (used for an outgoing fluid clip when the incoming clip is also fluid).
+    pub(crate) fn present_current(
+        &self,
+        rec: &mut FrameRecorder<'_>,
+        dst: &LayerTarget,
+        frame: &AnalysisFrame,
+        params: &ClipParams,
+        t: f32,
+    ) -> Result<(), RenderError> {
+        let plan = Plan::build(
+            frame,
+            params,
+            t,
+            [dst.width() as f32, dst.height() as f32],
+            [self.width as f32, self.height as f32],
+        );
+        rec.draw(&self.passes.present, dst, &plan.present, &[&self.dye])
+    }
 }
 
 /// One frame's uniform blocks and iteration count, computed on the CPU.

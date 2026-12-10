@@ -143,6 +143,11 @@ impl CameraLayer {
         mosh_video::camera::devices()
     }
 
+    /// True when `layer` has a configured camera slot.
+    pub fn has_slot(&self, layer: usize) -> bool {
+        self.slots.get(layer).is_some_and(Option::is_some)
+    }
+
     /// Stage any newly captured frame for `layer` into the active GPU upload slot **before**
     /// `FrameRecorder::new(gpu)` is called.
     ///
@@ -209,6 +214,29 @@ impl CameraLayer {
             stored?;
         }
 
+        let has_picture = slot.has_picture;
+        match (slot.texture.as_mut(), has_picture) {
+            (Some(texture), true) => self.pass.record(rec, texture, dst, params),
+            _ => rec.clear(dst),
+        }
+    }
+
+    /// Redraws `layer`'s already-staged camera texture into `dst` without polling or uploading a
+    /// new capture frame (safe to call inside an open `FrameRecorder` after `stage_all`).
+    pub fn draw_current(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        layer: usize,
+        dst: &LayerTarget,
+        params: &ClipParams,
+    ) -> Result<(), RenderError> {
+        let Some(slot) = self.slots.get_mut(layer).and_then(Option::as_mut) else {
+            return rec.clear(dst);
+        };
+        if slot.capture.is_failed() {
+            slot.has_picture = false;
+            return rec.clear(dst);
+        }
         let has_picture = slot.has_picture;
         match (slot.texture.as_mut(), has_picture) {
             (Some(texture), true) => self.pass.record(rec, texture, dst, params),

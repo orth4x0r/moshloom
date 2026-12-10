@@ -1515,8 +1515,8 @@ fn visuals_triggers_freeze_bloom_on_melt_and_bar_end_bloom() {
     draw_step(&mut visuals, &mut slot, &bloom_state, 0.05);
     assert_eq!(visuals.mosh.mv_scale(0), 1.0);
 
-    // Melt transition (even with bloom = 0.0) freezes and grows mv_scale while progress < 1.0.
-    for (k, progress) in [0.15f32, 0.45, 0.75].into_iter().enumerate() {
+    // Live Melt transitions no longer lock MoshPass into `skipres` freeze (`mv_scale` stays 1.0).
+    for progress in [0.15f32, 0.45, 0.75] {
         let melt_state = make_state(
             2,
             0.0,
@@ -1527,15 +1527,14 @@ fn visuals_triggers_freeze_bloom_on_melt_and_bar_end_bloom() {
             }),
         );
         draw_step(&mut visuals, &mut slot, &melt_state, 0.25);
-        let expected = 1.02f32.powi((k + 1) as i32);
-        assert!(
-            (visuals.mosh.mv_scale(0) - expected).abs() < 1e-5,
-            "melt progress {progress}: mv_scale {} != {expected}",
-            visuals.mosh.mv_scale(0)
+        assert_eq!(
+            visuals.mosh.mv_scale(0),
+            1.0,
+            "melt progress {progress}: live melt must not lock mv_scale into freeze"
         );
     }
 
-    // Once Melt finishes, mv_scale resets to 1.0.
+    // Once Melt finishes, mv_scale stays 1.0.
     draw_step(&mut visuals, &mut slot, &make_state(2, 0.0, None), 0.35);
     assert_eq!(visuals.mosh.mv_scale(0), 1.0);
     assert_no_validation_messages(&gpu);

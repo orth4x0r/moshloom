@@ -718,3 +718,81 @@ fn autopilot_bar_crossing_events_do_not_slip_a_bar_with_nonzero_bar_phase() {
         "PHRASE evolve on bar-crossing frame slipped a bar"
     );
 }
+
+#[test]
+fn transition_from_state_tracks_outgoing_clip_live_and_clears_on_finish() {
+    use mosh_core::{AudioModSource, ParamMod, Transition, TransitionKind};
+
+    let mut c1 = clip(1);
+    c1.visualizer = "tunnel".to_string();
+    c1.follow = FollowAction::RandomProcedural;
+    c1.param_mods[1] = ParamMod {
+        source: AudioModSource::Low,
+        amount: 0.5,
+    };
+
+    let mut c2 = clip(2);
+    c2.visualizer = "rotor".to_string();
+    c2.custom_transition = true;
+    c2.transition_in = Transition {
+        kind: TransitionKind::Crossfade,
+        beats: 2.0,
+    };
+
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![c1, c2],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+
+    let p0 = show.update(
+        &frame(0.0, 2, bar()),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 0 }],
+    );
+    assert_eq!(ids(&p0), vec![Some(1)]);
+    let clip1_seed = p0.layers[0].seed;
+    assert!(show.transition_from_state(0, &frame(0.0, 2, EventFlags::empty())).is_none());
+
+    // Enter clip 2 on bar 1 with Crossfade (2 beats).
+    let p_tr = show.update(
+        &frame(4.0, 2, bar()),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 1 }],
+    );
+    assert_eq!(ids(&p_tr), vec![Some(2)]);
+    assert_eq!(
+        p_tr.layers[0].transition.map(|tr| (tr.kind, tr.from)),
+        Some((TransitionKind::Crossfade, Some(1)))
+    );
+
+    // Mid-transition: outgoing clip keeps its procedural seed and stays audio-reactive.
+    let p_mid = show.update(&frame(4.5, 2, EventFlags::empty()), &[]);
+    assert!(p_mid.layers[0].transition.is_some());
+
+    let mut f_quiet = frame(4.5, 2, EventFlags::empty());
+    f_quiet.bands[0] = 0.05;
+    let mut f_loud = frame(4.5, 2, EventFlags::empty());
+    f_loud.bands[0] = 0.95;
+
+    let from_quiet = show
+        .transition_from_state(0, &f_quiet)
+        .expect("active outgoing state when quiet");
+    let from_loud = show
+        .transition_from_state(0, &f_loud)
+        .expect("active outgoing state when loud");
+
+    assert_eq!(from_quiet.clip, Some(1));
+    assert_eq!(from_quiet.visualizer.as_deref(), Some("tunnel"));
+    assert_eq!(from_quiet.seed, clip1_seed);
+    assert!(from_quiet.transition.is_none());
+    assert!(
+        from_loud.params.p[1] > from_quiet.params.p[1] + 0.1,
+        "outgoing clip p[1] did not respond to live audio ({} vs {})",
+        from_loud.params.p[1],
+        from_quiet.params.p[1]
+    );
+
+    // After the 2-beat transition finishes, `transition_from_state` clears to `None`.
+    let p_done = show.update(&frame(6.5, 2, EventFlags::empty()), &[]);
+    assert!(p_done.layers[0].transition.is_none());
+    assert!(show.transition_from_state(0, &f_loud).is_none());
+}

@@ -975,11 +975,15 @@ impl RenderThread {
                 self.hold_flush_frames -= 1;
             }
             let asked = pictures.thumb.as_ref().map(|request| request.visualizer.clone());
+            let from_states: Vec<Option<mosh_core::LayerState>> = (0..frame.plan.layers.len())
+                .map(|index| self.core.show().transition_from_state(index, &frame.analysis))
+                .collect();
             if let Some(scene) = self.scene.as_mut() {
                 let t = self.started.elapsed().as_secs_f32();
                 match render_frame(
                     scene,
                     &frame.plan,
+                    &from_states,
                     &frame.analysis,
                     t,
                     work_start,

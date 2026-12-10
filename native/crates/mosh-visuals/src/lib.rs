@@ -55,4 +55,4 @@ pub(crate) fn layer_params(id: &str) -> Option<[&'static str; 8]> {
     }
 }
 
-pub use visuals::{LayerSlot, Stage, Visuals};
+pub use visuals::{LayerSlot, Stage, TRANSITION_FROM_LAYER_BASE, Visuals, transition_from_layer};

@@ -332,6 +332,7 @@ pub(super) struct Pictures {
 pub(super) fn render_frame(
     scene: &mut Scene,
     plan: &RenderPlan,
+    from_states: &[Option<LayerState>],
     analysis: &AnalysisFrame,
     t: f32,
     frame_start: Instant,
@@ -403,6 +404,35 @@ pub(super) fn render_frame(
         preview_source_idx,
     );
 
+    let effective_states: Vec<Cow<'_, LayerState>> = plan
+        .layers
+        .iter()
+        .map(|state| effective_layer_state(state, master.mosh_disabled))
+        .collect();
+    let effective_from_states: Vec<Option<LayerState>> = effective_states
+        .iter()
+        .enumerate()
+        .map(|(index, state)| {
+            if !visible[index] || kinds[index] == LayerKind::Adjustment {
+                return None;
+            }
+            let active_blend = state.transition.is_some_and(|tr| {
+                matches!(
+                    tr.kind,
+                    TransitionKind::Crossfade | TransitionKind::Melt | TransitionKind::Strobe
+                ) && tr.progress < 1.0
+            });
+            if !active_blend {
+                return None;
+            }
+            from_states
+                .get(index)
+                .and_then(|opt| opt.as_ref())
+                .filter(|fs| fs.visualizer.is_some())
+                .map(|fs| effective_layer_state(fs, master.mosh_disabled).into_owned())
+        })
+        .collect();
+
     // Resolve SelectedClip audition metadata before media pre-staging so overlay/camera/text
     // audition frames are staged alongside live layers prior to `FrameRecorder::new(gpu)`.
     const AUDITION_LAYER: usize = 8;
@@ -473,6 +503,55 @@ pub(super) fn render_frame(
                     _ => {}
                 }
             }
+            for (index, from_opt) in effective_from_states.iter().enumerate() {
+                let from_slot = mosh_visuals::transition_from_layer(index);
+                if let Some(from_st) = from_opt.as_ref() {
+                    let from_clip = from_st
+                        .clip
+                        .and_then(|clip_id| project.clips.iter().find(|clip| clip.id == clip_id));
+                    let from_media = from_clip.and_then(|c| c.video.as_deref()).unwrap_or("");
+                    let incoming_vis = effective_states[index].visualizer.as_deref();
+                    match from_st.visualizer.as_deref() {
+                        Some("overlay") => match from_clip {
+                            Some(clip) => stage_overlay_clip(
+                                gpu,
+                                &mut visuals.overlay,
+                                videos,
+                                from_slot,
+                                clip,
+                                analysis.time_s,
+                                &from_st.params,
+                            )?,
+                            None => visuals.overlay.clear_layer(from_slot),
+                        },
+                        Some("text") => {
+                            let words = from_media.strip_prefix("text:").unwrap_or("");
+                            visuals.text.set_text(gpu, from_slot, words);
+                        }
+                        Some("camera") => {
+                            let device = from_media.strip_prefix("camera:").unwrap_or("").trim();
+                            let device_opt = (!device.is_empty()).then_some(device);
+                            if incoming_vis != Some("camera") {
+                                visuals.camera.set_source(index, device_opt);
+                            } else {
+                                let in_clip = effective_states[index]
+                                    .clip
+                                    .and_then(|id| project.clips.iter().find(|c| c.id == id));
+                                let in_media =
+                                    in_clip.and_then(|c| c.video.as_deref()).unwrap_or("");
+                                let in_device =
+                                    in_media.strip_prefix("camera:").unwrap_or("").trim();
+                                if in_device != device {
+                                    visuals.camera.set_source(from_slot, device_opt);
+                                }
+                            }
+                        }
+                        _ => visuals.overlay.clear_layer(from_slot),
+                    }
+                } else {
+                    visuals.overlay.clear_layer(from_slot);
+                }
+            }
         }
         if let Some((clip, params)) = audition_info.as_ref() {
             let media = clip.video.as_deref().unwrap_or("");
@@ -509,12 +588,6 @@ pub(super) fn render_frame(
         }
     }
 
-    let effective_states: Vec<Cow<'_, LayerState>> = plan
-        .layers
-        .iter()
-        .map(|state| effective_layer_state(state, master.mosh_disabled))
-        .collect();
-
     let mut recorder = FrameRecorder::new(gpu);
     let mut recorded_draws = false;
     let mut audition_used_fx = false;
@@ -529,7 +602,14 @@ pub(super) fn render_frame(
                 if !visible[index] || kinds[index] == LayerKind::Adjustment {
                     continue;
                 }
-                visuals.draw_layer(&mut recorder, &mut scene.slots[index], state, analysis, t)?;
+                visuals.draw_layer_with_from(
+                    &mut recorder,
+                    &mut scene.slots[index],
+                    state,
+                    effective_from_states[index].as_ref(),
+                    analysis,
+                    t,
+                )?;
                 recorded_draws = true;
             }
         }

@@ -157,6 +157,14 @@ impl OverlayLayer {
         self.hap.is_some()
     }
 
+    /// True when `layer` holds an active uploaded overlay frame for the current frame.
+    pub fn is_active(&self, layer: usize) -> bool {
+        self.layers
+            .get(layer)
+            .and_then(Option::as_ref)
+            .is_some_and(|slot| slot.active)
+    }
+
     /// Marks `layer` inactive without freeing its GPU texture allocation so subsequent draws emit
     /// transparent black until another frame is uploaded.
     pub fn clear_layer(&mut self, layer: usize) {

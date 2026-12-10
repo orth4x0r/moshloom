@@ -368,3 +368,344 @@ fn strobe_respects_flash_limit() {
     );
     assert_no_validation(&gpu);
 }
+
+fn scene_clip_state(
+    clip: u32,
+    visualizer: &str,
+    mosh: f32,
+    transition: Option<ActiveTransition>,
+) -> mosh_core::LayerState {
+    use mosh_core::{BlendMode, ClipParams, EffectKind, EffectSlot};
+    mosh_core::LayerState {
+        layer: 0,
+        clip: Some(clip),
+        visualizer: Some(visualizer.to_string()),
+        params: ClipParams {
+            p: [1.0, 0.5, 0.2, 0.5, 0.0, 0.0, 0.0, 0.0],
+            palette: 1,
+            seed: u64::from(clip),
+        },
+        effects: if mosh > 0.0 {
+            vec![EffectSlot {
+                kind: EffectKind::Mosh,
+                amount: mosh,
+                param: 0.0,
+            }]
+        } else {
+            Vec::new()
+        },
+        transition,
+        blend: BlendMode::Normal,
+        opacity: 1.0,
+        seed: u64::from(clip),
+    }
+}
+
+fn render_layer_frame(
+    gpu: &mosh_render::Gpu,
+    visuals: &mut mosh_visuals::Visuals,
+    slot: &mut mosh_visuals::LayerSlot,
+    state: &mosh_core::LayerState,
+    frame: &AnalysisFrame,
+    t: f32,
+) -> Vec<u8> {
+    let mut rec = FrameRecorder::new(gpu);
+    visuals
+        .draw_layer(&mut rec, slot, state, frame, t)
+        .expect("draw layer");
+    gpu.wait_frame(rec.submit());
+    gpu.read_back(slot.output())
+}
+
+#[test]
+fn crossfade_keeps_both_outgoing_and_incoming_scenes_animating() {
+    use mosh_visuals::{LayerSlot, Visuals};
+
+    let gpu = gpu();
+    let mut visuals = Visuals::new(&gpu, W, H).expect("visuals");
+    let mut slot_a = LayerSlot::new(&gpu, 0, W, H);
+    let mut frame = AnalysisFrame {
+        playing: true,
+        tempo_bpm: 120.0,
+        ..AnalysisFrame::default()
+    };
+
+    // Probe A: moving outgoing `"tunnel"` -> static black incoming across Crossfade.
+    for (idx, t) in [0.2f32, 0.4].into_iter().enumerate() {
+        frame.time_s = idx as f64 / 60.0;
+        render_layer_frame(
+            &gpu,
+            &mut visuals,
+            &mut slot_a,
+            &scene_clip_state(1, "tunnel", 0.0, None),
+            &frame,
+            t,
+        );
+    }
+
+    let xfade_at = |progress: f32| ActiveTransition {
+        kind: TransitionKind::Crossfade,
+        progress,
+        from: Some(1),
+    };
+    frame.time_s += 1.0 / 60.0;
+    let start_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(xfade_at(0.0))),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let start_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(xfade_at(0.0))),
+        &frame,
+        2.0,
+    );
+    let start_diff = differing_pixels(&start_t1, &start_t2, 4);
+    assert!(
+        start_diff > 500,
+        "Crossfade progress 0.0 froze outgoing tunnel ({start_diff} differing px)"
+    );
+
+    frame.time_s += 1.0 / 60.0;
+    let mid_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(xfade_at(0.5))),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let mid_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(xfade_at(0.5))),
+        &frame,
+        2.0,
+    );
+    let out_diff = differing_pixels(&mid_t1, &mid_t2, 4);
+    assert!(
+        out_diff > 500,
+        "Crossfade midpoint froze outgoing tunnel ({out_diff} differing px)"
+    );
+
+    // Probe B: static black outgoing -> moving incoming `"rotor"` across Crossfade.
+    let mut slot_b = LayerSlot::new(&gpu, 0, W, H);
+    frame.time_s += 1.0 / 60.0;
+    render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_b,
+        &scene_clip_state(3, "not-a-visualizer", 0.0, None),
+        &frame,
+        0.5,
+    );
+    let xfade_b = ActiveTransition {
+        kind: TransitionKind::Crossfade,
+        progress: 0.5,
+        from: Some(3),
+    };
+    frame.time_s += 1.0 / 60.0;
+    let in_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_b,
+        &scene_clip_state(4, "rotor", 0.0, Some(xfade_b)),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let in_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_b,
+        &scene_clip_state(4, "rotor", 0.0, Some(xfade_b)),
+        &frame,
+        2.0,
+    );
+    let in_diff = differing_pixels(&in_t1, &in_t2, 4);
+    assert!(
+        in_diff > 500,
+        "Crossfade midpoint froze incoming rotor ({in_diff} differing px)"
+    );
+    assert_no_validation(&gpu);
+}
+
+#[test]
+fn melt_keeps_both_outgoing_and_incoming_scenes_animating_with_mosh() {
+    use mosh_visuals::{LayerSlot, Visuals};
+
+    let gpu = gpu();
+    let mut visuals = Visuals::new(&gpu, W, H).expect("visuals");
+    let mut slot_a = LayerSlot::new(&gpu, 0, W, H);
+    let mut frame = AnalysisFrame {
+        playing: true,
+        tempo_bpm: 120.0,
+        ..AnalysisFrame::default()
+    };
+
+    // Probe A: moving outgoing `"tunnel"` with mosh -> static black incoming during Melt.
+    for (idx, t) in [0.2f32, 0.4, 0.6].into_iter().enumerate() {
+        frame.time_s = idx as f64 / 60.0;
+        render_layer_frame(
+            &gpu,
+            &mut visuals,
+            &mut slot_a,
+            &scene_clip_state(1, "tunnel", 0.85, None),
+            &frame,
+            t,
+        );
+    }
+    let melt_a = ActiveTransition {
+        kind: TransitionKind::Melt,
+        progress: 0.35,
+        from: Some(1),
+    };
+    frame.time_s += 1.0 / 60.0;
+    let out_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.85, Some(melt_a)),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let out_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_a,
+        &scene_clip_state(2, "not-a-visualizer", 0.85, Some(melt_a)),
+        &frame,
+        2.0,
+    );
+    let out_diff = differing_pixels(&out_t1, &out_t2, 4);
+    assert!(
+        out_diff > 500,
+        "Melt froze outgoing tunnel ({out_diff} differing px)"
+    );
+
+    // Probe B: static black outgoing -> moving incoming `"rotor"` with mosh during Melt.
+    let mut slot_b = LayerSlot::new(&gpu, 0, W, H);
+    for t in [0.2f32, 0.4] {
+        frame.time_s += 1.0 / 60.0;
+        render_layer_frame(
+            &gpu,
+            &mut visuals,
+            &mut slot_b,
+            &scene_clip_state(3, "not-a-visualizer", 0.85, None),
+            &frame,
+            t,
+        );
+    }
+    let melt_b = ActiveTransition {
+        kind: TransitionKind::Melt,
+        progress: 0.65,
+        from: Some(3),
+    };
+    frame.time_s += 1.0 / 60.0;
+    let in_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_b,
+        &scene_clip_state(4, "rotor", 0.85, Some(melt_b)),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let in_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot_b,
+        &scene_clip_state(4, "rotor", 0.85, Some(melt_b)),
+        &frame,
+        2.0,
+    );
+    let in_luma = mean_luma(&in_t2);
+    let in_diff = differing_pixels(&in_t1, &in_t2, 4);
+    assert!(
+        in_luma > 10.0,
+        "Melt suppressed incoming rotor (mean luma {in_luma:.1})"
+    );
+    assert!(
+        in_diff > 500,
+        "Melt froze incoming rotor ({in_diff} differing px)"
+    );
+    assert_no_validation(&gpu);
+}
+
+#[test]
+fn strobe_keeps_outgoing_scene_animating() {
+    use mosh_visuals::{LayerSlot, Visuals};
+
+    let gpu = gpu();
+    let mut visuals = Visuals::new(&gpu, W, H).expect("visuals");
+    let mut slot = LayerSlot::new(&gpu, 0, W, H);
+    let mut frame = AnalysisFrame {
+        playing: true,
+        tempo_bpm: 120.0,
+        ..AnalysisFrame::default()
+    };
+
+    for (idx, t) in [0.2f32, 0.4].into_iter().enumerate() {
+        frame.time_s = idx as f64 / 60.0;
+        render_layer_frame(
+            &gpu,
+            &mut visuals,
+            &mut slot,
+            &scene_clip_state(1, "tunnel", 0.0, None),
+            &frame,
+            t,
+        );
+    }
+
+    let strobe = ActiveTransition {
+        kind: TransitionKind::Strobe,
+        progress: 0.25,
+        from: Some(1),
+    };
+    // Spend the initial 2-frame strobe flash quickly inside the 400 ms limiter cooldown so both
+    // comparison reads run with flash == 0.0 and isolate live outgoing animation.
+    for t in [0.50f32, 0.52, 0.54] {
+        frame.time_s += 1.0 / 60.0;
+        render_layer_frame(
+            &gpu,
+            &mut visuals,
+            &mut slot,
+            &scene_clip_state(2, "not-a-visualizer", 0.0, Some(strobe)),
+            &frame,
+            t,
+        );
+    }
+    frame.time_s += 1.0 / 60.0;
+    let out_t1 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(strobe)),
+        &frame,
+        1.0,
+    );
+    frame.time_s += 1.0 / 60.0;
+    let out_t2 = render_layer_frame(
+        &gpu,
+        &mut visuals,
+        &mut slot,
+        &scene_clip_state(2, "not-a-visualizer", 0.0, Some(strobe)),
+        &frame,
+        2.0,
+    );
+    let diff = differing_pixels(&out_t1, &out_t2, 4);
+    assert!(
+        diff > 500,
+        "Strobe froze outgoing tunnel ({diff} differing px)"
+    );
+    assert_no_validation(&gpu);
+}

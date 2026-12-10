@@ -1,7 +1,7 @@
 //! The facade the app calls once per layer per frame. Owner: V-scenes (Task 2.1) may change the
 //! bodies; the public signatures are frozen by the coordinator.
 
-use mosh_core::{AnalysisFrame, EffectKind, LayerState, TransitionKind};
+use mosh_core::{AnalysisFrame, ClipParams, EffectKind, EffectSlot, LayerState, TransitionKind};
 use mosh_render::{FlashLimiter, FrameRecorder, Gpu, LayerTarget, RenderError};
 
 use crate::camera::CameraLayer;
@@ -14,12 +14,18 @@ use crate::scenes::Scenes;
 use crate::text::TextLayer;
 use crate::transitions::TransitionPass;
 
-/// The mosh strength a Datamosh or Melt clip change runs at, even when the clip has no mosh slot of
-/// its own. The web app derives no amount from a transition - it uses the clip's `mosh` - so this
-/// is a native decision, and it is the same for both: `decide()` treats them identically
-/// (`tr != T_XFADE` sets `P.skipres=1`), and `skipres` only means anything with the pass running.
-/// 0.9 is above the coarse threshold, as a real mosh entry usually is.
+/// The mosh strength a Datamosh clip change runs at, even when the clip has no mosh slot of its
+/// own. `0.9` sits above the coarse block threshold (`0.85`), matching a strong datamosh cut.
 const CARRY_AMOUNT: f32 = 0.9;
+
+/// Base sub-layer index used by outgoing transition clips so their overlay/camera/text media stays
+/// disjoint from active layers (`0..8`) and the preview audition slot (`8`).
+pub const TRANSITION_FROM_LAYER_BASE: usize = 16;
+
+/// Sub-layer index for `layer`'s outgoing transition clip.
+pub fn transition_from_layer(layer: usize) -> usize {
+    TRANSITION_FROM_LAYER_BASE + layer
+}
 
 /// Which target holds a layer's current picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +53,12 @@ pub struct LayerSlot {
     pub last_output_stage: Stage,
     /// The clip drawn last frame, to notice a clip change.
     pub last_clip: Option<u32>,
+    /// Full state drawn on the previous frame (fallback outgoing clip when caller uses `draw_layer`).
+    last_state: Option<LayerState>,
+    /// Captured outgoing clip state preserved for the duration of an active blending transition.
+    from_state: Option<LayerState>,
+    /// Lazy ping-pong effects target for non-Mosh FX on a live outgoing clip during transitions.
+    from_effects: Option<LayerTarget>,
 }
 
 impl LayerSlot {
@@ -62,6 +74,9 @@ impl LayerSlot {
             output_stage: Stage::Scene,
             last_output_stage: Stage::Scene,
             last_clip: None,
+            last_state: None,
+            from_state: None,
+            from_effects: None,
         }
     }
 
@@ -121,58 +136,88 @@ impl Visuals {
         frame: &AnalysisFrame,
         t: f32,
     ) -> Result<(), RenderError> {
+        self.draw_layer_with_from(rec, slot, state, None, frame, t)
+    }
+
+    /// Draw one layer with an explicit live outgoing clip state (`from_override`) during an active
+    /// `Crossfade`, `Melt`, or `Strobe` transition so both scenes keep animating together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_layer_with_from(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        slot: &mut LayerSlot,
+        state: &LayerState,
+        from_override: Option<&LayerState>,
+        frame: &AnalysisFrame,
+        t: f32,
+    ) -> Result<(), RenderError> {
         slot.last_output_stage = slot.output_stage;
         slot.output_stage = Stage::Scene;
         let Some(visualizer) = state.visualizer.as_deref() else {
             if slot.last_clip.take().is_some() {
                 self.mosh.invalidate(slot.layer);
                 self.overlay.clear_layer(slot.layer);
+                self.overlay.clear_layer(transition_from_layer(slot.layer));
                 rec.clear(&slot.post[1])?;
             }
+            slot.last_state = None;
+            slot.from_state = None;
             return Ok(());
         };
 
-        // A clip change hands the transition its "from" picture, and decides what happens to the
-        // mosh buffer. `decide()` in engine.c, on the frame a clip is entered:
-        //
-        //   if (lastK<0 || tr==T_CUT) iframe=1;
-        //   else if (tr==T_STROBE) { iframe=1; flash=1; }
-        //   else if (tr!=T_XFADE) P.skipres=1;
-        //
-        // So: Cut and Strobe (and the first clip, which has no transition) take an I-frame;
-        // Crossfade is an ordinary P-frame with the residual on; Datamosh and Melt keep the
-        // buffer and skip the residual (`MoshPass::carry_over`), which is what lets the new
-        // clip's motion push the old picture. `state.transition` is `None` when the clip enters
-        // with no transition, which is the web's default `T_CUT`.
+        // Transition dispatch:
+        // - Active blends (`Crossfade`, `Melt`, `Strobe` while `progress < 1.0`) render the
+        //   outgoing clip live alongside the incoming clip, and take a fresh I-frame on the
+        //   incoming mosh pass so `A -> B` does not mix A's stale mosh buffer into B.
+        // - Finished (`progress >= 1.0`) `Crossfade` / `Melt` single-frame test entries preserve the
+        //   legacy `decide()` P-frame / carry-over semantics.
+        // - `Datamosh` carries the outgoing picture across via `MoshPass::carry_over`.
         let entry = state
             .transition
             .map_or(TransitionKind::Cut, |transition| transition.kind);
-        // `tr != T_XFADE && tr != T_CUT/STROBE`: the two kinds whose picture is the carried
-        // buffer, so the mosh below runs for as long as they last (see `CARRY_AMOUNT`).
-        let carry_entry = matches!(entry, TransitionKind::Datamosh | TransitionKind::Melt);
+        let active_blend = state.transition.is_some_and(|tr| {
+            matches!(
+                tr.kind,
+                TransitionKind::Crossfade | TransitionKind::Melt | TransitionKind::Strobe
+            ) && tr.progress < 1.0
+        });
+        let carry_entry =
+            entry == TransitionKind::Datamosh || (entry == TransitionKind::Melt && !active_blend);
         if state.clip != slot.last_clip {
-            match entry {
-                TransitionKind::Crossfade => {}
-                TransitionKind::Datamosh | TransitionKind::Melt => {
-                    self.mosh.carry_over(slot.layer);
-                }
-                TransitionKind::Cut | TransitionKind::Strobe => {
-                    self.mosh.invalidate(slot.layer);
-                }
-            }
-            // Only a blending transition needs the saved "from" picture: Cut copies `src`, and
-            // Datamosh's `apply` draws nothing at all (the carried mosh buffer is the effect), so
-            // neither would ever read it.
-            if entry != TransitionKind::Cut && entry != TransitionKind::Datamosh {
+            if active_blend {
+                slot.from_state = slot.last_state.clone();
+                self.mosh.invalidate(slot.layer);
                 let from = slot.target(slot.last_output_stage);
                 self.transitions.begin(rec, slot.layer, from)?;
+                if let Some(fx) = slot.from_effects.as_ref() {
+                    rec.clear(fx)?;
+                }
+            } else {
+                slot.from_state = None;
+                match entry {
+                    TransitionKind::Crossfade => {}
+                    TransitionKind::Datamosh | TransitionKind::Melt => {
+                        self.mosh.carry_over(slot.layer);
+                    }
+                    TransitionKind::Cut | TransitionKind::Strobe => {
+                        self.mosh.invalidate(slot.layer);
+                    }
+                }
+                if entry != TransitionKind::Cut && entry != TransitionKind::Datamosh {
+                    let from = slot.target(slot.last_output_stage);
+                    self.transitions.begin(rec, slot.layer, from)?;
+                }
             }
             // Clear Echo history and stale overlay textures on clip entry (after copying `from`
-            // so Crossfade/Melt/Strobe still sees the previous clip's effected tail).
+            // so fallback snapshots still see the previous clip's effected tail).
             rec.clear(&slot.post[1])?;
             self.overlay.clear_if_stale(slot.layer);
         }
         slot.last_clip = state.clip;
+        if !active_blend {
+            slot.from_state = None;
+            self.overlay.clear_layer(transition_from_layer(slot.layer));
+        }
 
         if visualizer == "fluid" {
             self.fluid.draw(rec, &slot.scene, frame, &state.params, t)?;
@@ -206,17 +251,18 @@ impl Visuals {
                 (max_amt.max(e.amount), next_bloom)
             });
         if carry_entry {
-            // The clip change *is* a mosh: keep the buffer running at mosh strength for the whole
-            // transition, even when the new clip asks for no mosh of its own. The web app derives
-            // no amount from a transition (it uses the clip's `mosh`), so this is a native
-            // decision: `P.skipres` only means anything with the pass running, and a Datamosh (or
-            // Melt) transition on a clip with no mosh slot would otherwise be an I-frame.
-            mosh = mosh.max(CARRY_AMOUNT);
+            // Taper Datamosh carry-over during the final quarter of the transition so slow/smooth
+            // incoming scenes transition cleanly by `progress = 1.0` instead of snapping.
+            let carry = match state.transition {
+                Some(tr) if tr.kind == TransitionKind::Datamosh && tr.progress > 0.75 => {
+                    let tail = ((tr.progress - 0.75) / 0.25).clamp(0.0, 1.0);
+                    CARRY_AMOUNT * (1.0 - tail * 0.65)
+                }
+                _ => CARRY_AMOUNT,
+            };
+            mosh = mosh.max(carry);
         }
-        let melt_freeze = state
-            .transition
-            .is_some_and(|tr| tr.kind == TransitionKind::Melt && tr.progress < 1.0);
-        let freeze = melt_freeze || MoshPass::bloom_freeze(bloom, frame.bar_phase);
+        let freeze = MoshPass::bloom_freeze(bloom, frame.bar_phase);
         if mosh > 0.0 {
             self.mosh.set_freeze(slot.layer, freeze);
             if self.mosh.apply(
@@ -250,19 +296,176 @@ impl Visuals {
             rec.clear(&slot.post[1])?;
         }
 
-        if let Some(transition) = &state.transition
-            && self.transitions.apply(
-                rec,
-                slot.layer,
-                slot.target(slot.output_stage),
-                &slot.post[2],
-                transition,
-                frame,
-                &mut self.flash,
-            )?
-        {
-            slot.output_stage = Stage::Transition;
+        let mut from_used_effects = false;
+        if active_blend {
+            let from_clip_state = from_override
+                .filter(|s| s.visualizer.is_some())
+                .or(slot.from_state.as_ref());
+            if let Some(from_st) = from_clip_state
+                && let Some(from_vis) = from_st.visualizer.as_deref()
+            {
+                let (w, h) = (slot.scene.width(), slot.scene.height());
+                let from_media_layer = transition_from_layer(slot.layer);
+                if let Some(from_target) =
+                    self.transitions.ensure_saved(rec.gpu(), slot.layer, w, h)
+                {
+                    let drew_live = draw_outgoing_visualizer(
+                        rec,
+                        &mut self.scenes,
+                        &mut self.fluid,
+                        &mut self.overlay,
+                        &mut self.camera,
+                        &mut self.text,
+                        &mut self.particles,
+                        slot.layer,
+                        from_media_layer,
+                        visualizer,
+                        from_vis,
+                        from_target,
+                        frame,
+                        &from_st.params,
+                        t,
+                    )?;
+                    if drew_live && has_non_mosh_effects(&from_st.effects) {
+                        let fx_rebuild = slot
+                            .from_effects
+                            .as_ref()
+                            .is_none_or(|fx| (fx.width(), fx.height()) != (w, h));
+                        if fx_rebuild {
+                            slot.from_effects = Some(LayerTarget::new(rec.gpu(), w, h));
+                        }
+                        if let Some(fx_dst) = slot.from_effects.as_ref()
+                            && self.effects.apply(
+                                rec,
+                                from_target,
+                                fx_dst,
+                                &from_st.effects,
+                                frame,
+                                t,
+                            )?
+                        {
+                            from_used_effects = true;
+                        }
+                    }
+                }
+            }
         }
+
+        if let Some(transition) = &state.transition {
+            let applied = if from_used_effects
+                && let Some(fx_dst) = slot.from_effects.as_ref()
+            {
+                self.transitions.apply_from(
+                    rec,
+                    slot.layer,
+                    fx_dst,
+                    slot.target(slot.output_stage),
+                    &slot.post[2],
+                    transition,
+                    frame,
+                    &mut self.flash,
+                )?
+            } else {
+                self.transitions.apply(
+                    rec,
+                    slot.layer,
+                    slot.target(slot.output_stage),
+                    &slot.post[2],
+                    transition,
+                    frame,
+                    &mut self.flash,
+                )?
+            };
+            if applied {
+                slot.output_stage = Stage::Transition;
+            }
+        }
+
+        let mut saved_state = state.clone();
+        saved_state.transition = None;
+        slot.last_state = Some(saved_state);
         Ok(())
+    }
+}
+
+fn has_non_mosh_effects(effects: &[EffectSlot]) -> bool {
+    effects
+        .iter()
+        .any(|e| e.kind != EffectKind::Mosh && e.amount.is_finite() && e.amount > 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_outgoing_visualizer(
+    rec: &mut FrameRecorder<'_>,
+    scenes: &mut Scenes,
+    fluid: &mut FluidVisualizer,
+    overlay: &mut OverlayLayer,
+    camera: &mut CameraLayer,
+    text: &mut TextLayer,
+    particles: &mut Particles,
+    layer: usize,
+    from_media_layer: usize,
+    incoming_vis: &str,
+    from_vis: &str,
+    from_target: &LayerTarget,
+    frame: &AnalysisFrame,
+    params: &ClipParams,
+    t: f32,
+) -> Result<bool, RenderError> {
+    match from_vis {
+        "fluid" => {
+            if incoming_vis == "fluid" {
+                fluid.present_current(rec, from_target, frame, params, t)?;
+            } else {
+                fluid.draw(rec, from_target, frame, params, t)?;
+            }
+            Ok(true)
+        }
+        "overlay" => {
+            if overlay.is_active(from_media_layer) {
+                overlay.draw_with_params(rec, from_media_layer, from_target, params)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        "camera" => {
+            if camera.has_slot(from_media_layer) {
+                camera.draw(rec, from_media_layer, from_target, params)?;
+                Ok(true)
+            } else if incoming_vis == "camera" && camera.has_slot(layer) {
+                camera.draw_current(rec, layer, from_target, params)?;
+                Ok(true)
+            } else if camera.has_slot(layer) {
+                camera.draw(rec, layer, from_target, params)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        "text" => {
+            if text.has_text(from_media_layer) {
+                text.draw(rec, from_media_layer, from_target, frame, params, t)?;
+                Ok(true)
+            } else if incoming_vis != "text" && text.has_text(layer) {
+                text.draw(rec, layer, from_target, frame, params, t)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        "particles" => {
+            let particle_layer = if incoming_vis != "particles" {
+                layer
+            } else {
+                from_media_layer
+            };
+            particles.draw(rec, particle_layer, from_target, frame, params, t)?;
+            Ok(true)
+        }
+        _ => {
+            scenes.draw(rec, from_target, from_vis, frame, params, t)?;
+            Ok(true)
+        }
     }
 }
