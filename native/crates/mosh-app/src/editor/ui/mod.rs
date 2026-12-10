@@ -382,6 +382,8 @@ pub struct EditorUi {
     pub battery_percent: Option<u8>,
     /// Active resolved power tier label (`"Battery"`, `"Balanced"`, `"Performance"`).
     pub active_power_label: &'static str,
+    /// Stage `--fps` CLI baseline cap (`0` = uncapped, default `60`).
+    pub cli_fps: u32,
     /// True when an unsaved crash-recovery `autosave.ron` exists on disk.
     pub autosave_available: bool,
     /// True when the user clicked Close with unsaved changes.
@@ -502,6 +504,7 @@ impl Default for EditorUi {
             on_battery: false,
             battery_percent: None,
             active_power_label: "Balanced",
+            cli_fps: mosh_render::DEFAULT_MAX_FPS,
             autosave_available: false,
             quit_confirm_open: false,
             confirm_delete_layer: None,

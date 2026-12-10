@@ -934,6 +934,18 @@ impl ManualClock {
     }
 }
 
+/// Which clock currently owns the tempo and beat grid shown in the top bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TempoSource {
+    #[default]
+    Audio,
+    Live,
+    SongAsd,
+    Midi,
+    MidiStopped,
+    Manual,
+}
+
 /// Everything one video frame produced.
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -953,6 +965,8 @@ pub struct Frame {
     pub manual_bpm: bool,
     /// True when transport/BPM is synced to external MIDI Clock (`0xF8`).
     pub midi_sync: bool,
+    /// Which clock currently owns tempo and phase.
+    pub tempo_source: TempoSource,
     /// True when transport is stopped, audio is silent, and no events/transitions are active.
     pub low_power_idle: bool,
     /// Live performance events from MIDI/controllers for the render thread (crossfader, blackout, etc.).
@@ -1421,6 +1435,17 @@ impl AppCore {
             && analysis.loudness < 0.02
             && self.events.is_empty()
             && !plan.layers.iter().any(|l| l.transition.is_some());
+        let tempo_source = if self.clock.bpm().is_some() {
+            TempoSource::Manual
+        } else if midi_sync {
+            TempoSource::Midi
+        } else if source == SourceKind::Plugin {
+            TempoSource::Live
+        } else if song_has_asd {
+            TempoSource::SongAsd
+        } else {
+            TempoSource::Audio
+        };
         Frame {
             analysis,
             plan,
@@ -1432,6 +1457,7 @@ impl AppCore {
             pads: self.controls.has_pads(),
             manual_bpm: self.clock.bpm().is_some(),
             midi_sync,
+            tempo_source,
             low_power_idle,
             live_events,
             learned_midi,
@@ -2025,6 +2051,8 @@ pub struct Status {
     pub manual_bpm: bool,
     /// True when transport/BPM is synced to external MIDI Clock (`0xF8`).
     pub midi_sync: bool,
+    /// Which clock currently owns tempo and phase.
+    pub tempo_source: TempoSource,
     /// 24-band Mel spectrum quantized to 32 steps (0..=248), so silent/idle frames compare equal.
     pub mel: [u8; 24],
     /// Quantized live modulation signals `[low, mid, high, loudness, brightness, onset, beat]` (0..=248).
@@ -2071,6 +2099,7 @@ impl Status {
             pads: frame.pads,
             manual_bpm: frame.manual_bpm,
             midi_sync: frame.midi_sync,
+            tempo_source: frame.tempo_source,
             mel,
             mod_levels,
         }

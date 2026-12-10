@@ -537,6 +537,15 @@ impl std::fmt::Display for EditorError {
 
 impl std::error::Error for EditorError {}
 
+/// Explicit severity for status-strip messages (replaces substring sniffing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoteSeverity {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
 /// Which slider a command is one tick of, so a whole drag is one undo step.
 type UndoKey = (u8, u32, u32);
 
@@ -551,6 +560,7 @@ pub struct EditorModel {
     selected_span: Option<SpanRef>,
     status: Status,
     message: Option<String>,
+    message_severity: NoteSeverity,
     /// The file the project was opened from or last saved to.
     path: Option<String>,
     /// The project has changed since the last [`EditorModel::handoff`].
@@ -581,6 +591,7 @@ impl EditorModel {
             selected_span: None,
             status: Status::default(),
             message: None,
+            message_severity: NoteSeverity::Info,
             path: None,
             dirty: false,
             edits: 0,
@@ -658,6 +669,11 @@ impl EditorModel {
     /// The last error or confirmation, for the status strip.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
+    }
+
+    /// Explicit severity of [`EditorModel::message`].
+    pub fn message_severity(&self) -> NoteSeverity {
+        self.message_severity
     }
 
     /// The file the project was opened from or last saved to.
@@ -757,12 +773,19 @@ impl EditorModel {
 
     /// Put a line in the status strip (an import summary, an I/O failure the shell saw).
     pub fn note(&mut self, text: impl Into<String>) {
+        self.note_with(NoteSeverity::Info, text);
+    }
+
+    /// Put a line in the status strip with explicit severity.
+    pub fn note_with(&mut self, severity: NoteSeverity, text: impl Into<String>) {
         self.message = Some(text.into());
+        self.message_severity = severity;
     }
 
     /// Clear the current status strip message.
     pub fn clear_message(&mut self) {
         self.message = None;
+        self.message_severity = NoteSeverity::Info;
     }
 
     /// Fold one frame's status line in; returns whether anything a screen shows changed, so the
@@ -816,7 +839,7 @@ impl EditorModel {
                 Ok(outcome)
             }
             Err(error) => {
-                self.message = Some(error.to_string());
+                self.note_with(NoteSeverity::Error, error.to_string());
                 Err(error)
             }
         }
@@ -1033,7 +1056,7 @@ impl EditorModel {
                     .midi_learn
                     .retain(|b| b.status != binding.status || b.data1 != binding.data1);
                 self.project.midi_learn.push(binding);
-                self.message = Some(format!("MIDI learned: {}", binding.short_label()));
+                self.note(format!("MIDI learned: {}", binding.short_label()));
                 Ok(EditorOutcome::changed())
             }
             Command::RemoveMidiBinding { status, data1 } => {
@@ -1050,7 +1073,7 @@ impl EditorModel {
             }
             Command::ClearMidiBindings => {
                 self.project.midi_learn.clear();
-                self.message = Some("cleared all MIDI bindings".to_string());
+                self.note("cleared all MIDI bindings");
                 Ok(EditorOutcome::changed())
             }
             Command::ImportMedia {
@@ -1099,7 +1122,7 @@ impl EditorModel {
                 if let Some((_, s)) = placed {
                     self.selected_scene = Some(s);
                 }
-                self.message = Some(format!("imported {visualizer} clip"));
+                self.note(format!("imported {visualizer} clip"));
                 Ok(EditorOutcome::changed())
             }
             Command::SetTransition { clip, kind, beats } => {
@@ -1360,7 +1383,7 @@ impl EditorModel {
                 self.selected = Some(id);
                 self.selected_scene = Some(scene);
                 self.selected_span = None;
-                self.message = Some(format!(
+                self.note(format!(
                     "Pasted '{name}' into Layer {}, Scene {}",
                     layer + 1,
                     scene + 1
@@ -1429,7 +1452,7 @@ impl EditorModel {
                     },
                 );
                 self.selected_scene = Some(scene + 1);
-                self.message = Some(format!(
+                self.note(format!(
                     "Duplicated scene '{}' to row {}",
                     orig.name,
                     scene + 2
@@ -1460,7 +1483,7 @@ impl EditorModel {
                 let removed = scenes.remove(scene);
                 self.selected_scene = None;
                 self.drop_orphans();
-                self.message = Some(format!(
+                self.note(format!(
                     "Deleted scene '{}' (Ctrl+Z to undo)",
                     removed.name
                 ));
@@ -1483,7 +1506,7 @@ impl EditorModel {
                     row.cells.resize(layers, None);
                 }
                 self.ensure_lanes();
-                self.message = Some(format!("Added Layer {layers}"));
+                self.note(format!("Added Layer {layers}"));
                 Ok(EditorOutcome::changed())
             }
             Command::RemoveLayer(layer) => {
@@ -1505,7 +1528,7 @@ impl EditorModel {
                 }
                 self.selected_span = None;
                 self.drop_orphans();
-                self.message = Some(format!(
+                self.note(format!(
                     "Deleted Layer {} (Ctrl+Z to undo)",
                     layer + 1
                 ));
@@ -1661,7 +1684,7 @@ impl EditorModel {
                 } else {
                     String::new()
                 };
-                self.message = Some(format!(
+                self.note(format!(
                     "opened {path}: {} clips, {} scenes{media_note}",
                     project.clips.len(),
                     project.session.scenes.len()
@@ -1673,7 +1696,7 @@ impl EditorModel {
             Command::SaveProject { path } => {
                 mosh_show::io::save(&self.project, &path)
                     .map_err(|error| EditorError::Io(error.to_string()))?;
-                self.message = Some(format!("saved {path}"));
+                self.note(format!("saved {path}"));
                 self.path = Some(path);
                 self.saved_at = self.edits;
                 Ok(EditorOutcome::default())
@@ -1682,7 +1705,7 @@ impl EditorModel {
                 let path = self.path.clone().ok_or(EditorError::NoPath)?;
                 mosh_show::io::save(&self.project, &path)
                     .map_err(|error| EditorError::Io(error.to_string()))?;
-                self.message = Some(format!("saved {path}"));
+                self.note(format!("saved {path}"));
                 self.saved_at = self.edits;
                 Ok(EditorOutcome::default())
             }
@@ -1708,7 +1731,7 @@ impl EditorModel {
                     },
                     ..Project::default()
                 };
-                self.message = Some("new show: one layer, one scene".to_string());
+                self.note("new show: one layer, one scene");
                 self.path = None;
                 self.replace_project(project);
                 Ok(EditorOutcome::changed())
