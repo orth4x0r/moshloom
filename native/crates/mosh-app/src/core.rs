@@ -864,9 +864,31 @@ impl ManualClock {
         }
     }
 
+    /// Keep the manual clock's playhead aligned with the active non-manual clock so engaging
+    /// tap tempo or manual BPM continues smoothly instead of jumping back to beat 0.
+    pub fn seed_ppq(&mut self, ppq: f64) {
+        if self.bpm.is_none() && ppq.is_finite() {
+            let clamped = ppq.max(0.0);
+            let beat = clamped.floor() as i64;
+            let bar = beat.div_euclid(4);
+            let phrase = bar.div_euclid(8);
+            self.ppq = clamped;
+            self.last_beat = beat;
+            self.last_bar = bar;
+            self.last_phrase = phrase;
+        }
+    }
+
     /// Record one tap at `now`: averages up to the last 8 intervals (resetting after a 2.5 s gap),
-    /// updates manual BPM on >= 2 taps, and snaps beat phase to 0.0 (downbeat resync).
+    /// engages or updates manual BPM once `>= 2` taps arrive within the window, and snaps beat
+    /// phase to the nearest beat boundary.
     pub fn tap(&mut self, now: Instant) -> f32 {
+        if let (Some(prev_bpm), Some(prev_tick)) = (self.bpm, self.last_tick) {
+            let dt = now.saturating_duration_since(prev_tick).as_secs_f64();
+            if dt <= 2.5 {
+                self.ppq += dt * (f64::from(prev_bpm) / 60.0);
+            }
+        }
         if let Some(&prev) = self.taps.back()
             && now.saturating_duration_since(prev) > Duration::from_millis(2500)
         {
@@ -884,12 +906,13 @@ impl ManualClock {
                 let bpm = (60.0 / avg_beat) as f32;
                 self.bpm = Some(bpm.clamp(40.0, 240.0));
             }
-        } else if self.bpm.is_none() {
-            self.bpm = Some(120.0);
         }
-        // Snap phase to the nearest beat boundary so tapping re-locks the beat pulse immediately.
-        self.ppq = self.ppq.ceil();
-        self.last_tick = Some(now);
+        if self.bpm.is_some() {
+            // Snap phase to the nearest beat boundary so tapping re-locks the beat pulse
+            // without jumping an entire beat forward when a tap lands slightly after the beat.
+            self.ppq = self.ppq.round();
+            self.last_tick = Some(now);
+        }
         self.bpm.unwrap_or(120.0)
     }
 
@@ -1298,61 +1321,76 @@ impl AppCore {
         }
         if source == SourceKind::Song && self.song_paused {
             analysis.playing = false;
+            analysis.loudness = 0.0;
+            analysis.bands = [0.0; 3];
+            analysis.mel = [0.0; 24];
+            analysis.onset = 0.0;
+            analysis.brightness = 0.0;
+            analysis.intensity = 0.0;
         }
         let song_has_asd =
             source == SourceKind::Song && analysis.source == TransportSource::Plugin;
         let midi_can_drive = source != SourceKind::Plugin && !song_has_asd;
-        let mut midi_sync = false;
+        let mut midi_clock_playing = false;
+        let mut midi_clock_stopped = false;
         if midi_can_drive && let Some(mc) = self.controls.midi_clock(now) {
-            midi_sync = true;
-            let midi_started = mc.playing && !self.last_midi_playing;
-            if midi_started {
-                self.clock.set_bpm(None, now);
-                self.manual_ppq = None;
-                self.manual_ppq_last_tick = None;
-            }
-            self.last_midi_playing = mc.playing;
-            if self.clock.bpm().is_none() {
-                let beat_index = mc.ppq.floor() as i64;
-                let bar_index = beat_index.div_euclid(4);
-                let phrase_index = bar_index.div_euclid(8);
-                analysis.tempo_bpm = mc.bpm;
-                analysis.ppq = mc.ppq;
-                analysis.beat_index = beat_index;
-                analysis.bar_index = bar_index;
-                analysis.beat_phase = mc.ppq.rem_euclid(1.0) as f32;
-                analysis.bar_phase = (mc.ppq.rem_euclid(4.0) / 4.0) as f32;
-                analysis.playing = mc.playing;
-                analysis.source = TransportSource::Plugin;
-                analysis
-                    .events
-                    .remove(EventFlags::BEAT | EventFlags::BAR | EventFlags::PHRASE);
-                if mc.playing
-                    && beat_index == 0
-                    && (!self.midi_was_active || midi_started || beat_index < self.midi_last_beat)
-                {
-                    analysis.events |= EventFlags::BEAT | EventFlags::BAR;
-                } else if self.midi_was_active && mc.playing {
-                    if beat_index > self.midi_last_beat {
-                        analysis.events |= EventFlags::BEAT;
-                    }
-                    if bar_index > self.midi_last_bar {
-                        analysis.events |= EventFlags::BAR;
-                    }
-                    if phrase_index > self.midi_last_phrase {
-                        analysis.events |= EventFlags::PHRASE;
-                    }
+            if mc.playing {
+                midi_clock_playing = true;
+                let midi_started = !self.last_midi_playing;
+                if midi_started {
+                    self.clock.set_bpm(None, now);
+                    self.manual_ppq = None;
+                    self.manual_ppq_last_tick = None;
                 }
-                self.midi_last_beat = beat_index;
-                self.midi_last_bar = bar_index;
-                self.midi_last_phrase = phrase_index;
-                self.midi_was_active = true;
-                self.note_playhead(mc.ppq);
+                self.last_midi_playing = true;
+                if self.clock.bpm().is_none() {
+                    let beat_index = mc.ppq.floor() as i64;
+                    let bar_index = beat_index.div_euclid(4);
+                    let phrase_index = bar_index.div_euclid(8);
+                    analysis.tempo_bpm = mc.bpm;
+                    analysis.ppq = mc.ppq;
+                    analysis.beat_index = beat_index;
+                    analysis.bar_index = bar_index;
+                    analysis.beat_phase = mc.ppq.rem_euclid(1.0) as f32;
+                    analysis.bar_phase = (mc.ppq.rem_euclid(4.0) / 4.0) as f32;
+                    analysis.playing = true;
+                    analysis.source = TransportSource::Plugin;
+                    analysis
+                        .events
+                        .remove(EventFlags::BEAT | EventFlags::BAR | EventFlags::PHRASE);
+                    if beat_index == 0
+                        && (!self.midi_was_active
+                            || midi_started
+                            || beat_index < self.midi_last_beat)
+                    {
+                        analysis.events |= EventFlags::BEAT | EventFlags::BAR;
+                    } else if self.midi_was_active {
+                        if beat_index > self.midi_last_beat {
+                            analysis.events |= EventFlags::BEAT;
+                        }
+                        if bar_index > self.midi_last_bar {
+                            analysis.events |= EventFlags::BAR;
+                        }
+                        if phrase_index > self.midi_last_phrase {
+                            analysis.events |= EventFlags::PHRASE;
+                        }
+                    }
+                    self.midi_last_beat = beat_index;
+                    self.midi_last_bar = bar_index;
+                    self.midi_last_phrase = phrase_index;
+                    self.midi_was_active = true;
+                    self.note_playhead(mc.ppq);
+                }
+            } else {
+                midi_clock_stopped = true;
+                self.last_midi_playing = false;
+                self.midi_was_active = false;
             }
         } else {
             self.last_midi_playing = false;
             self.midi_was_active = false;
         }
+        let midi_sync = midi_clock_playing && self.clock.bpm().is_none();
         if self.clock.bpm().is_some() {
             self.clock.apply(&mut analysis, now);
             if self.manual_ppq.is_some() {
@@ -1416,6 +1454,7 @@ impl AppCore {
             self.manual_ppq_last_phrase = phrase_index;
             self.note_playhead(ppq);
         }
+        self.clock.seed_ppq(analysis.ppq);
         // What the performer asked for this frame is "queued" until the show plays it.
         self.grid
             .note_requests(&self.show.project().session, &self.events);
@@ -1437,8 +1476,10 @@ impl AppCore {
             && !plan.layers.iter().any(|l| l.transition.is_some());
         let tempo_source = if self.clock.bpm().is_some() {
             TempoSource::Manual
-        } else if midi_sync {
+        } else if midi_can_drive && midi_clock_playing {
             TempoSource::Midi
+        } else if midi_can_drive && midi_clock_stopped {
+            TempoSource::MidiStopped
         } else if source == SourceKind::Plugin {
             TempoSource::Live
         } else if song_has_asd {
