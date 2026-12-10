@@ -51,9 +51,85 @@ fn monitor_frame_period(window: &Window) -> Duration {
     Duration::from_secs_f64(1_000.0 / f64::from(mhz))
 }
 
-/// A repaint delay this long means "nothing is pending": the window goes idle instead of waking
-/// up a minute later for a frame nothing asked for.
-const IDLE_AFTER: Duration = Duration::from_secs(1);
+/// Repaint delays longer than this (including `Duration::MAX`) mean "nothing is pending": the
+/// window goes idle instead of waking up later for a frame nothing asked for. Finite timers up to
+/// this ceiling (e.g. 4–5 s status-toast auto-dismiss) are scheduled accurately.
+const MAX_FINITE_REPAINT_DELAY: Duration = Duration::from_secs(60);
+
+/// Pure, GL-free repaint scheduler for the control window.
+///
+/// Tracks the monitor's native refresh period separately from any power-profile cap so moving or
+/// resizing the control window never erases a Battery/Balanced UI Hz cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaintPacer {
+    monitor_period: Duration,
+    cap_period: Duration,
+    last_paint: Option<Instant>,
+    next_paint: Option<Instant>,
+}
+
+impl PaintPacer {
+    pub fn new(monitor_period: Duration, initial_paint: Instant) -> Self {
+        Self {
+            monitor_period,
+            cap_period: Duration::ZERO,
+            last_paint: None,
+            next_paint: Some(initial_paint),
+        }
+    }
+
+    /// Effective minimum interval between repaints (`max(monitor_period, cap_period)`).
+    pub fn frame_period(&self) -> Duration {
+        self.monitor_period.max(self.cap_period)
+    }
+
+    /// Update the native refresh interval of the hosting monitor without touching `cap_period`.
+    pub fn set_monitor_period(&mut self, monitor_period: Duration) {
+        self.monitor_period = monitor_period;
+    }
+
+    /// Cap control-window repaint cadence (e.g. Battery / Balanced iGPU power profiles).
+    pub fn set_max_hz(&mut self, hz: u32) {
+        self.cap_period = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
+    }
+
+    /// Request a paint at or after `at`, keeping any earlier pending request.
+    pub fn request_paint_at(&mut self, at: Instant) {
+        self.next_paint = Some(match self.next_paint {
+            Some(existing) => existing.min(at),
+            None => at,
+        });
+    }
+
+    /// Ask for an immediate frame at `now`.
+    pub fn request_paint(&mut self, now: Instant) {
+        self.request_paint_at(now);
+    }
+
+    /// Record a completed paint at `now` and schedule the next wake from egui's `repaint_delay`.
+    pub fn schedule_after(&mut self, now: Instant, delay: Duration) {
+        self.last_paint = Some(now);
+        self.next_paint = if delay == Duration::MAX || delay > MAX_FINITE_REPAINT_DELAY {
+            None
+        } else {
+            now.checked_add(delay.max(self.frame_period()))
+        };
+    }
+
+    /// When the next paint is due, including the effective `frame_period` floor after `last_paint`.
+    pub fn next_paint_at(&self) -> Option<Instant> {
+        let asked = self.next_paint?;
+        Some(match self.last_paint {
+            Some(at) => asked.max(at + self.frame_period()),
+            None => asked,
+        })
+    }
+
+    /// Whether a paint should run at `now`.
+    pub fn wants_paint(&self, now: Instant) -> bool {
+        self.next_paint_at().is_some_and(|at| now >= at)
+    }
+}
 
 /// The editor's background: `theme::BG`, as the linear floats the clear takes.
 const CLEAR: [f32; 4] = [0.063, 0.071, 0.086, 1.0];
@@ -66,13 +142,7 @@ pub struct EditorWindow {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     painter: egui_glow::Painter,
-    /// Native refresh interval of the monitor hosting the control window.
-    monitor_period: Duration,
-    /// Minimum interval between repaints matched to the active monitor + power budget.
-    frame_period: Duration,
-    /// When the next frame is wanted; `None` while nothing asks for one.
-    next_paint: Option<Instant>,
-    last_paint: Option<Instant>,
+    pacer: PaintPacer,
     error: Option<String>,
 }
 
@@ -160,10 +230,7 @@ impl EditorWindow {
             surface,
             context,
             painter,
-            monitor_period,
-            frame_period: monitor_period,
-            next_paint: Some(Instant::now()),
-            last_paint: None,
+            pacer: PaintPacer::new(monitor_period, Instant::now()),
             error: None,
         })
     }
@@ -172,20 +239,19 @@ impl EditorWindow {
         &self.window
     }
 
-    /// Frame interval matching the current monitor's refresh rate.
+    /// Frame interval matching the current monitor's refresh rate and power-profile cap.
     pub fn frame_period(&self) -> Duration {
-        self.frame_period
+        self.pacer.frame_period()
     }
 
     /// Cap control-window repaint cadence under Battery / Balanced iGPU power profiles.
     pub fn set_max_hz(&mut self, hz: u32) {
-        let cap = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
-        self.frame_period = self.monitor_period.max(cap);
+        self.pacer.set_max_hz(hz);
     }
 
     /// Detected refresh rate of the monitor hosting the control window, in Hz.
     pub fn refresh_hz(&self) -> u32 {
-        let secs = self.frame_period.as_secs_f64().max(1.0 / 240.0);
+        let secs = self.pacer.frame_period().as_secs_f64().max(1.0 / 240.0);
         (1.0 / secs).round().clamp(30.0, 240.0) as u32
     }
 
@@ -243,7 +309,12 @@ impl EditorWindow {
 
     /// Ask for a frame (after a window event, a status line, or an applied command).
     pub fn request_paint(&mut self, now: Instant) {
-        self.next_paint = Some(now);
+        self.pacer.request_paint(now);
+    }
+
+    /// Schedule a deferred paint at or after `at` (e.g. rate-limited status updates).
+    pub fn request_paint_at(&mut self, at: Instant) {
+        self.pacer.request_paint_at(at);
     }
 
     /// Whether a frame should be painted now: something asked for one, the monitor refresh limit
@@ -252,7 +323,7 @@ impl EditorWindow {
     /// A minimised control window paints nothing at all (the design's "can be hidden during a
     /// set"): every event is still handled, so restoring it paints the current state.
     pub fn wants_paint(&self, now: Instant) -> bool {
-        !self.hidden() && self.next_paint_at().is_some_and(|at| now >= at)
+        !self.hidden() && self.pacer.wants_paint(now)
     }
 
     /// When the window next wants a frame, including the monitor refresh floor, if anything is
@@ -261,11 +332,7 @@ impl EditorWindow {
         if self.hidden() {
             return None;
         }
-        let asked = self.next_paint?;
-        Some(match self.last_paint {
-            Some(at) => asked.max(at + self.frame_period),
-            None => asked,
-        })
+        self.pacer.next_paint_at()
     }
 
     fn hidden(&self) -> bool {
@@ -281,7 +348,7 @@ impl EditorWindow {
                 | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. }
         ) {
-            self.frame_period = monitor_frame_period(&self.window);
+            self.pacer.set_monitor_period(monitor_frame_period(&self.window));
         }
         if let WindowEvent::Resized(size) = event
             && size.width > 0
@@ -343,17 +410,13 @@ impl EditorWindow {
         }
 
         let now = Instant::now();
-        self.last_paint = Some(now);
-        // egui asks for another frame when it is animating or a text cursor is blinking; the
-        // monitor refresh floor keeps a busy editor from spinning faster than the display.
+        // egui asks for another frame when it is animating, a cursor is blinking, or a finite
+        // status-toast timer is pending; the effective refresh floor keeps a busy editor from
+        // spinning faster than the display or power cap.
         let delay = viewport_output
             .get(&ViewportId::ROOT)
-            .map_or(self.frame_period, |viewport| viewport.repaint_delay);
-        self.next_paint = if delay >= IDLE_AFTER {
-            None
-        } else {
-            now.checked_add(delay.max(self.frame_period))
-        };
+            .map_or(self.pacer.frame_period(), |viewport| viewport.repaint_delay);
+        self.pacer.schedule_after(now, delay);
     }
 
     /// The last painting failure, once, for the shell to log.
@@ -383,5 +446,65 @@ fn control_attributes(title: &str, place: Option<SavedWindow>) -> WindowAttribut
             .with_inner_size(PhysicalSize::new(place.width, place.height))
             .with_position(PhysicalPosition::new(place.x, place.y)),
         None => attributes.with_inner_size(LogicalSize::new(1280.0, 800.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_change_preserves_battery_30hz_cap_on_120hz_monitor() {
+        let t0 = Instant::now();
+        let period_60hz = Duration::from_secs_f64(1.0 / 60.0);
+        let period_120hz = Duration::from_secs_f64(1.0 / 120.0);
+        let period_30hz = Duration::from_secs_f64(1.0 / 30.0);
+
+        let mut pacer = PaintPacer::new(period_60hz, t0);
+        assert_eq!(pacer.frame_period(), period_60hz);
+
+        // Battery profile caps UI repaints at 30 Hz.
+        pacer.set_max_hz(30);
+        assert_eq!(pacer.frame_period(), period_30hz);
+
+        // Moving or resizing onto a 120 Hz monitor must not erase the 30 Hz cap.
+        pacer.set_monitor_period(period_120hz);
+        assert_eq!(pacer.frame_period(), period_30hz);
+
+        // A paint at t0 with immediate repaint still respects the 30 Hz floor.
+        pacer.schedule_after(t0, Duration::ZERO);
+        assert_eq!(pacer.next_paint_at(), Some(t0 + period_30hz));
+        assert!(!pacer.wants_paint(t0 + period_120hz));
+        assert!(pacer.wants_paint(t0 + period_30hz));
+    }
+
+    #[test]
+    fn finite_toast_delay_schedules_next_paint_while_max_sets_idle() {
+        let t0 = Instant::now();
+        let period_60hz = Duration::from_secs_f64(1.0 / 60.0);
+        let mut pacer = PaintPacer::new(period_60hz, t0);
+
+        // A 4.0 s status-toast auto-dismiss delay must schedule a wake instead of being dropped.
+        let toast_delay = Duration::from_secs(4);
+        pacer.schedule_after(t0, toast_delay);
+        assert_eq!(pacer.next_paint_at(), Some(t0 + toast_delay));
+        assert!(!pacer.wants_paint(t0 + Duration::from_secs(3)));
+        assert!(pacer.wants_paint(t0 + toast_delay));
+
+        // Duration::MAX (or delays > 60 s) put the pacer into idle (`None`).
+        pacer.schedule_after(t0 + toast_delay, Duration::MAX);
+        assert_eq!(pacer.next_paint_at(), None);
+        assert!(!pacer.wants_paint(t0 + Duration::from_secs(10)));
+
+        pacer.schedule_after(t0 + toast_delay, Duration::from_secs(61));
+        assert_eq!(pacer.next_paint_at(), None);
+
+        // Deferred status paint schedules a wake and does not delay an earlier request.
+        let deferred = t0 + Duration::from_secs(5);
+        pacer.request_paint_at(deferred);
+        assert_eq!(pacer.next_paint_at(), Some(deferred));
+        let earlier = t0 + Duration::from_millis(4200);
+        pacer.request_paint_at(earlier);
+        assert_eq!(pacer.next_paint_at(), Some(earlier));
     }
 }

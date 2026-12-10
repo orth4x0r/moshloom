@@ -27,7 +27,7 @@ use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 use crate::core::AudioSource;
 
@@ -52,8 +52,26 @@ const BLOCK_QUEUE: usize = 64;
 pub const WAVEFORM_BINS: usize = 96;
 /// Tracks longer than this threshold (in seconds) stream from disk instead of buffering in RAM.
 const STREAMING_THRESHOLD_S: f64 = 600.0;
-/// Files larger than this byte size stream from disk unless duration metadata says otherwise.
+/// Files larger than this byte size stream from disk even when header duration metadata is absent.
 const STREAMING_THRESHOLD_BYTES: u64 = 24 * 1024 * 1024;
+
+/// Decide whether an audio file should stream from disk instead of decoding fully into RAM.
+///
+/// Streams whenever `file_bytes` exceeds [`STREAMING_THRESHOLD_BYTES`] (including files with
+/// `total_frames == 0`, such as MP3s without a Xing/VBRI frame-count header), or when the known
+/// duration exceeds [`STREAMING_THRESHOLD_S`].
+pub fn should_stream_file(file_bytes: u64, total_frames: u64, sample_rate: u32) -> bool {
+    if file_bytes > STREAMING_THRESHOLD_BYTES {
+        return true;
+    }
+    if total_frames > 0 && sample_rate > 0 {
+        let dur_s = total_frames as f64 / f64::from(sample_rate);
+        if dur_s > STREAMING_THRESHOLD_S {
+            return true;
+        }
+    }
+    false
+}
 
 /// Snapshot of the built-in song player & queue mirrored to the control window UI.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,14 +172,16 @@ impl DecodedTrack {
         // Probe metadata first so very long DJ sets stream cleanly without a multi-GB RAM spike.
         if let Ok(meta) = probe_audio_metadata(&path) {
             let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let dur_s = meta.total_frames as f64 / f64::from(meta.sample_rate.max(1));
-            if meta.total_frames > 0
-                && (dur_s > STREAMING_THRESHOLD_S || file_bytes > STREAMING_THRESHOLD_BYTES)
-            {
+            if should_stream_file(file_bytes, meta.total_frames as u64, meta.sample_rate) {
+                let sample_rate = if meta.sample_rate == 0 {
+                    44_100
+                } else {
+                    meta.sample_rate.max(8_000)
+                };
                 return Ok(DecodedTrack {
                     name,
                     path,
-                    sample_rate: meta.sample_rate.max(8_000),
+                    sample_rate,
                     storage: TrackStorage::Streaming {
                         total_frames: meta.total_frames,
                     },
@@ -367,9 +387,13 @@ impl ActivePlayback {
     }
 
     fn seek_s(&self, seconds: f64) {
-        let max_frame = self.track.total_frames().saturating_sub(1);
-        let target =
-            ((seconds.max(0.0) * f64::from(self.track.sample_rate)) as usize).min(max_frame);
+        let raw_target = (seconds.max(0.0) * f64::from(self.track.sample_rate)) as usize;
+        let total = self.track.total_frames();
+        let target = if total > 0 {
+            raw_target.min(total.saturating_sub(1))
+        } else {
+            raw_target
+        };
         self.ctl.finished.store(false, Ordering::Relaxed);
         self.ctl.seek_target.store(target as u64, Ordering::Release);
     }
@@ -806,6 +830,40 @@ fn push_analysis_blocks(
     }
 }
 
+/// Convert a Symphonia track timestamp (`SeekedTo::actual_ts`) into a PCM frame cursor.
+fn ts_to_frame(actual_ts: u64, time_base: Option<TimeBase>, sample_rate: u32) -> usize {
+    match time_base {
+        Some(tb) => {
+            let t = tb.calc_time(actual_ts);
+            let secs = t.seconds as f64 + t.frac;
+            (secs * f64::from(sample_rate.max(1))).round().max(0.0) as usize
+        }
+        None => actual_ts as usize,
+    }
+}
+
+/// Emit one silent analysis block while paused so analyzer loudness and FFT bands decay to zero
+/// instead of freezing at the last active level.
+fn push_paused_silence(
+    cursor: usize,
+    sample_rate: u32,
+    ctl: &PlaybackControl,
+    tx: &SyncSender<AudioBlock>,
+) {
+    let transport = ctl.asd.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|info| {
+            let time_s = cursor as f64 / f64::from(sample_rate.max(1));
+            info.transport_at(time_s, cursor as u64, false)
+        })
+    });
+    let _ = tx.try_send(AudioBlock {
+        sample_rate,
+        channels: 2,
+        samples: vec![0.0; ANALYSIS_BLOCK * 2],
+        transport,
+    });
+}
+
 /// Playback worker for compact in-memory stereo `i16` tracks.
 fn playback_loop_memory(
     frames: Arc<Vec<[i16; 2]>>,
@@ -846,20 +904,8 @@ fn playback_loop_memory(
                 if let Some(w) = wave.as_mut() {
                     w.reset();
                 }
-                if let Ok(guard) = ctl.asd.lock()
-                    && let Some(info) = guard.as_ref()
-                {
-                    let time_s = cursor as f64 / f64::from(sample_rate);
-                    if let Some(transport) = info.transport_at(time_s, cursor as u64, false) {
-                        let _ = tx.try_send(AudioBlock {
-                            sample_rate,
-                            channels: 2,
-                            samples: vec![0.0; ANALYSIS_BLOCK * 2],
-                            transport: Some(transport),
-                        });
-                    }
-                }
             }
+            push_paused_silence(cursor, sample_rate, &ctl, &tx);
             std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
@@ -955,22 +1001,23 @@ fn playback_loop_streaming(
     while !ctl.stop.load(Ordering::Acquire) {
         let seek = ctl.seek_target.swap(u64::MAX, Ordering::AcqRel);
         if seek != u64::MAX {
-            let target_frame = (seek as usize).min(total_frames.saturating_sub(1));
+            let target_frame = if total_frames > 0 {
+                (seek as usize).min(total_frames.saturating_sub(1))
+            } else {
+                seek as usize
+            };
             let target_s = target_frame as f64 / f64::from(sample_rate.max(1));
             let time = Time::new(target_s.floor() as u64, target_s.fract());
-            if format
-                .seek(
-                    SeekMode::Coarse,
-                    SeekTo::Time {
-                        time,
-                        track_id: Some(track_id),
-                    },
-                )
-                .is_ok()
-            {
+            if let Ok(seeked) = format.seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(track_id),
+                },
+            ) {
                 decoder.reset();
                 pending.clear();
-                cursor = target_frame;
+                cursor = ts_to_frame(seeked.actual_ts, params.time_base, sample_rate);
                 eof = false;
                 ctl.frame_pos.store(cursor, Ordering::Relaxed);
                 #[cfg(windows)]
@@ -988,20 +1035,8 @@ fn playback_loop_streaming(
                 if let Some(w) = wave.as_mut() {
                     w.reset();
                 }
-                if let Ok(guard) = ctl.asd.lock()
-                    && let Some(info) = guard.as_ref()
-                {
-                    let time_s = cursor as f64 / f64::from(sample_rate.max(1));
-                    if let Some(transport) = info.transport_at(time_s, cursor as u64, false) {
-                        let _ = tx.try_send(AudioBlock {
-                            sample_rate,
-                            channels: 2,
-                            samples: vec![0.0; ANALYSIS_BLOCK * 2],
-                            transport: Some(transport),
-                        });
-                    }
-                }
             }
+            push_paused_silence(cursor, sample_rate, &ctl, &tx);
             std::thread::sleep(Duration::from_millis(50));
             next_wall = Instant::now();
             continue;
@@ -1474,5 +1509,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         let _ = deck.poll();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_stream_file_streams_large_files_even_without_frame_count_header() {
+        // Large MP3 without Xing/VBRI length header (`total_frames == 0`) must still stream.
+        assert!(should_stream_file(STREAMING_THRESHOLD_BYTES + 1, 0, 44_100));
+        assert!(should_stream_file(STREAMING_THRESHOLD_BYTES + 1, 0, 0));
+
+        // Small file with unknown duration stays in memory.
+        assert!(!should_stream_file(4 * 1024 * 1024, 0, 44_100));
+        assert!(!should_stream_file(STREAMING_THRESHOLD_BYTES, 0, 44_100));
+
+        // Short compressed file whose decoded duration exceeds 10 minutes streams.
+        let frames_11_min = 44_100u64 * 660;
+        assert!(should_stream_file(8 * 1024 * 1024, frames_11_min, 44_100));
+
+        // Normal 4-minute track stays in memory.
+        let frames_4_min = 44_100u64 * 240;
+        assert!(!should_stream_file(10 * 1024 * 1024, frames_4_min, 44_100));
+    }
+
+    #[test]
+    fn ts_to_frame_converts_container_timebase_accurately() {
+        // 1/44100 timebase matches sample frames 1:1.
+        assert_eq!(
+            ts_to_frame(88_200, Some(TimeBase::new(1, 44_100)), 44_100),
+            88_200
+        );
+        // Non-sample container timebase (e.g. 1/1000 ms ticks) converts to target sample_rate.
+        assert_eq!(
+            ts_to_frame(2_500, Some(TimeBase::new(1, 1_000)), 48_000),
+            120_000
+        );
+        // Missing timebase falls back directly to sample timestamp.
+        assert_eq!(ts_to_frame(12_345, None, 44_100), 12_345);
     }
 }

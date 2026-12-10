@@ -20,7 +20,9 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::core::{default_project, window_title};
-use crate::editor::model::{ClipSource, Command as EditorCommand, EditorError, EditorOutcome};
+use crate::editor::model::{
+    ClipSource, Command as EditorCommand, EditorError, EditorOutcome, NoteSeverity,
+};
 use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
@@ -28,7 +30,9 @@ use crate::monitor::{
     control_plan_standalone, recall, remember, setup_key, stage_window_for_mode, usable,
 };
 use crate::preview::{PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT};
-use crate::settings::{AppSettings, GpuChoice, PowerBudget, is_integrated_gpu_name};
+use crate::settings::{
+    AppSettings, GpuChoice, PowerBudget, PowerProfile, is_integrated_gpu_name,
+};
 use crate::song::is_supported_audio;
 use crate::win::WindowHandle;
 
@@ -39,6 +43,7 @@ use scene::Scene;
 
 const MONITOR_CHECK: Duration = Duration::from_secs(2);
 const POWER_CHECK: Duration = Duration::from_secs(10);
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
 /// The window thread's state.
 struct Shell {
@@ -90,6 +95,12 @@ struct Shell {
     integrated_gpu: bool,
     last_power_check: Instant,
     power_budget: PowerBudget,
+    /// True once initial startup power-budget sync has completed (gates Auto switch toast).
+    power_synced: bool,
+    /// Latest mix revision acknowledged from `UserEvent::SyncMix` (sent as `base_rev` on UI mix edits).
+    mix_rev: u64,
+    /// Trailing-edge debounce timestamp for persisting `settings.txt` after UI slider/toggle changes.
+    settings_dirty_at: Option<Instant>,
 }
 
 impl Shell {
@@ -125,6 +136,7 @@ impl Shell {
             on_battery,
             battery_percent: ps.percent,
             active_power_label: power_budget.active_label,
+            cli_fps: fps,
             autosave_available,
             ..EditorUi::default()
         };
@@ -180,6 +192,9 @@ impl Shell {
             integrated_gpu: false,
             last_power_check: Instant::now(),
             power_budget,
+            power_synced: false,
+            mix_rev: 0,
+            settings_dirty_at: None,
         }
     }
 
@@ -485,7 +500,10 @@ impl Shell {
             }
         }
         if mix_shifted {
-            self.send(Command::SetLayerMix(self.editor_ui.layer_mix));
+            self.send(Command::SetLayerMix {
+                base_rev: self.mix_rev,
+                mix: self.editor_ui.layer_mix,
+            });
         }
         if let Some(clip_id) = pick_media_clip {
             self.editor_ui.actions.push(UiAction::PickVideoFile(clip_id));
@@ -522,8 +540,14 @@ impl Shell {
                     self.pending_output_mode = Some(next);
                     changed_output = true;
                 }
-                UiAction::SetMasterMix(mix) => self.send(Command::SetMasterMix(mix)),
-                UiAction::SetLayerMix(mix) => self.send(Command::SetLayerMix(mix)),
+                UiAction::SetMasterMix(mix) => self.send(Command::SetMasterMix {
+                    base_rev: self.mix_rev,
+                    mix,
+                }),
+                UiAction::SetLayerMix(mix) => self.send(Command::SetLayerMix {
+                    base_rev: self.mix_rev,
+                    mix,
+                }),
                 UiAction::TapTempo => self.send(Command::TapTempo),
                 UiAction::SetManualBpm(bpm) => self.send(Command::SetManualBpm(bpm)),
                 UiAction::ArmMidiLearn(target) => self.send(Command::ArmMidiLearn(target)),
@@ -538,18 +562,26 @@ impl Shell {
                 }
                 UiAction::SongSetVolume(vol) => {
                     self.editor_ui.settings.song_volume = vol.clamp(0.0, 1.0);
-                    self.editor_ui.settings.save();
+                    self.settings_dirty_at = Some(Instant::now());
                     self.send(Command::SongSetVolume(vol));
                 }
                 UiAction::NudgeBpmFactor(factor) => self.send(Command::NudgeBpmFactor(factor)),
                 UiAction::ScrubArrangement(ppq) => self.send(Command::ScrubArrangement(ppq)),
                 UiAction::UpdateSettings(next) => {
-                    next.save();
+                    let power_or_gpu_changed =
+                        self.editor_ui.settings.power_profile != next.power_profile
+                            || self.editor_ui.settings.gpu_choice != next.gpu_choice;
                     self.editor_ui.master.mosh_disabled = next.mosh_disabled;
                     self.editor_ui.settings = next.clone();
-                    self.send(Command::SetMasterMix(self.editor_ui.master));
+                    self.settings_dirty_at = Some(Instant::now());
+                    self.send(Command::SetMasterMix {
+                        base_rev: self.mix_rev,
+                        mix: self.editor_ui.master,
+                    });
                     self.send(Command::UpdateSettings(next));
-                    self.sync_power_budget();
+                    if power_or_gpu_changed {
+                        self.sync_power_budget(false);
+                    }
                 }
                 UiAction::RefreshDevices => {
                     self.editor_ui.render_devices = mosh_capture::list_render_devices();
@@ -576,8 +608,10 @@ impl Shell {
                         ));
                     }
                     Err(err) => {
-                        self.model
-                            .note(format!("could not install Ableton Tap VST3: {err}"));
+                        self.model.note_with(
+                            NoteSeverity::Error,
+                            format!("could not install Ableton Tap VST3: {err}"),
+                        );
                     }
                 },
                 UiAction::RecoverAutosave => {
@@ -760,16 +794,28 @@ impl Shell {
         }
     }
 
-    fn sync_power_budget(&mut self) {
+    fn flush_settings_if_due(&mut self, now: Instant, force: bool) {
+        let Some(dirty_at) = self.settings_dirty_at else {
+            return;
+        };
+        if force || now.saturating_duration_since(dirty_at) >= SETTINGS_SAVE_DEBOUNCE {
+            self.settings_dirty_at = None;
+            self.editor_ui.settings.save();
+        }
+    }
+
+    fn sync_power_budget(&mut self, notify_auto_switch: bool) {
         let ps = crate::win::power_status();
         let on_battery = ps.on_battery || ps.battery_saver;
         self.on_battery = on_battery;
         self.battery_percent = ps.percent;
+        let prev_label = self.power_budget.active_label;
         let next = self.editor_ui.settings.power_profile.resolve(
             on_battery,
             self.integrated_gpu,
             self.fps,
         );
+        let label_changed = prev_label != next.active_label;
         let ui_dirty = self.editor_ui.on_battery != on_battery
             || self.editor_ui.battery_percent != ps.percent
             || self.editor_ui.active_power_label != next.active_label;
@@ -783,7 +829,26 @@ impl Shell {
             }
             self.send(Command::SetPowerBudget(next));
         }
-        if ui_dirty && let Some(editor) = self.editor.as_mut() {
+        if notify_auto_switch
+            && self.power_synced
+            && self.editor_ui.settings.power_profile == PowerProfile::Auto
+            && label_changed
+        {
+            let fps_label = if next.stage_fps == 0 {
+                "uncapped".to_string()
+            } else {
+                format!("{} fps", next.stage_fps)
+            };
+            self.model.note_with(
+                NoteSeverity::Warn,
+                format!(
+                    "Power auto-switched to {} ({}, {:.2}x scale)",
+                    next.active_label, fps_label, next.max_layer_scale
+                ),
+            );
+        }
+        self.power_synced = true;
+        if (ui_dirty || label_changed) && let Some(editor) = self.editor.as_mut() {
             editor.request_paint(Instant::now());
         }
     }
@@ -1035,8 +1100,10 @@ impl Shell {
             "wgsl" => {
                 let clean = crate::shaders_watch::sanitize_name(&stem);
                 if clean.is_empty() {
-                    self.model
-                        .note(format!("invalid WGSL shader filename: {}", path.display()));
+                    self.model.note_with(
+                        NoteSeverity::Warn,
+                        format!("invalid WGSL shader filename: {}", path.display()),
+                    );
                     if let Some(editor) = self.editor.as_mut() {
                         editor.request_paint(Instant::now());
                     }
@@ -1064,9 +1131,12 @@ impl Shell {
                 self.run_editor_commands(vec![EditorCommand::OpenProject { path: path_str }]);
             }
             _ => {
-                self.model.note(format!(
-                    "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · asd · mp4/mov/png/jpg/webp · wgsl · ron)"
-                ));
+                self.model.note_with(
+                    NoteSeverity::Warn,
+                    format!(
+                        "unsupported drop file type: .{ext} (use mp3/wav/flac/ogg/m4a/aac · asd · mp4/mov/png/jpg/webp · wgsl · ron)"
+                    ),
+                );
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
@@ -1089,8 +1159,10 @@ impl Shell {
                 });
             }
             Err(err) => {
-                self.model
-                    .note(format!("could not read {}: {err}", path.display()));
+                self.model.note_with(
+                    NoteSeverity::Error,
+                    format!("could not read {}: {err}", path.display()),
+                );
             }
         }
         if let Some(editor) = self.editor.as_mut() {
@@ -1103,6 +1175,7 @@ impl Shell {
     }
 
     fn shutdown(&mut self) {
+        self.flush_settings_if_due(Instant::now(), true);
         self.save_layout();
         self.send(Command::Quit);
         if let Some(mut render) = self.render.take()
@@ -1349,7 +1422,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             editor.set_max_hz(self.power_budget.ui_max_hz);
         }
         self.start_render();
-        self.sync_power_budget();
+        self.sync_power_budget(false);
         for sp in &self.custom_shader_paths {
             let p = PathBuf::from(sp);
             if p.is_file() {
@@ -1492,16 +1565,19 @@ impl ApplicationHandler<UserEvent> for Shell {
                 } else {
                     Duration::from_millis(self.power_budget.status_interval_ms)
                 };
-                let due = self
-                    .last_status_paint
-                    .is_none_or(|at| at.elapsed() >= min_interval);
+                let now = Instant::now();
+                let due_at = self.last_status_paint.map(|at| at + min_interval);
+                let due = due_at.is_none_or(|at| now >= at);
                 if changed
                     && visible
-                    && due
                     && let Some(editor) = self.editor.as_mut()
                 {
-                    editor.request_paint(Instant::now());
-                    self.last_status_paint = Some(Instant::now());
+                    if due {
+                        editor.request_paint(now);
+                        self.last_status_paint = Some(now);
+                    } else if let Some(at) = due_at {
+                        editor.request_paint_at(at);
+                    }
                 }
             }
             UserEvent::Preview(picture) => {
@@ -1525,21 +1601,29 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Note(text) => self.log(text),
-            UserEvent::StatusNote(text) => {
-                self.model.note(text);
+            UserEvent::StatusNote(severity, text) => {
+                self.model.note_with(severity, text);
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
             }
             UserEvent::MidiLearned(binding) => {
+                // Keep `midi_learn_mode` active so binding multiple controls in a row works smoothly.
                 self.editor_ui.midi_armed = None;
                 self.run_editor_commands(vec![EditorCommand::SetMidiBinding(binding)]);
             }
-            UserEvent::SyncMix(master, layer_mix) => {
-                self.editor_ui.master = master;
-                self.editor_ui.layer_mix = layer_mix;
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.request_paint(Instant::now());
+            UserEvent::SyncMix {
+                rev,
+                master,
+                layer_mix,
+            } => {
+                if rev >= self.mix_rev {
+                    self.mix_rev = rev;
+                    self.editor_ui.master = master;
+                    self.editor_ui.layer_mix = layer_mix;
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.request_paint(Instant::now());
+                    }
                 }
             }
             UserEvent::SyncDefaultTransitionBeats(beats) => {
@@ -1591,13 +1675,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                 gpu_name,
                 connected_midi,
             } => {
+                let was_empty_gpu = self.editor_ui.gpu_name.is_empty();
                 let gpu_changed = self.editor_ui.gpu_name != gpu_name;
                 let changed = gpu_changed || self.editor_ui.connected_midi != connected_midi;
                 self.editor_ui.gpu_name = gpu_name.clone();
                 self.editor_ui.connected_midi = connected_midi;
                 if gpu_changed {
                     self.integrated_gpu = is_integrated_gpu_name(&gpu_name);
-                    self.sync_power_budget();
+                    self.sync_power_budget(!was_empty_gpu);
                 }
                 if changed
                     && let Some(editor) = self.editor.as_mut()
@@ -1606,7 +1691,12 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::CustomShaderLoaded { name, ok, message } => {
-                self.model.note(message);
+                let severity = if ok {
+                    NoteSeverity::Info
+                } else {
+                    NoteSeverity::Error
+                };
+                self.model.note_with(severity, message);
                 if ok && !name.is_empty() && !self.editor_ui.custom_shaders.contains(&name) {
                     self.editor_ui.custom_shaders.push(name);
                 }
@@ -1695,6 +1785,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         }
         let now = Instant::now();
+        self.flush_settings_if_due(now, false);
         if let Some(mode) = self.pending_output_mode.take() {
             self.output_mode = mode;
             self.sync_stage_window(event_loop);
@@ -1707,7 +1798,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.save_layout();
             if now.saturating_duration_since(self.last_power_check) >= POWER_CHECK {
                 self.last_power_check = now;
-                self.sync_power_budget();
+                self.sync_power_budget(true);
             }
             // Crash-recovery autosave every 30s whenever the project has unsaved edits.
             if self.model.modified() && self.last_autosave.elapsed() >= Duration::from_secs(30) {
@@ -1737,6 +1828,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.sync_stage_window(event_loop);
         }
         let mut next = self.next_monitor_check.unwrap_or(now + MONITOR_CHECK);
+        if let Some(dirty_at) = self.settings_dirty_at {
+            next = next.min(dirty_at + SETTINGS_SAVE_DEBOUNCE);
+        }
         if let Some(editor) = self.editor.as_ref()
             && let Some(at) = editor.next_paint_at()
         {
