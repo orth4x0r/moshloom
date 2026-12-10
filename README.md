@@ -1,8 +1,223 @@
 # Moshloom / ilanaVisual
 
-> **Deprecation notice (web app):** The browser WebGPU/wasm web app (`index.html`, `index.src.html`, `gpu.js`, `engine.c`) is **deprecated** and kept frozen as a read-only legacy reference implementation and test baseline.
+> **Active application: [ilanaVisual](#ilanavisual-rust--vulkan)** (`native/`, by Ilana Audio) — a native Windows Rust + Vulkan live visual instrument built to follow Ableton Live or external MIDI/audio sources automatically: 38 visualizers (16 Classic, 22 native Style scenes across 8 packs) plus Fluid, Particles, Camera, Text/Sigil, HAP/Video/Image overlays, Adjustment & Mask layers, web-faithful P-frame datamosh (with freeze/bloom), 15 single-pass GPU effects, 2D clip transforms & beat-reactive motion, built-in Song Player with Ableton `.asd` warp grids, VST3 Tap + Control plugins, external MIDI Clock (`0xF8`) + MIDI Learn, H.264/AAC MP4 recording, Spout2/SHM virtual output, Battery/iGPU power profiles, and sub-6 ms 1080p GPU frames.
 >
-> **Active application: [ilanaVisual](#ilanavisual-rust-vulkan)** (`native/`, by Ilana Audio) — a native Rust + Vulkan live visual instrument for playing next to Ableton Live, with VST3 Tap + Control plugins, real-time audio analysis, web-faithful P-frame datamosh (including freeze/bloom), 38 visualizers (16 Classic, 22 native Style scenes across 8 packs, plus Fluid, Particles, Camera, Text, and HAP/Video overlay layers), and sub-6 ms 1080p GPU frames on integrated graphics.
+> **Legacy web app (deprecated):** The root browser WebGPU/WASM web app (`index.html`, `index.src.html`, `gpu.js`, `engine.c`) is **deprecated** and kept frozen as a read-only reference implementation and test baseline — see [Legacy Web App (Deprecated Reference)](#legacy-web-app-deprecated-reference) below.
+
+## ilanaVisual (Rust + Vulkan)
+
+A native Windows rebuild for live shows: the performer presses play on backing tracks in Ableton
+Live and sings; nothing is touched during the set, so the visuals follow Live by themselves.
+Design: `docs/superpowers/specs/2026-11-17-native-port-design.md`. Plan, with every task's
+interfaces and tests: `docs/superpowers/plans/2026-11-17-native-port.md`.
+
+    Ableton master ------------> [ilanaVisual Tap VST3] ----shared memory---> ilanaVisual.exe
+    Ableton MIDI track --------> [ilanaVisual Control VST3] -shared memory--> ilanaVisual.exe
+    Song Player (.asd warp) -----------------------------------------------> ilanaVisual.exe
+    MIDI Clock (0xF8) / APC mini / Learn ----MIDI--------------------------> ilanaVisual.exe
+    (fallback) WASAPI loopback / Line-In / Mic ----------------------------> ilanaVisual.exe
+
+    ilanaVisual.exe: input -> analysis (beat grid, intensity 1-4, build/drop/breakdown)
+              -> show (Arrangement / Session / Autopilot) -> visuals (Vulkan)
+              -> Output Monitor (Off) / Stage (Windowed | Fullscreen) / MP4 (H.264+AAC) / Spout2 + SHM
+
+- **Show & live performance:** Three play modes — **Arrangement** (beat timeline following Live's
+  playhead with meter changes and markers), **Session** (layer x scene clip grid with quantized
+  launch and follow actions), and **Autopilot** (energy-tiered scene matching, 6-scene anti-repeat
+  history, `BUILD_START` tension ramps into drops, intent-based transitions, and dynamic
+  secondary-layer `accent_gain` swells); Resolume-style A/B crossfader, per-layer Bypass/Solo,
+  Master Opacity, Blackout (`Shift+B`), Hold (`Shift+H`), global default transitions + per-clip
+  overrides, and live in-place clip/layer edits without retriggering.
+- **Visuals, layers & FX:** 38 scenes (**12 Classic** + **4 Legacy** folded + **22 native Style
+  scenes** across 8 packs: *Sigil*, *Smear*, *Chrome*, *Glass*, *Aura*, *Fold*, *Hyper*, *Wave*),
+  plus **Fluid**, **Particles**, **Camera**, **Text/Sigil**, **HAP / Video / WIC Image overlays**
+  (Speed, Zoom, Fit, Luma Key, Mirror, Ping-Pong, Rotate, Bright), **Adjustment** & **Mask** layers,
+  and hot-reloading custom `.wgsl` shaders (`250 ms` watcher). Six blend modes (`Normal`, `Add`,
+  `Screen`, `Multiply`, `LumaKey`, `Replace`), universal 2D `ClipTransform` with an interactive
+  Stage Preview gizmo, beat-reactive `TransformReact` (`Unipolar`, `Bipolar`, `Wiggle`),
+  per-parameter audio modulation (`Low`, `Mid`, `High`, `Loudness`, `Brightness`, `Onset`, `Beat`),
+  web-faithful P-frame datamosh (with freeze/bloom and global toggle), and 15 single-pass GPU
+  effects (`Fold`, `Mirror`, `Streak`, `Crush`, `Zoom`, `Spin`, `Echo`, `Negative`, `Mosh`,
+  `RgbSplit`, `Bloom`, `HueGrade`, `Strobe`, `Vhs`, `Ripple`) behind a non-bypassable 400 ms
+  flash limiter.
+- **Audio, sync & MIDI:** **ilanaVisual Tap** & **ilanaVisual Control** VST3 plugins (with
+  one-click VST3 installer in Settings); built-in **Song Player** (`.mp3`, `.wav`, `.flac`, `.ogg`,
+  `.m4a`, `.aac`, Up-Next queue, 96-bin waveform scrub, low-RAM streaming) with live Ableton
+  `.asd` warp-grid hot-attach; WASAPI loopback, Line-In, or Mic capture with off-thread COM-safe
+  device enumeration; Tap Tempo (`T`) & manual BPM override; APC mini mk1/mk2 LEDs, hot-plug
+  generic MIDI, live **MIDI Learn** (`Ctrl+M`), and external 24-PPQN **MIDI Clock** (`0xF8` /
+  Start / Continue / Stop / SPP) sync.
+- **Control UI, output & power:** OpenGL/egui control window (`Tab` switches Arrangement/Session;
+  Perform/Edit workspace toggle; Menu Bar; resizable persisted panels; UI Scale `100-145%`; Reduced
+  Motion; full clip presets; 30 s autosave + crash recovery; undo/redo; drag-and-drop import; `?`
+  shortcuts; design notes and pictures in `docs/ui/README.md`). Starts in `Output: Off` (internal
+  preview only) with explicit top-bar routing to Windowed (`1280x720`) or Fullscreen stage per
+  display (`F11` / `Alt+Enter`, `Esc` back), live **H.264 + 192 kbps AAC MP4** recording, and
+  **Spout2** D3D11 + named shared-memory (`Local\ilanaVisual_Output`) broadcast. **`PowerProfile`**
+  (`Auto` / `Battery` / `Balanced` / `Performance`) adapts stage/preview FPS, layer scale, UI refresh
+  cap, and status cadence to Windows battery status and integrated GPUs, slows silent stopped
+  transport to 12 FPS idle, and releases redundant WASAPI loopback 2 s after stable Tap audio.
+- **Budgets** (integrated AMD Radeon, on battery): plugin < 20 us per 256-sample block with no
+  allocations; app < 2 ms CPU and < 6 ms GPU per frame at 1080p60 with 3 layers + overlay.
+
+### Workspace
+
+| crate | what |
+| --- | --- |
+| `mosh-core` | the shared contract: transport, shared-memory layout, analysis output, show model, 2D `ClipTransform` / `TransformReact`, `BlendMode::Replace`, 15 `EffectKind` variants, control events |
+| `mosh-ipc` | shared-memory rings, per-slot seqlock |
+| `mosh-tap` | the VST3 plugins **ilanaVisual Tap** (master, pass-through) and **ilanaVisual Control** (MIDI), vendor Ilana Audio, one bundle `ilanaVisual.vst3` |
+| `mosh-capture` | WASAPI loopback, Line-In, and Mic capture + off-thread COM-safe device enumeration |
+| `mosh-analysis` | causal features, beat grid, intensity model, tempo tracker, `mosh-analyze` CLI |
+| `mosh-show` | Session, Arrangement, energy-tiered Autopilot (anti-repeat history, `BUILD_START` tension ramp, intent-based transitions, secondary-layer `accent_gain` swell), follow actions, seeded procedural looks, RON projects |
+| `mosh-als` | Ableton `.asd` warp-grid parsing and companion audio transport interpolation |
+| `mosh-midi` | APC mini mk1/mk2 LEDs, hot-plug MIDI, live MIDI Learn, Control-plugin notes, external 24-PPQN MIDI Clock (`0xF8` / Start / Continue / Stop / SPP) sync |
+| `mosh-video` | Media Foundation overlay video decoding + HAP/HAP Alpha/HAP Q `.mov` BCn demuxing |
+| `mosh-shaders` | 34 extracted web WGSL modules + native WGSL modules (`47` `.wgsl` files) compiled to SPIR-V; the layer uniform layout |
+| `mosh-render` | Vulkan core (`ash`): GPU adapter preference, shared `VkPipelineCache`, targets, pipelines, compositor (6 blend modes + 2D transforms), swapchain, async readback, flash limiter |
+| `mosh-visuals` | one layer = scene / fluid / particles / camera / text / overlay -> datamosh (freeze/bloom) -> 15 effects (one pass) -> transition; Adjustment & Mask stack; 22 Style scenes across 8 packs |
+| `mosh-app` | the app, `ilanaVisual.exe` (UI in `docs/ui/README.md`): OpenGL/egui control window (monitor-rate paced `30..=240 Hz`, painted on change; Arrangement/Session, Perform/Edit, Browser/Detail/Output Monitor, live in-place edits, `PowerProfile` `Auto`/`Battery`/`Balanced`/`Performance`, `MIDI` clock sync indicator, Song Player, MP4+AAC recorder, Spout2/SHM output); starts in `Output: Off` with explicit Windowed/Fullscreen display routing; `mosh-feed` streams audio into shared memory as the Tap plugin would |
+
+### Build, test, and run
+
+```
+cd native
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release -p mosh-app
+cargo run --manifest-path crates/mosh-tap/xtask/Cargo.toml -- bundle mosh-tap --release
+#   -> native/target/bundled/ilanaVisual.vst3; install via Settings -> Install Ableton Tap VST3 Plugin
+#      or copy into C:\Program Files\Common Files\VST3 (Live lists ilanaVisual Tap and ilanaVisual Control
+#      under Ilana Audio)
+```
+
+Run it: `target/release/ilanaVisual.exe [project.ron | track.<audio> | track.asd] [--fps 60] [--gpu auto|discrete|integrated]`
+(no argument: default Autopilot show over 16 scenes; starts in `Output: Off` internal monitor mode — choose
+Windowed or a Display in the top-bar `Output` menu or press `F11` / `Alt+Enter`). `--fps` caps the stage's
+frame rate (`0` = uncapped within Performance tier, default `60`): the stage presents in FIFO, so without a
+cap a 120 Hz panel draws 120 frames a second, twice the rate the budget is written for. `--gpu` selects
+the Vulkan adapter preference (`auto`, `discrete`, `integrated`). The wait uses a high-resolution waitable
+timer, not `Sleep` (Windows quantises that to the 15.6 ms system tick: 12 waits of 10 ms take 123.3 ms with
+the timer, 31 ms each without). Without Ableton, `target/release/mosh-feed.exe "<track>.wav" [--bpm 93] [--start-s 30]`
+plays a track into shared memory with a beat-accurate transport, silently, so the app runs in plugin mode.
+
+Needs Rust 1.99 (MSVC; `native/rust-toolchain.toml`) and, for GPU tests with validation, the
+Vulkan SDK (1.4.363.0 on the reference machine). `cargo test --workspace` is the native gate;
+`npm test` (`node scripts/gate.mjs --run`) stays the legacy web gate.
+
+The whole frame can be measured without a window:
+`cargo run --release -p mosh-visuals --bin mosh-budget` builds the stress project's layer stack and
+the compositor exactly as the app does, drives 300 synthetic frames at 1920x1080 (and then at
+2560x1600) and prints per-pass GPU milliseconds, the total's median and p95, render-thread CPU per
+frame, and the GPU memory the stack holds. No window is opened, so it is not the on-battery
+number — it is the same work minus presentation.
+
+### Measured so far
+
+| what | number |
+| --- | --- |
+| **native + web gate (`8eb0661`)** (`cargo clippy`, `cargo test --workspace`, `mosh-app` release, `node scripts/gate.mjs --run`) | `clippy`: 0 warnings/errors; `cargo test --workspace`: **701 passed, 0 failed, 8 ignored** (80 suites); release `ilanaVisual.exe` built; web gate: **13/13 goldens, 0 differing px, CPU 13.68 ms/frame, 0 page/validation errors, 0 skips** |
+| **Ableton -> app** (Live 12, Tap on the master, by the performer) | works: the app switches to plugin mode and follows the set |
+| control window frame (Fable's UI, release, 1280x800, browser + detail open) | 1.0-1.4 ms best of 5 (1.6-3.2 ms on a busy machine), only on change; idle: no repaint |
+| **first windowed run of Fable's UI** (stress project, one screen) | works: both views, browser, detail panel, stage beside the controls; to fix (sent back): control window taller than the screen, opacity controls cut off with 4 layers, a 176 ms render-thread hitch at start (all thumbnails at once), preview readback 5-7 ms per capture |
+| **second windowed run of Fable's UI** (#57, stress project, mosh-feed at 163 BPM, laptop panel) | windows inside the work area (controls 1485x1516, stage 1075x655 beside them); layer headers fit with opacity bars; renderer built once (2339 ms, logged, not counted as a frame); preview readback 0.026 ms of render-thread time instead of 11.4 ms (async, 160 px at 10 fps); thumbnails one per frame at +0.05-0.06 ms; 451 MB working set. Still to fix (sent back): the 4th layer column needs a sideways scroll at this width, the detail panel's effects column is cut off, and the first second still logs render thread 6.97 ms / GPU 7.57 ms |
+| **third windowed run of Fable's UI** (#59, same setup) | all four layer columns in view at 1485x1516 (119.75-point columns); the detail panel pages between Parameters and Effects below 1052 points; browser groups fold (Legacy folded by default); the first 120 frames after a renderer build are one `warm-up:` line (render thread mean 1.69 ms, GPU mean 8.69 ms) instead of budget lines |
+| **windowed run of the web-faithful datamosh** (stress project, Mosh 0.8/0.6 on two clips, mosh-feed at 163 BPM, stage 1075x655) | the stage shows block-structured smear (8x8 blocks carried along the motion, colour residuals painted onto the old picture) where the old pass showed a soft crossfade trail; warm-up GPU mean 7.27 ms, then one budget line at 6.25 ms (the known stress-project gap, not worse than before) |
+| default show and new scene clips datamosh (as the web's Auto Arrange and `newBlock`) | every default clip carries Mosh 0.35 (kaleido) .. 0.95 (swarm), 26 of 32 enter on a Datamosh (1-4 beats, the rest Cut); a scene dragged in from the browser starts at Mosh 0.6 + Datamosh 2 beats (fluid 0.5); overlay, camera and text start clean. Autopilot driven for three bars puts the Mosh slot and a Datamosh transition on the layer. Reviewed by GLM-5.3 Flash; zeroing the amounts or cutting every entry fails 3 tests each |
+| **windowed run of the default show** (no project, Autopilot, mosh-feed at 163 BPM, 22 s in) | the stage is wall-to-wall block mosh: 8x8 blocks carried and recoloured by the residual, the underlying scenes no longer readable; warm-up GPU mean 2.60 ms, no budget line. Heavy by design of the web's leak (0.004 a frame above m 0.67); whether the default amounts should be lower is a taste call left to the human |
+| text layer #61 (continuous field, GPOS kerning, wrap) | one distance field per line from cached glyph tiles (no cell clipping); Unbounded / Grenze Gotisch / Space Grotesk; GPOS PairPos kerning (Space Grotesk AV -0.055 em, To -0.103, Ty -0.079); word wrap with a 7-line / 600-char cap, char-safe on multibyte text; typing 18..59 chars worst 1.0 ms (isolated), first use of a 20-char text 8-21 ms, repeat 0.0004 ms, GPU pass 0.14 ms at 960x540. Reviewed by DeepSeek then GLM-5.3 (kerning mutation-verified) |
+| **windowed orientation run** (text over a test video: red top band, blue bottom band, yellow mark upper-left) | the word reads upright on the stage; the **overlay video is upside down** (blue on top, mark in the lower third), left-right correct. Cause: overlay, HAP and camera shaders assume two flips on the way to the screen, there is one (the compositor). |
+| overlay, HAP and camera upright (O-orient, merged 61fb446) | the three shaders no longer flip v; `tests/orientation.rs` composites LayerTarget -> Compositor -> OutputImage for overlay BGRA, HAP1, camera and text (red top band at output row 0, blue at the bottom, marker upper-left), and fails on the old shaders (GLM-5.3 Flash reproduced). Windowed rerun: the test video plays upright (red top, mark upper-left) and the webcam is upright |
+| scene & clip-thumbnail orientation (merged 23f03c7) | `wrap_stage_y` flips `@builtin(position).y` in place (preserving line numbers) for web, style, and custom scene shaders (skipping lookup tables), and `ReadbackSource.flip_y` flips target readback so clip thumbnails match the stage; `tests/orientation.rs` 7/7 pass (overlay, HAP, camera, text, scan, spectrum, custom scene, clip thumbnail), 0 validation messages |
+| sigil text look (L-text-3 `3ab85d6`, L-text-4 `9b822e4`) | uppercase Grenze Gotisch, whip thorns 0.24-0.60 of a line's height with needle tips, S-curves and barbs (up to 20, kept clear of other words, spaces, and flanking marks), a mirrored bramble mark either side, seeded by the text; GPOS kerning sums across lookups; path-length reach bound instead of chord length; single words up to 18 advances stay on one line ("ilanaVisual" no longer hard-breaks); uniform reflection test pins every member offset; mirrored-mark GPU draw test passes. Sigil pass 0.96 ms vs clean 0.68 ms at 1080p |
+| Vulkan enumeration retry & uniform cap (N-render-incomplete `f33d04d`) | retries `VK_INCOMPLETE` across 6 Vulkan enumeration calls (instance/device extensions, devices, queues, surface formats, present modes, swapchain images) and raises `MAX_UNIFORM_BYTES` from 1024 to 4096 |
+| **app wiring** (#60: camera, text, HAP, Adjustment/Mask, stem taps; windowed, stage 1075x655, 163 BPM feed) | camera clip shows the live webcam; a Mask layer lights the text only where the sigil halo is bright; an Adjustment (Negative + Mirror) inverts and mirrors the whole stack below it. Steady state over 20 one-second windows (`ILANAVISUAL_BUDGET_LOG=1`): camera + mask + text + adjustment 0.32-0.66 ms render thread, 8.3-10.7 ms GPU (stack waits included) vs the stress project's 0.56-0.95 / 7.4-9.3 ms in the same window. Text draws upside down (fixed in L-text-2); HAP and stem taps not yet run with a real HAP file or Tap instances in Live |
+| **stress project**, `mosh-budget`, offscreen release, **1920x1080 output, 960x540 layers**, 300 frames (`4e1bff5`, `--warmup 120`, AC 100%, sustained boost clock) | **GPU median 3.78 ms, p95 5.20 ms, max 5.81 ms** (steady frames: median 3.72, p95 4.69; 2-beat 4-layer crossfade frames: median 5.05, max 5.81 — all 300 frames under the 6 ms budget; vs 4.93 / 6.40 ms on `080a140` and 7.55 / 9.16 ms before optimization); `mosh feedback` 0.57 ms, `numogram` 0.53 ms, `mosh motion` 0.48 ms, `fx_effects` 0.48 ms, `composite` 0.46 ms, `tr_mix` 0.88 ms/crossfade; render-thread CPU median 1.06 ms; 148.0 MB of targets and textures |
+| **stress project**, same bench at **2560x1600** (the laptop panel, 1280x800 layers, `4e1bff5`, `--warmup 120`) | **GPU median 7.10 ms, p95 10.48 ms** (steady 6.95 / 8.58; crossfade 9.84, max 13.04; vs 9.02 / 11.52 ms on `080a140` and 11.54 / 14.11 ms before optimization); CPU median 1.02 ms; 263.7 MB |
+| **stress project windowed on the laptop panel after V-budget** (2560x1600, 60 fps cap, release, on AC at 100%, display on) | GPU 7.2-8.5 ms per frame (one 11.8 ms sample), render thread 0.34-0.74 ms, process 8.7% of one core, 460-463 MB working set |
+| stress project on the laptop panel, windowed at 120 Hz, before the frame cap and the profile (release, 2.6 Mpx panels, FIFO) | GPU 20-24 ms per frame, render thread 1.0-1.7 ms, process 18% of one core, 593 MB — twice the pixels and twice the frame rate of the budget's case |
+| **first app run**, loopback, nothing playing (release, integrated GPU, laptop screen only) | GPU 0.70-0.75 ms, render thread 0.05-0.11 ms per frame; process about 5.5% of one core; 322 MB |
+| **app + mosh-feed**, "reza pedia" (93 BPM) from 0:30 for 54 s | plugin mode, 93.0 BPM, bars advancing, Autopilot changed scenes; GPU 0.77-1.53 ms, render thread 0.08-0.19 ms; process about 5.6% of one core; 285 MB |
+| `IpcWriter::push_block`, 256 stereo frames | median 200 ns, p99 500 ns, 0 allocations / 10 000 |
+| Tap + Control callback without the shared-memory write (release) | median 400 ns per 256-frame block, 0 allocations / 10 000 |
+| plugin -> shared memory -> app reader | one block + transport + MIDI note round-trip exact (test) |
+| `Analyzer::push`, 256 frames (release) | median 25.4 us, p95 33.1 us, 0 allocations after warm-up |
+| loopback tempo tracker, click tracks 93/120/140 BPM | locked within 8 s to +-0.5 BPM; worst beat 5.1 ms off (18.7 ms through the analyzer) |
+| loopback tempo tracker, tuning tracks (90 s each) | 93.01 (93), 139.98 (140), 136.90 (137), 174.06 (87: locked at double) |
+| `Analyzer::push` with the tracker on (release) | median 15.7 us, p95 23.2 us; max 2.1 ms once per 0.5 s (the tempo search) |
+| Vulkan device | "AMD Radeon(TM) Graphics" picked by default; 0 validation messages in every GPU test |
+| loopback capture | 185-187 blocks/s at 48 kHz, within one block of wall time |
+| overlay decode (160x90 fixture, debug) | 0.18 ms/frame |
+| 16 web scenes at 960x540 (debug, integrated GPU) | all lit at 3 levels x 3 seeds (144/144 draws), 0 validation messages; 0.10-0.32 ms each; Numogram 0.63 ms (was 3.48, pixel-identical) and Swarm 0.24 ms per frame (was 2.04, 0.11/255 worst difference) since V-perf |
+| datamosh refresh (I-frame) | the web's `decide()` rules: first frame, a playback jump, a Cut or Strobe clip entry, Mosh at 0; a Crossfade entry is a plain P-frame and a Datamosh or Melt entry carries the old picture (skip the residual, Mosh forced to 0.9 for the transition); no bar or drop resets. Through `draw_layer`: Datamosh/Melt entry keeps the old picture (new bar 0/255), Cut gives the new one exactly (255/255, 0 off) |
+| datamosh P-frame vs the web (CPU oracle of `WG_ME`/`WG_FB`/`decide()`, `tests/mosh_oracle.rs`, 320x180) | residual + leak (1-m)^5 floored at 0.004, gain 1+2.2m, per-block nearest vectors, coarse above 0.85. GPU/oracle: smear 0.0490/0.0458, inside the moving square 0.4895/0.4776, carry +1/+4/+8 0.2945/0.2903/0.2904 vs 0.2954/0.2916/0.2919, leak floor 75/72 frames to converge, 1-px matcher case 0.0120/0.0135; the oracle catches 7 of 8 deliberate mutations (not per-pixel linear vectors). Before: smear 0.0043, carry 0.0000 at +1, Mosh 1.0 froze |
+| datamosh, one layer (release, integrated GPU) | 0.640 ms at 960x540 (motion 0.068, feedback 0.351, last-source copy 0.221), 1.079 ms at 1280x720; a static picture stays exact (0/255), a moving bar is carried ahead by the gain; a slot rebuild (window resize) forgets the buffer (26.9 -> 0.0/255) |
+| datamosh motion estimate, 4x4 block subsample vs the full 8x8 search (V-budget) | 236 of 240 vectors identical over 6 frames of a moving bar; the pass went 1.56 -> 0.36 ms per layer per frame at 1080p |
+| fluid visualizer, one layer at 1280x720 internal (debug) | 0.80-1.12 ms (17 passes, 8 pressure iterations); 10 000 noisy frames with no NaN |
+| effects lane, all 8 effects in one pass at 960x540 (debug, integrated GPU) | 0.91-1.01 ms; amount 0 is the exact identity (0 of 9216 pixels change) |
+| Strobe at 16 requests/s for 1 s | 3 flash starts (limiter) and 3 luminance jumps (read back) |
+| overlay video, 1080p (debug, integrated GPU) | recorded inside the frame (1 submission per frame): 0.12-0.22 ms CPU per frame (was 1.7-2.6 ms of waiting); 0 new GPU allocations over 600 frames |
+| compositor, 4 layers, 1920x1080 (V-budget) | one pass instead of one per layer: 1.02 -> 0.69 ms, and it writes the swapchain image directly, so the 16F copy of the frame and its blit are gone (1.2 ms and 16 MB at 1080p) |
+| Adjustment and Mask layers (L-stack, 1080p, offscreen) | plain stack 1.02 ms (unchanged: same pass, 0/6144 pixels differ); a Mask adds 0.009 ms; an Adjustment adds 2.7 ms (composite below, then its mosh and effects; 63 MB of intermediates, allocated on the first adjustment only). Negative 1.0 over two layers inverts both (worst error 0) |
+| overlay CPU per 1080p video frame (release) | recording 0.058 ms; the `set_frame` memcpy of the decoded BGRA frame 0.76-1.0 ms, the larger cost with full-HD H.264/HEVC video; HAP avoids it (next row) |
+| camera layer (L-camera, the laptop's "USB2.0 HD UVC WebCam", 1280x720) | 30.3 frames/s captured on its own thread, newest frame wins; render-thread recording 0.08-0.35 ms median; draw pass 0.16 ms at 1080p (same as the video overlay); first picture 4.8-6.4 s after the camera is chosen (Windows format negotiation; the layer stays black meanwhile, never blocks) |
+| **HAP overlay video** (O-hap: HAP, HAP Alpha, HAP Q, HAP Q Alpha in .mov; BC1/BC3/BC4 uploaded compressed, no CPU decode) | 1080p frame read + Snappy 0.54 ms (release); 0.99 MB uploaded per frame instead of 8.3 MB; GPU memory per layer 2.97 MB instead of 23.7 MB; straight alpha in, premultiplied out (50% red over blue reads back [128,0,127]). Tested with generated files only, not yet a file from a real HAP encoder |
+| particle layer (L-particles, 960x540) | 0.83 ms release at the default count (~270 particles; 1.2-2.0 ms at the maximum count); a kick lifts the light +262%; 5 000 noisy frames stay finite; particles are texels drawn by gathering (the renderer has no compute or instancing) |
+| datamosh freeze/bloom (`MoshPass::set_freeze`, `bloom_freeze`) | matches web `gpu.js` / `engine.c:349`: while frozen (`TransitionKind::Melt` or `EffectKind::Mosh` `param` bloom with `bar_phase > 1.0 - bloom * 0.5`), skips `mosh motion`, multiplies `mvScale *= 1.02` per frame (capped at `64.0`), and forces `skipres`, resetting `mvScale = 1.0` on unfreeze/I-frame. GPU integration tests (`tests/mosh.rs`): 10 frozen frames reach `mvScale 1.2190`, `51.2/255` drift, motion pass skipped during freeze and resumed on unfreeze, 0 validation messages |
+| style packs (S-abstract #58: 16 abstract scenes in 6 packs) | worst median 0.25-0.26 ms at 960x540 (release); no scene clips more than 2% of its pixels to white; every control of the Sigil and Smear scenes moves its picture (tested). The synthwave horizon, holo globe, aqua hills, broken CRT and ASCII raster are gone; sigils are thick chrome rods, the glitch scenes are luminous smears, and Aura Mesh, Contour Field, Glass Refract, Foil Fold and Silk Ribbon are new |
+| novel style packs (Hyper + Wave: 6 scenes in 2 packs, `styles/novel/`) | `Poincare Tessellation` (0.114 ms), `Hopf Fibration` (0.218 ms), `Kleinian Apollyon` (0.232 ms), `Chladni Cymatics` (0.220 ms), `Quasicrystal Lattice` (0.222 ms), `Tensor Streamlines` (0.221 ms) at 960x540 release (empty pass 0.046 ms; worst 0.232 ms < 0.500 ms budget); 0.00% clipped white across all 6 previews; all `p0..p7` controls active and beat-reactive without strobing (`tests/styles_novel.rs`, 5/5 pass, 0 validation messages). Stress `mosh-budget --warmup 120` at 1080p: median 3.001 ms, p95 3.881 ms, max 4.732 ms, CPU record 0.729 ms, 148.01 MB |
+| retro web scenes (Grid, Glyph rain, Scan, Punch cards) | moved to a Legacy browser group, last and folded; still load in old projects; the default project's Autopilot grid uses Aura Mesh, Contour Field, Glass Refract and Silk Ribbon in their place |
+| stage frame rate cap | `--fps` (default 60): at most 60 frames a second on a 120 Hz panel, one high-resolution wait per frame, no spin; a stale deadline resyncs instead of bursting |
+
+Intensity (since #46): levels now follow the music. "reza pedia" from 0:00: level 2 through the
+intro (bars 1-8, about -27 dB), 3 then 4 when the beat comes in, 4 through the loud part, down
+to 1 in the breakdown at bar 41; on all 16 tracks, 15 use at least 3 levels and every level change
+is at most one step per bar. The app also starts a fresh analyzer when the input switches
+(loopback before Live plays -> plugin), which otherwise pushed that intro to level 4 in four bars.
+Sections and drops (since #56, no hand labels): the analyzer finds section boundaries causally
+(mel novelty against the last 4 bars plus a level step, snapped to 4-bar phrase lines, confirmed
+within 1-2 bars) and ranks each section's energy against the sections heard so far; a drop needs
+a >= 4.5 dB rise on the downbeat half of the bar after a build or a low-end gap. On the 16 tuning
+tracks: sections more than 3 dB apart are ordered correctly 92% of the time (was 80%), the loudest
+section reaches level 4 on 10 of 16 tracks (was 0), drops land on one of the biggest energy rises
+in 9 of 12 cases (was 2 of 10). "reza pedia": bars 9-23 now average level 3.0 and bars 24-39 level
+4.0 (both were ~3.9). `Analyzer::push` stays at 32-37 us per 256-sample block (release), 54-90 us
+with drum and bass stems fed through `push_stem` (budget 200 us).
+
+Budget status (`4e1bff5`): after `080a140` (ring-outward motion search + zero-copy ping-pong
+`prev_src`) and `4e1bff5` (`LOAD_OP_DONT_CARE` + `UNDEFINED` transitions for full-screen
+overwrite passes, fast-path `mirror` in `mosh_feedback.wgsl`, symmetry-folded `numogram.wgsl`,
+and exact `textureLoad` paths in `fx_effects.wgsl` and `tr_mix.wgsl`), the 1080p stress project
+meets the 6 ms GPU budget on AC sustained boost clock (`--warmup 120`: median 3.78 ms, p95 5.20 ms,
+max 5.81 ms across all 300 frames including the 60 four-layer 2-beat crossfade frames at median
+5.05 ms). Per-pass breakdown at 1080p: `mosh feedback` (0.57 ms), `numogram` (0.53 ms),
+`mosh motion` (0.48 ms), `fx_effects` (0.48 ms), `composite` (0.46 ms), `overlay.upload`
+(0.42 ms), fluid solver + present (0.37 ms), `overlay.video` (0.20 ms), `tr_mix` (0.88 ms on
+crossfade frames). Note: short bursts (`--warmup 30`) can still catch AMD iGPU DVFS P-state dips
+(~14 ms spikes for ~30 frames); on-battery clock behaviour is not yet measured. `mosh-budget`
+prints that table; `mosh-stress-project out.ron <video>` writes the project.
+Memory: `mosh-budget` reports 148.0 MB of targets and textures at 1080p (110.7 MB across 4 layers
+with ping-pong `scene`, `mosh`, and `effects` targets plus single-image `transition` and saved
+transition frames, 23.7 MB overlay texture + staging, 7.9 MB output, 5.6 MB visuals) and 263.7 MB
+at 2560x1600, plus the driver's swapchain (~25 MB at 1080p, ~49 MB at 2560x1600) and the app's own
+heap; the windowed process working set was 593 MB at 2560x1600 before V-budget and 460-463 MB after
+(under the 500 MB budget, with one video).
+
+Not measured yet: live on-battery GPU/power timings, a multi-monitor stage run, a full Ableton
+Live + stem taps session, latency from audio to picture, playback of a real externally encoded HAP
+`.mov` file, and hand-marked drop tuning on the local tracks folder.
+
+### Tuning audio
+
+The intensity rules are tuned on 16 of the performer's tracks, kept outside the repo in
+`C:\Users\ilanf\moshloom-tracks` (never committed). Tempos come from Ableton's `.asd` files:
+each holds the warp markers as (seconds, beat) pairs, and every track starts on beat 1 at 0:00;
+the two tracks with a tempo in the file name match exactly (140 and 87). They are listed in
+`tempos.toml` in that folder. `mosh-analyze <file> --bpm <n> --propose` writes proposed marks;
+the first run on four tracks proposed too many drops (6-8 per track, some on consecutive bars), so
+the rules are not tuned yet: that waits for hand-placed marks.
+
+---
 
 ## Legacy Web App (Deprecated Reference)
 
@@ -382,184 +597,6 @@ Append a fragment shader to `WG_SCENES` in gpu.js (uniforms in `SU`: T, hue, bas
 mid, high, pulse, vari, dens, beat, mel[24], line colours l0..l2; helpers `lut()`,
 `mel()`, `melh()`, `ca()`), add its name/colour to `SCENES` in index.src.html, and a
 default palette to `DEFPAL` in engine.c (raise the scene limit there and in `pack_scene`).
-
-## ilanaVisual (Rust + Vulkan)
-
-A native Windows rebuild for live shows: the performer presses play on backing tracks in Ableton
-Live and sings; nothing is touched during the set, so the visuals follow Live by themselves.
-Design: `docs/superpowers/specs/2026-11-17-native-port-design.md`. Plan, with every task's
-interfaces and tests: `docs/superpowers/plans/2026-11-17-native-port.md`.
-
-    Ableton master ---> [ilanaVisual Tap VST3] ----shared memory---> ilanaVisual.exe
-    Ableton MIDI track -> [ilanaVisual Control VST3] -shared memory--> ilanaVisual.exe
-    APC mini (rehearsal) ----MIDI----------------------------------> ilanaVisual.exe
-    (fallback) WASAPI loopback ------------------------------------> ilanaVisual.exe
-
-    ilanaVisual.exe: input -> analysis (beat grid, intensity 1-4, build/drop/breakdown)
-              -> show (Arrangement / Session / Autopilot) -> visuals (Vulkan) -> stage window
-
-- **Two ways to play**, like Ableton: Arrangement (one timeline in beats that follows Live's
-  playhead, tempo automation and meter changes included) and Session (a clip grid: columns are
-  layers, rows are scenes), plus Autopilot, which launches clips on drops and level changes.
-- **Intensity decides when and how hard; clips decide what.** Each clip has parameter ranges per
-  intensity level; the beat pulse moves values inside them.
-- **Visuals**: 2-3 visualizer layers plus an overlay/video layer, each drawn as
-  scene -> datamosh -> effects (one pass) -> transition, then composited. Fluid is its own
-  visualizer. Full-frame flashes are at least 400 ms apart, with no opt-out.
-- **Budgets** (integrated AMD Radeon, on battery): plugin < 20 us per 256-sample block with no
-  allocations; app < 2 ms CPU and < 6 ms GPU per frame at 1080p60 with 3 layers + overlay.
-
-### Workspace
-
-| crate | what |
-| --- | --- |
-| `mosh-core` | the shared contract: transport, shared-memory layout, analysis output, show model, control events |
-| `mosh-ipc` | shared-memory rings, per-slot seqlock |
-| `mosh-tap` | the VST3 plugins **ilanaVisual Tap** (master, pass-through) and **ilanaVisual Control** (MIDI), vendor Ilana Audio, one bundle `ilanaVisual.vst3` |
-| `mosh-capture` | WASAPI loopback fallback |
-| `mosh-analysis` | causal features, beat grid, intensity model, tempo tracker, `mosh-analyze` CLI |
-| `mosh-show` | Session, Arrangement, energy-tiered Autopilot (build tension, intent-based transitions, secondary-layer accent swell), follow actions, seeded procedural looks, RON projects |
-| `mosh-als` | Ableton `.asd` warp-grid parsing and companion audio transport interpolation |
-| `mosh-midi` | APC mini mk1/mk2, MIDI learn, Control-plugin notes, external MIDI Clock (`0xF8` / Start / Continue / Stop / SPP) sync |
-| `mosh-video` | Media Foundation overlay decoding |
-| `mosh-shaders` | the web app's WGSL (34 modules) compiled to SPIR-V; the layer uniform layout |
-| `mosh-render` | Vulkan core (ash): device on the integrated GPU, targets, pipelines, compositor, swapchain, flash limiter |
-| `mosh-visuals` | one layer = scene / fluid / video -> datamosh -> effects (one pass) -> transition; all five stages in |
-| `mosh-app` | the app, `ilanaVisual.exe`. Control window (UI by Fable, #52, design notes and pictures in `docs/ui/README.md`): Ableton-style, `Tab` switches Arrangement (timeline, song markers, lanes, clip blocks with thumbnails, playhead following Live) and Session (clip grid, scene launch, stop); top bar (source, BPM/`MIDI` clock sync indicator, bar.beat, show mode Follow/Manual/Autopilot with `M`, intensity meter, event lamps, stage preview `P`); browser (every visualizer from the catalog, presets); clip detail panel (`Shift+Tab`); layer kind/blend/opacity per lane; undo/redo; `?` shortcuts; APC mini LEDs; settings modal (`PowerProfile` `Auto`/`Battery`/`Balanced`/`Performance` with adaptive scaling & low-power idle pacing, `MIDI` clock sync status). On one screen the stage opens beside the controls (`F11` fullscreen, `Esc` back); with a second monitor it goes fullscreen there. Own OpenGL context with egui, painted only on change at <= 30 fps; edits reach the running show at the next bar; input fallback (plugin -> loopback after 2 s), Autopilot by default, stage + control windows, budgets, self-recovery; `mosh-feed` streams a file into shared memory as the Tap plugin would |
-
-### Build and test
-
-```
-cd native
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run --manifest-path crates/mosh-tap/xtask/Cargo.toml -- bundle mosh-tap --release
-#   -> native/target/bundled/ilanaVisual.vst3; install by copying it into
-#      C:\Program Files\Common Files\VST3 (Live lists ilanaVisual Tap and ilanaVisual Control
-#      under Ilana Audio)
-```
-
-Run it: `target/release/ilanaVisual.exe [project.ron] [--fps 60]` (no project: Autopilot over the
-16 scenes). `--fps` caps the stage's frame rate (`0` = uncapped, default 60): the stage presents in
-FIFO, so without a cap a 120 Hz panel draws 120 frames a second, twice the rate the budget is
-written for. The wait uses a high-resolution waitable timer, not `Sleep` (Windows quantises that to
-the 15.6 ms system tick: 12 waits of 10 ms take 123.3 ms with the timer, 31 ms each without).
-Without Ableton, `target/release/mosh-feed.exe "<track>.wav" [--bpm 93] [--start-s 30]` plays a
-track into shared memory with a beat-accurate transport, silently, so the app runs in plugin mode.
-
-Needs Rust 1.99 (MSVC; `native/rust-toolchain.toml`) and, for GPU tests with validation, the
-Vulkan SDK (1.4.363.0 on the reference machine). `cargo test --workspace` is the native gate;
-`npm test` stays the web gate.
-
-The whole frame can be measured without a window:
-`cargo run --release -p mosh-visuals --bin mosh-budget` builds the stress project's layer stack and
-the compositor exactly as the app does, drives 300 synthetic frames at 1920x1080 (and then at
-2560x1600) and prints per-pass GPU milliseconds, the total's median and p95, render-thread CPU per
-frame, and the GPU memory the stack holds. No window is opened, so it is not the on-battery
-number — it is the same work minus presentation.
-
-### Measured so far
-
-| what | number |
-| --- | --- |
-| **Ableton -> app** (Live 12, Tap on the master, by the performer) | works: the app switches to plugin mode and follows the set |
-| control window frame (Fable's UI, release, 1280x800, browser + detail open) | 1.0-1.4 ms best of 5 (1.6-3.2 ms on a busy machine), only on change; idle: no repaint |
-| **first windowed run of Fable's UI** (stress project, one screen) | works: both views, browser, detail panel, stage beside the controls; to fix (sent back): control window taller than the screen, opacity controls cut off with 4 layers, a 176 ms render-thread hitch at start (all thumbnails at once), preview readback 5-7 ms per capture |
-| **second windowed run of Fable's UI** (#57, stress project, mosh-feed at 163 BPM, laptop panel) | windows inside the work area (controls 1485x1516, stage 1075x655 beside them); layer headers fit with opacity bars; renderer built once (2339 ms, logged, not counted as a frame); preview readback 0.026 ms of render-thread time instead of 11.4 ms (async, 160 px at 10 fps); thumbnails one per frame at +0.05-0.06 ms; 451 MB working set. Still to fix (sent back): the 4th layer column needs a sideways scroll at this width, the detail panel's effects column is cut off, and the first second still logs render thread 6.97 ms / GPU 7.57 ms |
-| **third windowed run of Fable's UI** (#59, same setup) | all four layer columns in view at 1485x1516 (119.75-point columns); the detail panel pages between Parameters and Effects below 1052 points; browser groups fold (Legacy folded by default); the first 120 frames after a renderer build are one `warm-up:` line (render thread mean 1.69 ms, GPU mean 8.69 ms) instead of budget lines |
-| **windowed run of the web-faithful datamosh** (stress project, Mosh 0.8/0.6 on two clips, mosh-feed at 163 BPM, stage 1075x655) | the stage shows block-structured smear (8x8 blocks carried along the motion, colour residuals painted onto the old picture) where the old pass showed a soft crossfade trail; warm-up GPU mean 7.27 ms, then one budget line at 6.25 ms (the known stress-project gap, not worse than before) |
-| default show and new scene clips datamosh (as the web's Auto Arrange and `newBlock`) | every default clip carries Mosh 0.35 (kaleido) .. 0.95 (swarm), 26 of 32 enter on a Datamosh (1-4 beats, the rest Cut); a scene dragged in from the browser starts at Mosh 0.6 + Datamosh 2 beats (fluid 0.5); overlay, camera and text start clean. Autopilot driven for three bars puts the Mosh slot and a Datamosh transition on the layer. Reviewed by GLM-5.3 Flash; zeroing the amounts or cutting every entry fails 3 tests each |
-| **windowed run of the default show** (no project, Autopilot, mosh-feed at 163 BPM, 22 s in) | the stage is wall-to-wall block mosh: 8x8 blocks carried and recoloured by the residual, the underlying scenes no longer readable; warm-up GPU mean 2.60 ms, no budget line. Heavy by design of the web's leak (0.004 a frame above m 0.67); whether the default amounts should be lower is a taste call left to the human |
-| text layer #61 (continuous field, GPOS kerning, wrap) | one distance field per line from cached glyph tiles (no cell clipping); Unbounded / Grenze Gotisch / Space Grotesk; GPOS PairPos kerning (Space Grotesk AV -0.055 em, To -0.103, Ty -0.079); word wrap with a 7-line / 600-char cap, char-safe on multibyte text; typing 18..59 chars worst 1.0 ms (isolated), first use of a 20-char text 8-21 ms, repeat 0.0004 ms, GPU pass 0.14 ms at 960x540. Reviewed by DeepSeek then GLM-5.3 (kerning mutation-verified) |
-| **windowed orientation run** (text over a test video: red top band, blue bottom band, yellow mark upper-left) | the word reads upright on the stage; the **overlay video is upside down** (blue on top, mark in the lower third), left-right correct. Cause: overlay, HAP and camera shaders assume two flips on the way to the screen, there is one (the compositor). |
-| overlay, HAP and camera upright (O-orient, merged 61fb446) | the three shaders no longer flip v; `tests/orientation.rs` composites LayerTarget -> Compositor -> OutputImage for overlay BGRA, HAP1, camera and text (red top band at output row 0, blue at the bottom, marker upper-left), and fails on the old shaders (GLM-5.3 Flash reproduced). Windowed rerun: the test video plays upright (red top, mark upper-left) and the webcam is upright |
-| scene & clip-thumbnail orientation (merged 23f03c7) | `wrap_stage_y` flips `@builtin(position).y` in place (preserving line numbers) for web, style, and custom scene shaders (skipping lookup tables), and `ReadbackSource.flip_y` flips target readback so clip thumbnails match the stage; `tests/orientation.rs` 7/7 pass (overlay, HAP, camera, text, scan, spectrum, custom scene, clip thumbnail), 0 validation messages |
-| sigil text look (L-text-3 `3ab85d6`, L-text-4 `9b822e4`) | uppercase Grenze Gotisch, whip thorns 0.24-0.60 of a line's height with needle tips, S-curves and barbs (up to 20, kept clear of other words, spaces, and flanking marks), a mirrored bramble mark either side, seeded by the text; GPOS kerning sums across lookups; path-length reach bound instead of chord length; single words up to 18 advances stay on one line ("ilanaVisual" no longer hard-breaks); uniform reflection test pins every member offset; mirrored-mark GPU draw test passes. Sigil pass 0.96 ms vs clean 0.68 ms at 1080p |
-| Vulkan enumeration retry & uniform cap (N-render-incomplete `f33d04d`) | retries `VK_INCOMPLETE` across 6 Vulkan enumeration calls (instance/device extensions, devices, queues, surface formats, present modes, swapchain images) and raises `MAX_UNIFORM_BYTES` from 1024 to 4096 |
-| **app wiring** (#60: camera, text, HAP, Adjustment/Mask, stem taps; windowed, stage 1075x655, 163 BPM feed) | camera clip shows the live webcam; a Mask layer lights the text only where the sigil halo is bright; an Adjustment (Negative + Mirror) inverts and mirrors the whole stack below it. Steady state over 20 one-second windows (`ILANAVISUAL_BUDGET_LOG=1`): camera + mask + text + adjustment 0.32-0.66 ms render thread, 8.3-10.7 ms GPU (stack waits included) vs the stress project's 0.56-0.95 / 7.4-9.3 ms in the same window. Text draws upside down (fixed in L-text-2); HAP and stem taps not yet run with a real HAP file or Tap instances in Live |
-| **stress project**, `mosh-budget`, offscreen release, **1920x1080 output, 960x540 layers**, 300 frames (`4e1bff5`, `--warmup 120`, AC 100%, sustained boost clock) | **GPU median 3.78 ms, p95 5.20 ms, max 5.81 ms** (steady frames: median 3.72, p95 4.69; 2-beat 4-layer crossfade frames: median 5.05, max 5.81 — all 300 frames under the 6 ms budget; vs 4.93 / 6.40 ms on `080a140` and 7.55 / 9.16 ms before optimization); `mosh feedback` 0.57 ms, `numogram` 0.53 ms, `mosh motion` 0.48 ms, `fx_effects` 0.48 ms, `composite` 0.46 ms, `tr_mix` 0.88 ms/crossfade; render-thread CPU median 1.06 ms; 148.0 MB of targets and textures |
-| **stress project**, same bench at **2560x1600** (the laptop panel, 1280x800 layers, `4e1bff5`, `--warmup 120`) | **GPU median 7.10 ms, p95 10.48 ms** (steady 6.95 / 8.58; crossfade 9.84, max 13.04; vs 9.02 / 11.52 ms on `080a140` and 11.54 / 14.11 ms before optimization); CPU median 1.02 ms; 263.7 MB |
-| **stress project windowed on the laptop panel after V-budget** (2560x1600, 60 fps cap, release, on AC at 100%, display on) | GPU 7.2-8.5 ms per frame (one 11.8 ms sample), render thread 0.34-0.74 ms, process 8.7% of one core, 460-463 MB working set |
-| stress project on the laptop panel, windowed at 120 Hz, before the frame cap and the profile (release, 2.6 Mpx panels, FIFO) | GPU 20-24 ms per frame, render thread 1.0-1.7 ms, process 18% of one core, 593 MB — twice the pixels and twice the frame rate of the budget's case |
-| **first app run**, loopback, nothing playing (release, integrated GPU, laptop screen only) | GPU 0.70-0.75 ms, render thread 0.05-0.11 ms per frame; process about 5.5% of one core; 322 MB |
-| **app + mosh-feed**, "reza pedia" (93 BPM) from 0:30 for 54 s | plugin mode, 93.0 BPM, bars advancing, Autopilot changed scenes; GPU 0.77-1.53 ms, render thread 0.08-0.19 ms; process about 5.6% of one core; 285 MB |
-| `IpcWriter::push_block`, 256 stereo frames | median 200 ns, p99 500 ns, 0 allocations / 10 000 |
-| Tap + Control callback without the shared-memory write (release) | median 400 ns per 256-frame block, 0 allocations / 10 000 |
-| plugin -> shared memory -> app reader | one block + transport + MIDI note round-trip exact (test) |
-| `Analyzer::push`, 256 frames (release) | median 25.4 us, p95 33.1 us, 0 allocations after warm-up |
-| loopback tempo tracker, click tracks 93/120/140 BPM | locked within 8 s to +-0.5 BPM; worst beat 5.1 ms off (18.7 ms through the analyzer) |
-| loopback tempo tracker, tuning tracks (90 s each) | 93.01 (93), 139.98 (140), 136.90 (137), 174.06 (87: locked at double) |
-| `Analyzer::push` with the tracker on (release) | median 15.7 us, p95 23.2 us; max 2.1 ms once per 0.5 s (the tempo search) |
-| Vulkan device | "AMD Radeon(TM) Graphics" picked by default; 0 validation messages in every GPU test |
-| loopback capture | 185-187 blocks/s at 48 kHz, within one block of wall time |
-| overlay decode (160x90 fixture, debug) | 0.18 ms/frame |
-| 16 web scenes at 960x540 (debug, integrated GPU) | all lit at 3 levels x 3 seeds (144/144 draws), 0 validation messages; 0.10-0.32 ms each; Numogram 0.63 ms (was 3.48, pixel-identical) and Swarm 0.24 ms per frame (was 2.04, 0.11/255 worst difference) since V-perf |
-| datamosh refresh (I-frame) | the web's `decide()` rules: first frame, a playback jump, a Cut or Strobe clip entry, Mosh at 0; a Crossfade entry is a plain P-frame and a Datamosh or Melt entry carries the old picture (skip the residual, Mosh forced to 0.9 for the transition); no bar or drop resets. Through `draw_layer`: Datamosh/Melt entry keeps the old picture (new bar 0/255), Cut gives the new one exactly (255/255, 0 off) |
-| datamosh P-frame vs the web (CPU oracle of `WG_ME`/`WG_FB`/`decide()`, `tests/mosh_oracle.rs`, 320x180) | residual + leak (1-m)^5 floored at 0.004, gain 1+2.2m, per-block nearest vectors, coarse above 0.85. GPU/oracle: smear 0.0490/0.0458, inside the moving square 0.4895/0.4776, carry +1/+4/+8 0.2945/0.2903/0.2904 vs 0.2954/0.2916/0.2919, leak floor 75/72 frames to converge, 1-px matcher case 0.0120/0.0135; the oracle catches 7 of 8 deliberate mutations (not per-pixel linear vectors). Before: smear 0.0043, carry 0.0000 at +1, Mosh 1.0 froze |
-| datamosh, one layer (release, integrated GPU) | 0.640 ms at 960x540 (motion 0.068, feedback 0.351, last-source copy 0.221), 1.079 ms at 1280x720; a static picture stays exact (0/255), a moving bar is carried ahead by the gain; a slot rebuild (window resize) forgets the buffer (26.9 -> 0.0/255) |
-| datamosh motion estimate, 4x4 block subsample vs the full 8x8 search (V-budget) | 236 of 240 vectors identical over 6 frames of a moving bar; the pass went 1.56 -> 0.36 ms per layer per frame at 1080p |
-| fluid visualizer, one layer at 1280x720 internal (debug) | 0.80-1.12 ms (17 passes, 8 pressure iterations); 10 000 noisy frames with no NaN |
-| effects lane, all 8 effects in one pass at 960x540 (debug, integrated GPU) | 0.91-1.01 ms; amount 0 is the exact identity (0 of 9216 pixels change) |
-| Strobe at 16 requests/s for 1 s | 3 flash starts (limiter) and 3 luminance jumps (read back) |
-| overlay video, 1080p (debug, integrated GPU) | recorded inside the frame (1 submission per frame): 0.12-0.22 ms CPU per frame (was 1.7-2.6 ms of waiting); 0 new GPU allocations over 600 frames |
-| compositor, 4 layers, 1920x1080 (V-budget) | one pass instead of one per layer: 1.02 -> 0.69 ms, and it writes the swapchain image directly, so the 16F copy of the frame and its blit are gone (1.2 ms and 16 MB at 1080p) |
-| Adjustment and Mask layers (L-stack, 1080p, offscreen) | plain stack 1.02 ms (unchanged: same pass, 0/6144 pixels differ); a Mask adds 0.009 ms; an Adjustment adds 2.7 ms (composite below, then its mosh and effects; 63 MB of intermediates, allocated on the first adjustment only). Negative 1.0 over two layers inverts both (worst error 0) |
-| overlay CPU per 1080p video frame (release) | recording 0.058 ms; the `set_frame` memcpy of the decoded BGRA frame 0.76-1.0 ms, the larger cost with full-HD H.264/HEVC video; HAP avoids it (next row) |
-| camera layer (L-camera, the laptop's "USB2.0 HD UVC WebCam", 1280x720) | 30.3 frames/s captured on its own thread, newest frame wins; render-thread recording 0.08-0.35 ms median; draw pass 0.16 ms at 1080p (same as the video overlay); first picture 4.8-6.4 s after the camera is chosen (Windows format negotiation; the layer stays black meanwhile, never blocks) |
-| **HAP overlay video** (O-hap: HAP, HAP Alpha, HAP Q, HAP Q Alpha in .mov; BC1/BC3/BC4 uploaded compressed, no CPU decode) | 1080p frame read + Snappy 0.54 ms (release); 0.99 MB uploaded per frame instead of 8.3 MB; GPU memory per layer 2.97 MB instead of 23.7 MB; straight alpha in, premultiplied out (50% red over blue reads back [128,0,127]). Tested with generated files only, not yet a file from a real HAP encoder |
-| particle layer (L-particles, 960x540) | 0.83 ms release at the default count (~270 particles; 1.2-2.0 ms at the maximum count); a kick lifts the light +262%; 5 000 noisy frames stay finite; particles are texels drawn by gathering (the renderer has no compute or instancing) |
-| datamosh freeze/bloom (`MoshPass::set_freeze`, `bloom_freeze`) | matches web `gpu.js` / `engine.c:349`: while frozen (`TransitionKind::Melt` or `EffectKind::Mosh` `param` bloom with `bar_phase > 1.0 - bloom * 0.5`), skips `mosh motion`, multiplies `mvScale *= 1.02` per frame (capped at `64.0`), and forces `skipres`, resetting `mvScale = 1.0` on unfreeze/I-frame. GPU integration tests (`tests/mosh.rs`): 10 frozen frames reach `mvScale 1.2190`, `51.2/255` drift, motion pass skipped during freeze and resumed on unfreeze, 0 validation messages |
-| style packs (S-abstract #58: 16 abstract scenes in 6 packs) | worst median 0.25-0.26 ms at 960x540 (release); no scene clips more than 2% of its pixels to white; every control of the Sigil and Smear scenes moves its picture (tested). The synthwave horizon, holo globe, aqua hills, broken CRT and ASCII raster are gone; sigils are thick chrome rods, the glitch scenes are luminous smears, and Aura Mesh, Contour Field, Glass Refract, Foil Fold and Silk Ribbon are new |
-| novel style packs (Hyper + Wave: 6 scenes in 2 packs, `styles/novel/`) | `Poincare Tessellation` (0.114 ms), `Hopf Fibration` (0.218 ms), `Kleinian Apollyon` (0.232 ms), `Chladni Cymatics` (0.220 ms), `Quasicrystal Lattice` (0.222 ms), `Tensor Streamlines` (0.221 ms) at 960x540 release (empty pass 0.046 ms; worst 0.232 ms < 0.500 ms budget); 0.00% clipped white across all 6 previews; all `p0..p7` controls active and beat-reactive without strobing (`tests/styles_novel.rs`, 5/5 pass, 0 validation messages). Stress `mosh-budget --warmup 120` at 1080p: median 3.001 ms, p95 3.881 ms, max 4.732 ms, CPU record 0.729 ms, 148.01 MB |
-| retro web scenes (Grid, Glyph rain, Scan, Punch cards) | moved to a Legacy browser group, last and folded; still load in old projects; the default project's Autopilot grid uses Aura Mesh, Contour Field, Glass Refract and Silk Ribbon in their place |
-| stage frame rate cap | `--fps` (default 60): at most 60 frames a second on a 120 Hz panel, one high-resolution wait per frame, no spin; a stale deadline resyncs instead of bursting |
-
-Intensity (since #46): levels now follow the music. "reza pedia" from 0:00: level 2 through the
-intro (bars 1-8, about -27 dB), 3 then 4 when the beat comes in, 4 through the loud part, down
-to 1 in the breakdown at bar 41; on all 16 tracks, 15 use at least 3 levels and every level change
-is at most one step per bar. The app also starts a fresh analyzer when the input switches
-(loopback before Live plays -> plugin), which otherwise pushed that intro to level 4 in four bars.
-Sections and drops (since #56, no hand labels): the analyzer finds section boundaries causally
-(mel novelty against the last 4 bars plus a level step, snapped to 4-bar phrase lines, confirmed
-within 1-2 bars) and ranks each section's energy against the sections heard so far; a drop needs
-a >= 4.5 dB rise on the downbeat half of the bar after a build or a low-end gap. On the 16 tuning
-tracks: sections more than 3 dB apart are ordered correctly 92% of the time (was 80%), the loudest
-section reaches level 4 on 10 of 16 tracks (was 0), drops land on one of the biggest energy rises
-in 9 of 12 cases (was 2 of 10). "reza pedia": bars 9-23 now average level 3.0 and bars 24-39 level
-4.0 (both were ~3.9). `Analyzer::push` stays at 32-37 us per 256-sample block (release), 54-90 us
-with drum and bass stems fed through `push_stem` (budget 200 us).
-
-Budget status (`4e1bff5`): after `080a140` (ring-outward motion search + zero-copy ping-pong
-`prev_src`) and `4e1bff5` (`LOAD_OP_DONT_CARE` + `UNDEFINED` transitions for full-screen
-overwrite passes, fast-path `mirror` in `mosh_feedback.wgsl`, symmetry-folded `numogram.wgsl`,
-and exact `textureLoad` paths in `fx_effects.wgsl` and `tr_mix.wgsl`), the 1080p stress project
-meets the 6 ms GPU budget on AC sustained boost clock (`--warmup 120`: median 3.78 ms, p95 5.20 ms,
-max 5.81 ms across all 300 frames including the 60 four-layer 2-beat crossfade frames at median
-5.05 ms). Per-pass breakdown at 1080p: `mosh feedback` (0.57 ms), `numogram` (0.53 ms),
-`mosh motion` (0.48 ms), `fx_effects` (0.48 ms), `composite` (0.46 ms), `overlay.upload`
-(0.42 ms), fluid solver + present (0.37 ms), `overlay.video` (0.20 ms), `tr_mix` (0.88 ms on
-crossfade frames). Note: short bursts (`--warmup 30`) can still catch AMD iGPU DVFS P-state dips
-(~14 ms spikes for ~30 frames); on-battery clock behaviour is not yet measured. `mosh-budget`
-prints that table; `mosh-stress-project out.ron <video>` writes the project.
-Memory: `mosh-budget` reports 148.0 MB of targets and textures at 1080p (110.7 MB across 4 layers
-with ping-pong `scene`, `mosh`, and `effects` targets plus single-image `transition` and saved
-transition frames, 23.7 MB overlay texture + staging, 7.9 MB output, 5.6 MB visuals) and 263.7 MB
-at 2560x1600, plus the driver's swapchain (~25 MB at 1080p, ~49 MB at 2560x1600) and the app's own
-heap; the windowed process working set was 593 MB at 2560x1600 before V-budget and 460-463 MB after
-(under the 500 MB budget, with one video).
-
-Not measured yet: anything in Ableton, a second monitor, the app on battery, latency from audio to
-picture. Those are coordinator runs on the reference machine once the app lands.
-
-### Tuning audio
-
-The intensity rules are tuned on 16 of the performer's tracks, kept outside the repo in
-`C:\Users\ilanf\moshloom-tracks` (never committed). Tempos come from Ableton's `.asd` files:
-each holds the warp markers as (seconds, beat) pairs, and every track starts on beat 1 at 0:00;
-the two tracks with a tempo in the file name match exactly (140 and 87). They are listed in
-`tempos.toml` in that folder. `mosh-analyze <file> --bpm <n> --propose` writes proposed marks;
-the first run on four tracks proposed too many drops (6-8 per track, some on consecutive bars), so
-the rules are not tuned yet: that waits for hand-placed marks.
 
 ## Added in this version
 
