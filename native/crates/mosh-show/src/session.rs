@@ -74,6 +74,19 @@ pub fn first_scene_with_content(grid: &SessionGrid) -> Option<usize> {
 /// A frame that sits exactly on a boundary gets that boundary, so a launch on the bar line
 /// happens now rather than a bar later.
 pub fn next_boundary(quantize: LaunchQuantize, f: &AnalysisFrame, bar_len: f64) -> f64 {
+    next_boundary_on(quantize, f, bar_len, false)
+}
+
+/// Like [`next_boundary`], but also treats `f` as sitting on the current bar line when
+/// `on_bar_line` is true (e.g. a 60 fps frame that just crossed a bar boundary with a small
+/// non-zero `bar_phase`), so `Bar` and `Phrase` launches land on this bar instead of slipping an
+/// extra bar.
+pub fn next_boundary_on(
+    quantize: LaunchQuantize,
+    f: &AnalysisFrame,
+    bar_len: f64,
+    on_bar_line: bool,
+) -> f64 {
     // When no beat grid is running or transport is paused (no Live playback, paused song, or no
     // tempo lock yet), launch/stop immediately instead of leaving the clip stuck on "queued"
     // waiting for a bar line that will never arrive.
@@ -84,17 +97,23 @@ pub fn next_boundary(quantize: LaunchQuantize, f: &AnalysisFrame, bar_len: f64) 
     let offset = match quantize {
         LaunchQuantize::None => 0.0,
         LaunchQuantize::Beat => {
-            if f.beat_phase < ON_LINE {
+            if on_bar_line || f.beat_phase < ON_LINE {
                 0.0
             } else {
                 1.0 - f.beat_phase as f64
             }
         }
-        LaunchQuantize::Bar => bar_offset(f.bar_phase, bar_len),
+        LaunchQuantize::Bar => {
+            if on_bar_line {
+                0.0
+            } else {
+                bar_offset(f.bar_phase, bar_len)
+            }
+        }
         LaunchQuantize::Phrase => {
             let phrase = PHRASE_BARS as i64;
             let remainder = f.bar_index.rem_euclid(phrase);
-            if remainder == 0 && f.bar_phase < ON_LINE {
+            if remainder == 0 && (on_bar_line || f.bar_phase < ON_LINE) {
                 0.0
             } else {
                 // The next bar start on a phrase line, counted from this bar's start.
@@ -173,6 +192,21 @@ mod tests {
         // Bar 7, phase 0: the next phrase line is bar 8.
         let last = at(28.0, 0.0, 7);
         assert!((next_boundary(LaunchQuantize::Phrase, &last, 4.0) - 32.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn on_bar_line_prevents_extra_bar_slip_on_nonzero_bar_phase() {
+        // Realistic 60 fps frame just past bar 8 (bar_phase = 0.03, ppq = 32.12).
+        let f = at(32.12, 0.03, 8);
+        assert!((next_boundary(LaunchQuantize::Bar, &f, 4.0) - 36.0).abs() < 1e-4);
+        assert_eq!(next_boundary_on(LaunchQuantize::Bar, &f, 4.0, true), 32.12);
+        assert_eq!(next_boundary_on(LaunchQuantize::Phrase, &f, 4.0, true), 32.12);
+        assert_eq!(next_boundary_on(LaunchQuantize::Beat, &f, 4.0, true), 32.12);
+
+        // Bar 7 (not a phrase line) with on_bar_line still waits for phrase bar 8.
+        let non_phrase = at(28.12, 0.03, 7);
+        assert_eq!(next_boundary_on(LaunchQuantize::Bar, &non_phrase, 4.0, true), 28.12);
+        assert!((next_boundary_on(LaunchQuantize::Phrase, &non_phrase, 4.0, true) - 32.0).abs() < 1e-4);
     }
 
     #[test]

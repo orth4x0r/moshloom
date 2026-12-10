@@ -126,10 +126,18 @@ impl Default for LayerRt {
     }
 }
 
+/// Maximum `bar_phase` past a bar boundary that still counts as arriving on the bar line when
+/// `EventFlags::BAR` was not explicitly set (e.g. a dropped frame right after the downbeat,
+/// versus a seek/jump that landed mid-bar).
+const BAR_LINE_WINDOW: f32 = 0.15;
+
 /// Which boundaries this frame crossed.
 #[derive(Clone, Copy, Debug, Default)]
 struct Boundary {
     bar: bool,
+    /// True when this frame crossed a bar boundary and actually sits on/near that bar line
+    /// (`EventFlags::BAR` or small `bar_phase`), rather than jumping straight into mid-bar.
+    on_bar_line: bool,
 }
 
 impl Boundary {
@@ -139,16 +147,16 @@ impl Boundary {
     /// cannot count the same bar twice.
     fn detect(prev: Option<&AnalysisFrame>, f: &AnalysisFrame) -> Boundary {
         let Some(prev) = prev else {
-            return Boundary { bar: f.events.contains(EventFlags::BAR) };
+            let bar = f.events.contains(EventFlags::BAR);
+            return Boundary { bar, on_bar_line: bar };
         };
         if f.ppq <= prev.ppq + EPS {
             return Boundary::default();
         }
-        Boundary {
-            bar: f.events.contains(EventFlags::BAR)
-                || f.bar_index != prev.bar_index
-                || f.bar_phase < prev.bar_phase,
-        }
+        let has_bar_flag = f.events.contains(EventFlags::BAR);
+        let bar = has_bar_flag || f.bar_index != prev.bar_index || f.bar_phase < prev.bar_phase;
+        let on_bar_line = bar && (has_bar_flag || f.bar_phase < BAR_LINE_WINDOW);
+        Boundary { bar, on_bar_line }
     }
 }
 
@@ -423,7 +431,7 @@ impl Show {
         // 2. Control input next: a manual launch at this frame's bar line has to win over the
         //    automation and the arrangement that are about to run.
         for event in input {
-            self.handle_control(*event, f, bar_len);
+            self.handle_control(*event, f, bar_len, boundary.on_bar_line);
         }
         let level = self.effective_level(f);
 
@@ -464,10 +472,10 @@ impl Show {
         // 5. Automation, unless the human has locked it.
         if !self.locked {
             if boundary.bar {
-                self.timed_follows(f, bar_len);
+                self.timed_follows(f, bar_len, boundary.bar);
             }
             self.event_launches(f, bar_len, boundary, level);
-            self.autopilot_start(f, bar_len, level);
+            self.autopilot_start(f, bar_len, boundary, level);
         }
 
         // 6. Launches that came due, before the arrangement is read.
@@ -499,22 +507,35 @@ impl Show {
         }
     }
 
-    fn handle_control(&mut self, event: ControlEvent, f: &AnalysisFrame, bar_len: f64) {
+    fn handle_control(
+        &mut self,
+        event: ControlEvent,
+        f: &AnalysisFrame,
+        bar_len: f64,
+        on_bar_line: bool,
+    ) {
         let quantize = self.project.session.quantize;
         match event {
             ControlEvent::LaunchClip { layer, scene } => {
                 if layer < self.layers.len() && scene < self.project.session.scenes.len() {
-                    self.queue(Action::Cell { layer, scene }, true, quantize, f, bar_len);
+                    self.queue(
+                        Action::Cell { layer, scene },
+                        true,
+                        quantize,
+                        f,
+                        bar_len,
+                        on_bar_line,
+                    );
                 }
             }
             ControlEvent::LaunchScene(scene) => {
                 if scene < self.project.session.scenes.len() {
-                    self.queue(Action::Scene(scene), true, quantize, f, bar_len);
+                    self.queue(Action::Scene(scene), true, quantize, f, bar_len, on_bar_line);
                 }
             }
             ControlEvent::StopLayer(layer) => {
                 if layer < self.layers.len() {
-                    self.queue(Action::Stop(layer), true, quantize, f, bar_len);
+                    self.queue(Action::Stop(layer), true, quantize, f, bar_len, on_bar_line);
                 }
             }
             ControlEvent::Lock(on) => self.locked = on,
@@ -542,7 +563,7 @@ impl Show {
                 self.song = Some(index);
                 // Outside Arrangement mode the song is picked by launching its scene.
                 if self.mode != ShowMode::Arrangement && index < self.project.session.scenes.len() {
-                    self.queue(Action::Scene(index), true, quantize, f, bar_len);
+                    self.queue(Action::Scene(index), true, quantize, f, bar_len, on_bar_line);
                 }
             }
             ControlEvent::SetDefaultTransitionBeats(beats) => {
@@ -569,10 +590,12 @@ impl Show {
         quantize: LaunchQuantize,
         f: &AnalysisFrame,
         bar_len: f64,
+        on_bar_line: bool,
     ) {
-        self.queue_with_kind(action, manual, None, quantize, f, bar_len);
+        self.queue_with_kind(action, manual, None, quantize, f, bar_len, on_bar_line);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_with_kind(
         &mut self,
         action: Action,
@@ -581,6 +604,7 @@ impl Show {
         quantize: LaunchQuantize,
         f: &AnalysisFrame,
         bar_len: f64,
+        on_bar_line: bool,
     ) {
         match action.layer() {
             Some(layer) => {
@@ -603,7 +627,7 @@ impl Show {
         }
         self.pending.push(Pending {
             action,
-            target_ppq: session::next_boundary(quantize, f, bar_len),
+            target_ppq: session::next_boundary_on(quantize, f, bar_len, on_bar_line),
             since_ppq: f.ppq,
             quantize,
             manual,
@@ -771,7 +795,7 @@ impl Show {
     }
 
     /// Follow actions due by bar count, on the bar line that completes them.
-    fn timed_follows(&mut self, f: &AnalysisFrame, bar_len: f64) {
+    fn timed_follows(&mut self, f: &AnalysisFrame, bar_len: f64, on_bar_line: bool) {
         if self.build.is_some() {
             return;
         }
@@ -786,14 +810,15 @@ impl Show {
             }
             let interval = u32::from(after_bars.max(1));
             if self.layers[layer].bars_playing >= interval {
-                self.schedule_follow(layer, follow, quantize, f, bar_len);
+                self.schedule_follow(layer, follow, quantize, f, bar_len, on_bar_line);
             }
         }
     }
 
     /// Launches driven by musical structure: Autopilot switches scenes on drops, breakdowns,
     /// energy shifts, song changes, and sustained phrases; Session clips that asked for it fire
-    /// their follow action. Both land on the next bar boundary.
+    /// their follow action. Bar-crossing drops fire immediately, mid-bar drops land on the next
+    /// beat, and other events land on the bar boundary without slipping an extra bar.
     fn event_launches(
         &mut self,
         f: &AnalysisFrame,
@@ -841,13 +866,24 @@ impl Show {
                 if let Some(kind) = kind
                     && let Some(scene) = self.pick_autopilot_scene(kind, level)
                 {
+                    let quantize = match kind {
+                        AutoLaunchKind::Drop => {
+                            if boundary.on_bar_line {
+                                LaunchQuantize::None
+                            } else {
+                                LaunchQuantize::Beat
+                            }
+                        }
+                        _ => level_event,
+                    };
                     self.queue_with_kind(
                         Action::Scene(scene),
                         false,
                         Some(kind),
-                        level_event,
+                        quantize,
                         f,
                         bar_len,
+                        boundary.on_bar_line,
                     );
                 }
             }
@@ -863,14 +899,27 @@ impl Show {
                     if !react || follow == FollowAction::None {
                         continue;
                     }
-                    self.schedule_follow(layer, follow, level_event, f, bar_len);
+                    self.schedule_follow(
+                        layer,
+                        follow,
+                        level_event,
+                        f,
+                        bar_len,
+                        boundary.on_bar_line,
+                    );
                 }
             }
         }
     }
 
     /// Autopilot with nothing playing starts the show by itself: hands-free from the first bar.
-    fn autopilot_start(&mut self, f: &AnalysisFrame, bar_len: f64, level: u8) {
+    fn autopilot_start(
+        &mut self,
+        f: &AnalysisFrame,
+        bar_len: f64,
+        boundary: Boundary,
+        level: u8,
+    ) {
         if self.mode != ShowMode::Autopilot || !self.pending.is_empty() {
             return;
         }
@@ -885,6 +934,7 @@ impl Show {
                 LaunchQuantize::Bar,
                 f,
                 bar_len,
+                boundary.on_bar_line,
             );
         }
     }
@@ -1025,9 +1075,10 @@ impl Show {
         quantize: LaunchQuantize,
         f: &AnalysisFrame,
         bar_len: f64,
+        on_bar_line: bool,
     ) {
         let Some(scene) = self.pick_follow_scene(layer, follow) else { return };
-        self.queue(Action::Cell { layer, scene }, false, quantize, f, bar_len);
+        self.queue(Action::Cell { layer, scene }, false, quantize, f, bar_len, on_bar_line);
     }
 
     /// Where a follow action goes: another cell of the same column, never the clip that is playing

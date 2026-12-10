@@ -275,13 +275,13 @@ fn autopilot_launches_on_drop_without_input() {
     let plan = show.update(&frame(0.0, 2, bar()), &[]);
     assert_eq!(ids(&plan), vec![Some(1)]);
 
-    // A drop off the downbeat waits for the next downbeat.
+    // A mid-bar drop waits for the next beat rather than slipping nearly a full bar.
     let plan = show.update(&frame(6.5, 2, EventFlags::DROP), &[]);
     assert_eq!(ids(&plan), vec![Some(1)], "a mid-bar drop launched immediately");
-    let plan = show.update(&frame(7.9, 2, EventFlags::empty()), &[]);
-    assert_eq!(ids(&plan), vec![Some(1)], "a mid-bar drop launched before the downbeat");
-    let plan = show.update(&frame(8.0, 2, bar()), &[]);
-    assert_eq!(ids(&plan), vec![Some(2)], "the drop did not launch on the next downbeat");
+    let plan = show.update(&frame(6.9, 2, EventFlags::empty()), &[]);
+    assert_eq!(ids(&plan), vec![Some(1)], "a mid-bar drop launched before the next beat");
+    let plan = show.update(&frame(7.0, 2, EventFlags::empty()), &[]);
+    assert_eq!(ids(&plan), vec![Some(2)], "the mid-bar drop did not launch on the next beat");
 
     // A level up advances the scene too, at the next downbeat.
     let plan = show.update(&frame(13.0, 3, EventFlags::LEVEL_UP), &[]);
@@ -581,4 +581,140 @@ fn autopilot_build_ramps_tension_and_swells_accent_into_drop() {
     // DROP releases held build into peak scene 1.
     let drop = show.update(&frame(20.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
     assert_eq!(drop.layers[0].clip, Some(2));
+}
+
+#[test]
+fn autopilot_drop_on_bar_crossing_frame_lands_immediately_without_slipping_a_bar() {
+    use mosh_core::{EffectKind, EffectSlot};
+
+    let mosh_clip = |id: u32, mosh: f32| {
+        let mut c = clip(id);
+        c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
+        c
+    };
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Autopilot,
+        vec![mosh_clip(1, 0.45), mosh_clip(2, 0.90)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+
+    let p0 = show.update(&frame(0.0, 1, bar()), &[]);
+    assert_eq!(ids(&p0), vec![Some(1)]);
+
+    // Realistic 60 fps frame just past bar 1 (bar_phase = 0.0075): peak scene lands on this frame.
+    let p_drop = show.update(&frame(4.03, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert_eq!(
+        ids(&p_drop),
+        vec![Some(2)],
+        "BAR | DROP at ppq 4.03 must switch to the peak scene in the same frame's plan"
+    );
+}
+
+#[test]
+fn autopilot_mid_bar_drop_lands_on_next_beat_not_next_bar() {
+    use mosh_core::{EffectKind, EffectSlot};
+
+    let mosh_clip = |id: u32, mosh: f32| {
+        let mut c = clip(id);
+        c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
+        c
+    };
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Autopilot,
+        vec![mosh_clip(1, 0.45), mosh_clip(2, 0.90)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+
+    let p0 = show.update(&frame(0.0, 1, bar()), &[]);
+    assert_eq!(ids(&p0), vec![Some(1)]);
+    show.update(&frame(4.0, 1, bar()), &[]);
+
+    // Mid-bar DROP at ppq 5.9 (no BAR flag) queues for the next beat (6.0), not bar 2 (8.0).
+    let p_mid = show.update(&frame(5.9, 4, EventFlags::DROP), &[]);
+    assert_eq!(ids(&p_mid), vec![Some(1)], "mid-bar drop should wait for the beat boundary");
+    let p_beat = show.update(&frame(6.0, 4, EventFlags::empty()), &[]);
+    assert_eq!(
+        ids(&p_beat),
+        vec![Some(2)],
+        "mid-bar drop at ppq 5.9 must land by ppq 6.0 instead of waiting for ppq 8.0"
+    );
+}
+
+#[test]
+fn timed_follow_fires_on_bar_eight_with_nonzero_bar_phase() {
+    let mut c1 = following(1, FollowAction::Next);
+    c1.follow_after_bars = 8;
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Session,
+        vec![c1, clip(2)],
+        grid(&[&[Some(1)], &[Some(2)]], LaunchQuantize::Bar),
+    ));
+
+    // Realistic 60 fps bar-crossing frames with bar_phase = 0.03 (0.12 beats into a 4/4 bar).
+    let p0 = show.update(
+        &frame(0.12, 2, bar()),
+        &[ControlEvent::LaunchClip { layer: 0, scene: 0 }],
+    );
+    assert_eq!(ids(&p0), vec![Some(1)]);
+
+    for b in 1..=7u32 {
+        let p = show.update(&frame(f64::from(b) * 4.0 + 0.12, 2, bar()), &[]);
+        assert_eq!(ids(&p), vec![Some(1)], "follow action fired early on bar {b}");
+    }
+
+    let p8 = show.update(&frame(8.0 * 4.0 + 0.12, 2, bar()), &[]);
+    assert_eq!(
+        ids(&p8),
+        vec![Some(2)],
+        "follow_after_bars = 8 must fire on bar 8 (not slip to bar 9) when bar_phase = 0.03"
+    );
+}
+
+#[test]
+fn autopilot_bar_crossing_events_do_not_slip_a_bar_with_nonzero_bar_phase() {
+    use mosh_core::{EffectKind, EffectSlot};
+
+    let mosh_clip = |id: u32, mosh: f32| {
+        let mut c = clip(id);
+        c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
+        c
+    };
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Autopilot,
+        vec![
+            mosh_clip(1, 0.45),
+            mosh_clip(2, 0.85),
+            mosh_clip(3, 0.40),
+            mosh_clip(4, 0.65),
+        ],
+        grid(
+            &[&[Some(1)], &[Some(2)], &[Some(3)], &[Some(4)]],
+            LaunchQuantize::Bar,
+        ),
+    ));
+
+    // Bar 0 (bar_phase = 0.03): starts immediately on bar 0.
+    let p0 = show.update(&frame(0.12, 1, bar()), &[]);
+    assert_eq!(ids(&p0), vec![Some(1)]);
+
+    // Bar 1 (bar_phase = 0.03): LEVEL_UP switches immediately without slipping to bar 2.
+    let p_up = show.update(&frame(4.12, 3, EventFlags::BAR | EventFlags::LEVEL_UP), &[]);
+    assert_ne!(ids(&p_up), vec![Some(1)], "LEVEL_UP on bar-crossing frame slipped a bar");
+    let after_up = ids(&p_up);
+
+    // Bar 2 (bar_phase = 0.03): BREAKDOWN switches immediately without slipping to bar 3.
+    let p_bd = show.update(&frame(8.12, 1, EventFlags::BAR | EventFlags::BREAKDOWN), &[]);
+    assert_ne!(ids(&p_bd), after_up, "BREAKDOWN on bar-crossing frame slipped a bar");
+    let after_bd = ids(&p_bd);
+
+    // Bars 3..=10 (bar_phase = 0.03): 8 bars later, PHRASE evolves immediately on bar 11.
+    for b in 3..=10u32 {
+        show.update(&frame(f64::from(b) * 4.0 + 0.12, 1, bar()), &[]);
+    }
+    let p_phrase = show.update(&frame(11.0 * 4.0 + 0.12, 1, EventFlags::BAR | EventFlags::PHRASE), &[]);
+    assert_ne!(
+        ids(&p_phrase),
+        after_bd,
+        "PHRASE evolve on bar-crossing frame slipped a bar"
+    );
 }
