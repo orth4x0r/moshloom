@@ -12,6 +12,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::budget::{BudgetWatch, WARMUP_FRAMES};
 use crate::core::{AppCore, AudioCaptureConfig, Lamps, Status};
+use crate::editor::model::NoteSeverity;
 use crate::monitor::{LayerMix, MasterMix};
 use crate::preview::{
     PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT, Picture, PreviewClock, ThumbQueue, ThumbRequest,
@@ -31,6 +32,45 @@ const ERROR_REPEAT: Duration = Duration::from_secs(10);
 const IDLE_TICK: Duration = Duration::from_millis(16);
 const HIDDEN_AUDIO_TICK: Duration = Duration::from_millis(40);
 const DEEP_IDLE_TICK: Duration = Duration::from_millis(100);
+const EDIT_IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether low-power 12 FPS idle throttling is allowed at `now`.
+///
+/// Returns `false` for 2 seconds after a live project, control, selection, or mix edit so
+/// parameter tweaks render responsively even while audio transport is stopped and silent.
+pub(crate) fn idle_allowed(last_edit: Option<Instant>, now: Instant) -> bool {
+    last_edit.is_none_or(|at| now.saturating_duration_since(at) >= EDIT_IDLE_GRACE)
+}
+
+/// Apply a UI `MasterMix` update only when `base_rev >= current_rev`, preventing a stale UI frame
+/// from overwriting a concurrent MIDI Blackout/Hold/Crossfader change.
+pub(crate) fn apply_ui_master_mix(
+    current_rev: u64,
+    current: &mut MasterMix,
+    base_rev: u64,
+    next: MasterMix,
+) -> bool {
+    if base_rev < current_rev || *current == next {
+        return false;
+    }
+    *current = next;
+    true
+}
+
+/// Apply a UI `LayerMix` update only when `base_rev >= current_rev`, preventing a stale UI frame
+/// from overwriting a concurrent MIDI Bypass/Solo toggle.
+pub(crate) fn apply_ui_layer_mix(
+    current_rev: u64,
+    current: &mut LayerMix,
+    base_rev: u64,
+    next: LayerMix,
+) -> bool {
+    if base_rev < current_rev || *current == next {
+        return false;
+    }
+    *current = next;
+    true
+}
 
 fn target_pacer_fps(base_fps: u32, budget: PowerBudget) -> u32 {
     if base_fps == 0 {
@@ -62,9 +102,9 @@ pub(super) enum Command {
     /// A control event from the control window (a launch, a stop, a live parameter).
     Control(ControlEvent),
     /// Live master output controls (opacity, blackout, hold, monitor source).
-    SetMasterMix(MasterMix),
+    SetMasterMix { base_rev: u64, mix: MasterMix },
     /// Per-layer performance mix overrides (bypass, solo).
-    SetLayerMix(LayerMix),
+    SetLayerMix { base_rev: u64, mix: LayerMix },
     /// Currently selected clip in the editor, for MonitorSource::SelectedClip.
     SetSelectedClip(Option<ClipId>),
     /// Tap-tempo beat pulse.
@@ -128,8 +168,8 @@ pub enum UserEvent {
     SurfaceLost,
     /// A line for the terminal (a recovered error, a missing device).
     Note(String),
-    /// A user-visible status bar notification (e.g. song loaded / queued).
-    StatusNote(String),
+    /// A user-visible status bar notification (e.g. song loaded / queued, recording error).
+    StatusNote(NoteSeverity, String),
     /// One frame of the stage preview.
     Preview(Picture),
     /// A clip thumbnail, or `None` when that look has no picture.
@@ -139,7 +179,11 @@ pub enum UserEvent {
     /// A MIDI controller binding captured during MIDI Learn mode.
     MidiLearned(MidiBinding),
     /// Live mix state updated by MIDI controller events (crossfader, blackout, bypass, solo).
-    SyncMix(MasterMix, LayerMix),
+    SyncMix {
+        rev: u64,
+        master: MasterMix,
+        layer_mix: LayerMix,
+    },
     /// Default transition duration adjusted live by MIDI controller.
     SyncDefaultTransitionBeats(f32),
     /// Clip parameter adjusted live by an external MIDI controller.
@@ -201,6 +245,10 @@ pub(super) struct RenderThread {
     size: (u32, u32),
     master: MasterMix,
     layer_mix: LayerMix,
+    /// Monotonic revision incremented on render-thread/MIDI mix mutations to reject stale UI overwrites.
+    mix_rev: u64,
+    /// Timestamp of the last live project/control/mix/selection edit (holds off 12 FPS idle throttling).
+    last_edit_at: Option<Instant>,
     selected_clip: Option<ClipId>,
     rx: Receiver<Command>,
     proxy: EventLoopProxy<UserEvent>,
@@ -311,6 +359,8 @@ impl RenderThread {
                 ..MasterMix::default()
             },
             layer_mix,
+            mix_rev: 0,
+            last_edit_at: None,
             selected_clip: None,
             rx,
             proxy,
@@ -474,6 +524,7 @@ impl RenderThread {
             }
             Command::SetMode(mode) => self.core.set_mode(mode),
             Command::SetProject(project) => {
+                self.last_edit_at = Some(Instant::now());
                 self.videos.retain_clips(&project.clips);
                 let old_scales = self.effective_scales();
                 self.project_layers = project.session.layers.clone();
@@ -503,9 +554,12 @@ impl RenderThread {
                 let before_mix = self.layer_mix;
                 self.layer_mix.clamp_layers(self.project_layers.len());
                 if self.layer_mix != before_mix {
-                    let _ = self
-                        .proxy
-                        .send_event(UserEvent::SyncMix(self.master, self.layer_mix));
+                    self.mix_rev = self.mix_rev.wrapping_add(1);
+                    let _ = self.proxy.send_event(UserEvent::SyncMix {
+                        rev: self.mix_rev,
+                        master: self.master,
+                        layer_mix: self.layer_mix,
+                    });
                 }
                 self.core.update_project(project);
                 if self.master.hold {
@@ -513,19 +567,22 @@ impl RenderThread {
                     self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                 }
             }
-            Command::Control(event) => self.core.queue_control(event),
-            Command::SetMasterMix(master) => {
-                if self.master != master {
-                    self.master = master;
+            Command::Control(event) => {
+                self.last_edit_at = Some(Instant::now());
+                self.core.queue_control(event);
+            }
+            Command::SetMasterMix { base_rev, mix } => {
+                self.last_edit_at = Some(Instant::now());
+                if apply_ui_master_mix(self.mix_rev, &mut self.master, base_rev, mix) {
                     self.hold_dirty = true;
-                    if master.hold {
+                    if self.master.hold {
                         self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
                     }
                 }
             }
-            Command::SetLayerMix(layer_mix) => {
-                if self.layer_mix != layer_mix {
-                    self.layer_mix = layer_mix;
+            Command::SetLayerMix { base_rev, mix } => {
+                self.last_edit_at = Some(Instant::now());
+                if apply_ui_layer_mix(self.mix_rev, &mut self.layer_mix, base_rev, mix) {
                     self.hold_dirty = true;
                     if self.master.hold {
                         self.hold_flush_frames = mosh_render::READBACK_DELAY as u8 + 2;
@@ -533,6 +590,7 @@ impl RenderThread {
                 }
             }
             Command::SetSelectedClip(selected) => {
+                self.last_edit_at = Some(Instant::now());
                 if self.selected_clip != selected {
                     self.selected_clip = selected;
                     if self.master.hold {
@@ -607,8 +665,17 @@ impl RenderThread {
                 info,
                 play_now,
             } => {
+                let has_grid = !info.warp_markers.is_empty() || info.bpm.is_some();
                 match self.song_deck.load_asd(audio, info, play_now) {
-                    AsdLoadOutcome::Attached(msg) | AsdLoadOutcome::Loading(msg) => {
+                    AsdLoadOutcome::Attached(msg) => {
+                        self.core.set_manual_bpm(None, Instant::now());
+                        self.status_note(msg);
+                        self.send_song_state(true);
+                    }
+                    AsdLoadOutcome::Loading(msg) => {
+                        if has_grid {
+                            self.core.set_manual_bpm(None, Instant::now());
+                        }
                         self.status_note(msg);
                         self.send_song_state(true);
                     }
@@ -617,7 +684,7 @@ impl RenderThread {
                         self.status_note(message);
                     }
                     AsdLoadOutcome::Unusable(msg) => {
-                        self.status_note(msg);
+                        self.status_note_with(NoteSeverity::Warn, msg);
                     }
                 }
             }
@@ -696,7 +763,11 @@ impl RenderThread {
         }
         let frame_start = Instant::now();
         for msg in self.song_deck.poll() {
-            self.status_note(msg);
+            if msg.starts_with("could not load song ") {
+                self.status_note_with(NoteSeverity::Error, msg);
+            } else {
+                self.status_note(msg);
+            }
         }
         let song_changes = self.song_deck.song_changes();
         if song_changes != self.last_song_changes {
@@ -799,9 +870,12 @@ impl RenderThread {
                 }
             }
             if mix_dirty {
-                let _ = self
-                    .proxy
-                    .send_event(UserEvent::SyncMix(self.master, self.layer_mix));
+                self.mix_rev = self.mix_rev.wrapping_add(1);
+                let _ = self.proxy.send_event(UserEvent::SyncMix {
+                    rev: self.mix_rev,
+                    master: self.master,
+                    layer_mix: self.layer_mix,
+                });
             }
         }
 
@@ -835,8 +909,14 @@ impl RenderThread {
             && let Some(rec) = self.recorder.take()
         {
             match rec.finish() {
-                Ok(_) => self.note("MP4 recording stopped unexpectedly".to_string()),
-                Err(err) => self.note(format!("MP4 recording stopped (encoder error): {err}")),
+                Ok(_) => self.status_note_with(
+                    NoteSeverity::Error,
+                    "MP4 recording stopped unexpectedly".to_string(),
+                ),
+                Err(err) => self.status_note_with(
+                    NoteSeverity::Error,
+                    format!("MP4 recording stopped (encoder error): {err}"),
+                ),
             }
             self.send_stream_state();
         }
@@ -857,7 +937,10 @@ impl RenderThread {
             && self.master.hold
             && self.hold_flush_frames == 0
             && !thumb_work;
-        let low_power_wait = frame.low_power_idle && !export_active && !thumb_work;
+        let low_power_wait = frame.low_power_idle
+            && !export_active
+            && !thumb_work
+            && idle_allowed(self.last_edit_at, frame_start);
         let offscreen_due = if offscreen_idle || offscreen_held {
             false
         } else if low_power_wait {
@@ -962,7 +1045,7 @@ impl RenderThread {
                         }
                         if let Some(key) = outcome.thumb_failed {
                             self.thumb_queue.settled(key);
-                            self.note_once(format!(
+                            self.status_error_once(format!(
                                 "thumbnail of {} could not be drawn",
                                 asked.as_deref().unwrap_or("a clip")
                             ));
@@ -1118,8 +1201,14 @@ impl RenderThread {
     }
 
     fn status_note(&self, text: String) {
+        self.status_note_with(NoteSeverity::Info, text);
+    }
+
+    fn status_note_with(&self, severity: NoteSeverity, text: String) {
         self.note(text.clone());
-        let _ = self.proxy.send_event(UserEvent::StatusNote(text));
+        let _ = self
+            .proxy
+            .send_event(UserEvent::StatusNote(severity, text));
     }
 
     fn send_stream_state(&self) {
@@ -1150,7 +1239,10 @@ impl RenderThread {
                     },
                     path.display()
                 )),
-                Err(err) => self.status_note(format!("MP4 finalize error: {err}")),
+                Err(err) => self.status_note_with(
+                    NoteSeverity::Error,
+                    format!("MP4 finalize error: {err}"),
+                ),
             }
         } else {
             let path = recording_output_path(self.settings.record_dir.as_deref());
@@ -1172,7 +1264,10 @@ impl RenderThread {
                     ));
                     self.recorder = Some(rec);
                 }
-                Err(err) => self.status_note(format!("could not start MP4 recording: {err}")),
+                Err(err) => self.status_note_with(
+                    NoteSeverity::Error,
+                    format!("could not start MP4 recording: {err}"),
+                ),
             }
         }
         self.sync_effective_slots(&old_scales);
@@ -1197,7 +1292,10 @@ impl RenderThread {
                     self.status_note(msg);
                     self.virtual_out = Some(vout);
                 }
-                Err(err) => self.status_note(format!("could not open virtual output: {err}")),
+                Err(err) => self.status_note_with(
+                    NoteSeverity::Error,
+                    format!("could not open virtual output: {err}"),
+                ),
             }
         }
         self.sync_effective_slots(&old_scales);
@@ -1355,6 +1453,18 @@ impl RenderThread {
         if repeat {
             self.last_error = Some((now, text.clone()));
             self.note(text);
+        }
+    }
+
+    fn status_error_once(&mut self, text: String) {
+        let now = Instant::now();
+        let repeat = self
+            .last_error
+            .as_ref()
+            .is_none_or(|(at, last)| *last != text || at.elapsed() >= ERROR_REPEAT);
+        if repeat {
+            self.last_error = Some((now, text.clone()));
+            self.status_note_with(NoteSeverity::Error, text);
         }
     }
 
@@ -1561,6 +1671,65 @@ mod tests {
         };
         let untouched = downscale_preview_picture(small.clone(), PREVIEW_WIDTH);
         assert_eq!(untouched, small);
+    }
+
+    #[test]
+    fn idle_allowed_holds_off_for_two_seconds_after_edit() {
+        let t0 = Instant::now();
+        assert!(idle_allowed(None, t0));
+        assert!(!idle_allowed(Some(t0), t0));
+        assert!(!idle_allowed(Some(t0), t0 + Duration::from_millis(1999)));
+        assert!(idle_allowed(Some(t0), t0 + Duration::from_secs(2)));
+        assert!(idle_allowed(Some(t0), t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn ui_mix_update_rejects_stale_revision_after_midi_change() {
+        // Render thread starts at mix_rev = 0; MIDI toggles Blackout and Hold, bumping rev to 1.
+        let mut master = MasterMix {
+            blackout: true,
+            hold: true,
+            opacity: 1.0,
+            ..MasterMix::default()
+        };
+        let render_rev = 1u64;
+
+        // A stale UI slider drag built against base_rev = 0 must NOT overwrite MIDI Blackout/Hold.
+        let stale_ui_master = MasterMix {
+            blackout: false,
+            hold: false,
+            opacity: 0.75,
+            ..MasterMix::default()
+        };
+        assert!(!apply_ui_master_mix(render_rev, &mut master, 0, stale_ui_master));
+        assert!(master.blackout);
+        assert!(master.hold);
+        assert!((master.opacity - 1.0).abs() < 1e-6);
+
+        // Once the UI processes SyncMix { rev: 1, .. } and sends base_rev = 1, the edit applies.
+        let synced_ui_master = MasterMix {
+            blackout: true,
+            hold: true,
+            opacity: 0.75,
+            ..MasterMix::default()
+        };
+        assert!(apply_ui_master_mix(render_rev, &mut master, 1, synced_ui_master));
+        assert!(master.blackout);
+        assert!(master.hold);
+        assert!((master.opacity - 0.75).abs() < 1e-6);
+
+        // Same protection for LayerMix (MIDI bypass/solo toggle vs stale UI update).
+        let mut layer_mix = LayerMix::default();
+        layer_mix.toggle_bypass(0);
+        let stale_layer_mix = LayerMix::default();
+        assert!(!apply_ui_layer_mix(render_rev, &mut layer_mix, 0, stale_layer_mix));
+        assert!(layer_mix.bypass[0]);
+
+        let mut synced_layer_mix = layer_mix;
+        synced_layer_mix.toggle_solo(1);
+        assert!(apply_ui_layer_mix(render_rev, &mut layer_mix, 1, synced_layer_mix));
+        assert!(layer_mix.bypass[0]);
+        assert!(layer_mix.solo[1]);
     }
 }
 
