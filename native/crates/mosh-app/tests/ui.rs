@@ -18,8 +18,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
-use mosh_app::core::{SourceKind, SourceName, Status, default_project};
-use mosh_app::editor::model::{ClipSource, SpanRef};
+use mosh_app::core::{SourceKind, SourceName, Status, TempoSource, default_project};
+use mosh_app::editor::model::{ClipSource, NoteSeverity, SpanRef};
 use mosh_app::editor::ui::{self, EditorUi, UiAction};
 use mosh_app::editor::{Command, EditorModel, View, theme};
 use mosh_app::preview::Picture;
@@ -198,10 +198,54 @@ struct Harness {
     textures: HashMap<egui::TextureId, (usize, usize, Vec<egui::Color32>)>,
 }
 
+struct DrawnText {
+    text: String,
+    rect: Rect,
+}
+
 struct FrameOut {
     commands: Vec<Command>,
     primitives: Vec<egui::ClippedPrimitive>,
     repaint_after: std::time::Duration,
+    texts: Vec<DrawnText>,
+    circles: Vec<(Pos2, egui::Color32)>,
+}
+
+impl FrameOut {
+    fn find_text(&self, needle: &str) -> Option<Rect> {
+        self.texts
+            .iter()
+            .find(|item| item.text == needle)
+            .map(|item| item.rect)
+    }
+
+    fn contains_text(&self, needle: &str) -> bool {
+        self.texts.iter().any(|item| item.text.contains(needle))
+    }
+}
+
+fn collect_shapes(
+    shape: &egui::epaint::Shape,
+    texts: &mut Vec<DrawnText>,
+    circles: &mut Vec<(Pos2, egui::Color32)>,
+) {
+    match shape {
+        egui::epaint::Shape::Text(text) => {
+            texts.push(DrawnText {
+                text: text.galley.text().to_string(),
+                rect: text.visual_bounding_rect(),
+            });
+        }
+        egui::epaint::Shape::Circle(circle) => {
+            circles.push((circle.center, circle.fill));
+        }
+        egui::epaint::Shape::Vec(items) => {
+            for item in items {
+                collect_shapes(item, texts, circles);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Harness {
@@ -271,11 +315,18 @@ impl Harness {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
+        let mut texts = Vec::new();
+        let mut circles = Vec::new();
+        for clipped in &output.shapes {
+            collect_shapes(&clipped.shape, &mut texts, &mut circles);
+        }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         FrameOut {
             commands,
             primitives,
             repaint_after,
+            texts,
+            circles,
         }
     }
 
@@ -414,12 +465,30 @@ fn the_keyboard_does_what_the_overlay_says() {
     assert_eq!(out.commands, vec![Command::SetBrowser(false)]);
     let out = harness.key(&model, Key::Num3, Modifiers::NONE);
     assert_eq!(out.commands, vec![Command::LaunchScene(2)]);
+    // 0 is a no-op when nothing is playing.
+    let out = harness.key(&model, Key::Num0, Modifiers::NONE);
+    assert!(out.commands.is_empty(), "0 should no-op when nothing is playing");
+    assert_eq!(harness.state.stop_all_armed_at, None);
+    // When layers are playing, first 0 press arms confirmation; second 0 press within 2s stops all.
+    model.set_status(busy_status(&model, 16.0));
+    let out = harness.key(&model, Key::Num0, Modifiers::NONE);
+    assert!(
+        out.commands.is_empty(),
+        "first 0 press while playing must arm confirmation rather than stopping immediately"
+    );
+    assert!(harness.state.stop_all_armed_at.is_some());
+    assert!(
+        out.contains_text("Press 0 again within 2s to stop all layers"),
+        "arming 0 must show confirmation toast"
+    );
     let out = harness.key(&model, Key::Num0, Modifiers::NONE);
     assert_eq!(
         out.commands,
         (0..4).map(Command::StopLayer).collect::<Vec<_>>(),
-        "0 stops every layer"
+        "second 0 press within 2s stops every layer"
     );
+    assert_eq!(harness.state.stop_all_armed_at, None);
+    model.set_status(Status::default());
     let out = harness.key(&model, Key::M, Modifiers::NONE);
     assert_eq!(out.commands, vec![Command::SetMode(ShowMode::Arrangement)]);
     let out = harness.key(&model, Key::Z, Modifiers::COMMAND);
@@ -2353,5 +2422,360 @@ fn songs_tab_exposes_asd_warp_button_and_strip() {
     assert!(
         find_pick_asd(&mut harness, &model, browser.center().x, 108..=136),
         "expected active `.asd` strip in Now Playing card to emit PickAsdFile"
+    );
+}
+
+#[test]
+fn bpm_click_away_unchanged_never_overrides_and_manual_badge_resets_to_auto() {
+    let mut model = demo_project();
+    let mut status = busy_status(&model, 16.0);
+    status.tempo_bpm = 127.6;
+    status.tempo_source = TempoSource::Audio;
+    status.manual_bpm = false;
+    model.set_status(status);
+
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    let out = harness.idle(&model);
+
+    // (a) Readout shows one decimal place ("127.6"); clicking BPM then clicking elsewhere
+    // unchanged must NOT emit SetManualBpm.
+    let bpm_rect = out
+        .find_text("127.6")
+        .expect("BPM readout should render with one decimal place (127.6)");
+    assert!(out.contains_text("AUDIO"), "Audio tempo source pill should render");
+
+    let bpm_pos = bpm_rect.center();
+    harness.pointer(&model, bpm_pos, None);
+    harness.pointer(&model, bpm_pos, Some(true));
+    harness.pointer(&model, bpm_pos, Some(false));
+    assert!(harness.state.bpm_edit_open, "clicking BPM should open inline editor");
+    assert_eq!(harness.state.bpm_edit_seed, "127.6");
+
+    // Let the inline TextEdit render and hold focus, then click elsewhere unchanged.
+    harness.idle(&model);
+    let elsewhere = Pos2::new(640.0, 400.0);
+    harness.pointer(&model, elsewhere, None);
+    harness.pointer(&model, elsewhere, Some(true));
+    harness.pointer(&model, elsewhere, Some(false));
+    harness.idle(&model);
+
+    assert!(!harness.state.bpm_edit_open, "clicking elsewhere should close BPM editor");
+    let actions = std::mem::take(&mut harness.state.actions);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, UiAction::SetManualBpm(_))),
+        "clicking BPM and clicking away unchanged must never emit SetManualBpm, got {actions:?}"
+    );
+
+    // (b) TempoSource::Manual displays clickable "MANUAL ×" badge; clicking emits SetManualBpm(None).
+    status.tempo_source = TempoSource::Manual;
+    status.manual_bpm = true;
+    model.set_status(status);
+    let out = harness.idle(&model);
+    let manual_rect = out
+        .find_text("MANUAL ×")
+        .expect("TempoSource::Manual should render clickable 'MANUAL ×' pill");
+    let p = manual_rect.center();
+    harness.pointer(&model, p, None);
+    harness.pointer(&model, p, Some(true));
+    harness.pointer(&model, p, Some(false));
+    let actions = std::mem::take(&mut harness.state.actions);
+    assert!(
+        actions.contains(&UiAction::SetManualBpm(None)),
+        "clicking 'MANUAL ×' must emit SetManualBpm(None), got {actions:?}"
+    );
+
+    // Fallback when a caller sets manual_bpm: true while leaving tempo_source at default (Audio).
+    status.tempo_source = TempoSource::Audio;
+    status.manual_bpm = true;
+    model.set_status(status);
+    let out = harness.idle(&model);
+    assert!(
+        out.find_text("MANUAL ×").is_some(),
+        "manual_bpm: true fallback should still render 'MANUAL ×'"
+    );
+}
+
+#[test]
+fn top_bar_compact_labels_and_1280_song_priority() {
+    let laptop = ui::top_bar_plan(1280.0);
+    assert!(
+        laptop.song > 0.0 && !laptop.frame,
+        "at 1280 px song must stay visible while GPU/CPU frame ms yields first: {laptop:?}"
+    );
+
+    let model = demo_project();
+    let mut harness = Harness::new((833.0, 827.0));
+    harness.idle(&model);
+    let out = harness.idle(&model);
+    assert!(out.find_text("Arr").is_some(), "compact label 'Arr' should render");
+    assert!(out.find_text("Deck").is_some(), "compact VIEW label 'Deck' should render");
+    assert!(out.find_text("Man").is_some(), "compact mode label 'Man' should render");
+    assert!(out.find_text("Auto").is_some(), "compact mode label 'Auto' should render");
+    assert!(
+        out.find_text("Time").is_none(),
+        "ambiguous compact label 'Time' must never appear"
+    );
+}
+
+#[test]
+fn narrow_width_833_keeps_compact_output_monitor_strip_and_blackout() {
+    let model = demo_project();
+    let mut harness = Harness::new((833.0, 827.0));
+    harness.idle(&model);
+    let out = harness.idle(&model);
+
+    assert_eq!(ui::monitor_dock_width(833.0, true), 0.0);
+    assert!(
+        harness.state.preview_shown,
+        "at 833 px compact Output Monitor strip must keep state.preview_shown = true"
+    );
+    let blk_rect = out
+        .find_text("BLK")
+        .expect("compact Output Monitor strip at 833 px must render a BLK Blackout button");
+    assert!(
+        out.find_text("HOLD").is_some(),
+        "compact Output Monitor strip at 833 px must render a HOLD button"
+    );
+
+    let p = blk_rect.center();
+    harness.pointer(&model, p, None);
+    harness.pointer(&model, p, Some(true));
+    harness.pointer(&model, p, Some(false));
+    assert!(
+        harness.state.master.blackout,
+        "clicking BLK in compact monitor strip must toggle blackout"
+    );
+    let actions = std::mem::take(&mut harness.state.actions);
+    assert!(
+        actions.contains(&UiAction::SetMasterMix(harness.state.master)),
+        "clicking BLK must emit UiAction::SetMasterMix, got {actions:?}"
+    );
+}
+
+#[test]
+fn autopilot_layer_2_at_level_1_renders_gated_badge() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    model.apply(Command::SetMode(ShowMode::Autopilot)).expect("autopilot");
+    let mut status = busy_status(&model, 16.0);
+    status.level = 1;
+    model.set_status(status);
+
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    let out = harness.idle(&model);
+
+    let gated_rects: Vec<Rect> = out
+        .texts
+        .iter()
+        .filter(|t| t.text == "gated")
+        .map(|t| t.rect)
+        .collect();
+    assert!(
+        !gated_rects.is_empty(),
+        "expected 'gated' badge in Autopilot on Layer 2+ at Level 1"
+    );
+    let layer1_opacity = harness.state.header_probe[0].planned.opacity;
+    let layer2_opacity = harness.state.header_probe[1].planned.opacity;
+    assert!(
+        !gated_rects.iter().any(|r| layer1_opacity.intersects(*r)),
+        "Layer 1 must never show 'gated'"
+    );
+    assert!(
+        gated_rects.iter().any(|r| layer2_opacity.intersects(*r)),
+        "Layer 2 header opacity control should show 'gated' in Autopilot at Level 1"
+    );
+
+    // At Level 2+, Layer 2 is no longer gated.
+    status.level = 2;
+    model.set_status(status);
+    let out_l2 = harness.idle(&model);
+    assert!(
+        out_l2.find_text("gated").is_none(),
+        "'gated' badge must disappear at Level 2+"
+    );
+
+    // In Session mode at Level 1, layers are not gated by Autopilot.
+    status.level = 1;
+    model.set_status(status);
+    model.apply(Command::SetMode(ShowMode::Session)).expect("session mode");
+    let out_sess = harness.idle(&model);
+    assert!(
+        out_sess.find_text("gated").is_none(),
+        "'gated' badge must not appear outside Autopilot mode"
+    );
+}
+
+#[test]
+fn status_bar_severity_recording_coexistence_midi_warn_and_narrow_setup_power() {
+    // (a) "playing song: Piano Solo" via model.note(...) uses NoteSeverity::Info (not warning).
+    let mut model = demo_project();
+    model.note("playing song: Piano Solo");
+    assert_eq!(model.message_severity(), NoteSeverity::Info);
+
+    let mut harness = Harness::new((1280.0, 800.0));
+    let out = harness.idle(&model);
+    let msg_rect = out
+        .find_text("playing song: Piano Solo")
+        .expect("Info note should render in status bar");
+    let dot = out
+        .circles
+        .iter()
+        .find(|(c, _)| (c.y - msg_rect.center().y).abs() < 6.0 && c.x < msg_rect.left() && msg_rect.left() - c.x < 24.0)
+        .expect("status toast dot next to message");
+    assert_eq!(
+        dot.1,
+        theme::ACCENT,
+        "'playing song: Piano Solo' must render with Info (ACCENT) severity, not amber warning"
+    );
+
+    // (b) NoteSeverity::Error remains visible in status bar while state.recording == true.
+    harness.state.recording = true;
+    harness.state.record_elapsed_s = 12.0;
+    model.note_with(NoteSeverity::Error, "MP4 encoder failed: disk full");
+    let out = harness.idle(&model);
+    assert!(
+        out.contains_text("REC 00:12"),
+        "compact RECORDING pill should render in status bar"
+    );
+    assert!(
+        out.find_text("MP4 encoder failed: disk full").is_some(),
+        "Error message must stay visible beside RECORDING pill"
+    );
+    harness.state.recording = false;
+
+    // UX 6: In MIDI Learn mode without a connected MIDI device, clickable "No MIDI device — Setup" pill opens Settings.
+    harness.state.midi_learn_mode = true;
+    harness.state.connected_midi = None;
+    let out = harness.idle(&model);
+    let warn_rect = out
+        .find_text("No MIDI device — Setup")
+        .expect("MIDI Learn mode with no device should render 'No MIDI device — Setup' pill");
+    let p = warn_rect.center();
+    harness.pointer(&model, p, None);
+    harness.pointer(&model, p, Some(true));
+    harness.pointer(&model, p, Some(false));
+    assert!(
+        harness.state.settings_open,
+        "clicking 'No MIDI device — Setup' must open Settings"
+    );
+    assert!(
+        std::mem::take(&mut harness.state.actions).contains(&UiAction::RefreshDevices),
+        "clicking 'No MIDI device — Setup' must emit RefreshDevices"
+    );
+
+    // (c) At 833 px width, Setup ("Set") and Power ("ECO") buttons render and are clickable.
+    let mut narrow = Harness::new((833.0, 827.0));
+    narrow.idle(&model);
+    let out = narrow.idle(&model);
+    let set_rect = out
+        .find_text("Set")
+        .expect("compact Setup ('Set') button must render at 833 px");
+    let pwr_rect = out
+        .find_text("ECO")
+        .expect("Power ('ECO') button must render at 833 px");
+
+    narrow.pointer(&model, set_rect.center(), None);
+    narrow.pointer(&model, set_rect.center(), Some(true));
+    narrow.pointer(&model, set_rect.center(), Some(false));
+    assert!(narrow.state.settings_open, "clicking 'Set' at 833 px must open Settings");
+    assert!(
+        std::mem::take(&mut narrow.state.actions).contains(&UiAction::RefreshDevices),
+        "clicking 'Set' must emit RefreshDevices"
+    );
+
+    narrow.state.settings_open = false;
+    narrow.idle(&model);
+    narrow.pointer(&model, pwr_rect.center(), None);
+    narrow.pointer(&model, pwr_rect.center(), Some(true));
+    narrow.pointer(&model, pwr_rect.center(), Some(false));
+    assert!(narrow.state.settings_open, "clicking Power at 833 px must open Settings");
+    assert!(
+        std::mem::take(&mut narrow.state.actions).contains(&UiAction::RefreshDevices),
+        "clicking Power must emit RefreshDevices"
+    );
+}
+
+#[test]
+fn settings_gpu_switch_guard_and_cli_fps_power_resolution() {
+    use mosh_app::monitor::OutputMode;
+    use mosh_app::settings::{GpuChoice, PowerProfile};
+
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 900.0));
+    harness.state.settings_open = true;
+    harness.state.cli_fps = 30;
+    harness.state.settings.power_profile = PowerProfile::Performance;
+    harness.state.settings.gpu_choice = GpuChoice::Auto;
+    harness.state.stage.output_mode = OutputMode::Windowed {
+        width: 1280,
+        height: 720,
+    };
+
+    harness.idle(&model);
+    let modal_center = Pos2::new(640.0, 450.0);
+    // Scroll the Settings modal down so GPU ADAPTER and POWER & BATTERY sections are in view.
+    for _ in 0..4 {
+        harness.frame(
+            &model,
+            vec![
+                Event::PointerMoved(modal_center),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -240.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+        );
+    }
+    let out = harness.idle(&model);
+
+    // B14c: Settings Power section resolves against state.cli_fps (30), not hardcoded 60.
+    assert!(
+        out.contains_text("30 fps"),
+        "Settings Power section must reflect state.cli_fps (30 fps), texts={:?}",
+        out.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+    );
+
+    // UX 7: Clicking a different GPU while output is live stages pending_gpu_choice without immediate teardown.
+    let discrete_rect = out
+        .find_text(GpuChoice::Discrete.label())
+        .expect("Discrete GPU option in Settings modal");
+    harness.pointer(&model, discrete_rect.center(), None);
+    harness.pointer(&model, discrete_rect.center(), Some(true));
+    harness.pointer(&model, discrete_rect.center(), Some(false));
+    assert_eq!(harness.state.pending_gpu_choice, Some(GpuChoice::Discrete));
+    assert_eq!(harness.state.settings.gpu_choice, GpuChoice::Auto);
+    assert!(
+        !harness
+            .state
+            .actions
+            .iter()
+            .any(|a| matches!(a, UiAction::UpdateSettings(_))),
+        "live output must stage GPU change instead of emitting UpdateSettings immediately"
+    );
+
+    let out = harness.idle(&model);
+    let apply_rect = out
+        .find_text("Apply GPU switch (rebuilds stage)")
+        .expect("confirm button should render for staged GPU switch");
+    harness.pointer(&model, apply_rect.center(), None);
+    harness.pointer(&model, apply_rect.center(), Some(true));
+    harness.pointer(&model, apply_rect.center(), Some(false));
+    assert_eq!(harness.state.pending_gpu_choice, None);
+    assert_eq!(harness.state.settings.gpu_choice, GpuChoice::Discrete);
+    assert!(
+        harness
+            .state
+            .actions
+            .iter()
+            .any(|a| matches!(a, UiAction::UpdateSettings(s) if s.gpu_choice == GpuChoice::Discrete)),
+        "clicking Apply GPU switch must emit UpdateSettings with Discrete GPU"
     );
 }

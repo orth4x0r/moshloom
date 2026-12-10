@@ -22,6 +22,8 @@ use crate::preview::fit;
 pub const WIDTH: f32 = 268.0;
 /// Minimum control-window width before the Output Monitor auto-docks on the right.
 pub const MIN_WINDOW_WIDTH: f32 = 1020.0;
+/// Height of the compact Output Monitor strip shown when the right dock hides on narrow widths.
+pub const COMPACT_STRIP_HEIGHT: f32 = 40.0;
 
 const TRANSITIONS: [(TransitionKind, &str); 5] = [
     (TransitionKind::Cut, "Cut"),
@@ -40,6 +42,250 @@ pub fn dock_width(window_width: f32, open: bool) -> f32 {
         WIDTH
     } else {
         0.0
+    }
+}
+
+/// Compact horizontal Output Monitor strip rendered on narrow windows (`< MIN_WINDOW_WIDTH`,
+/// e.g. 833 px) so the performer keeps live visual feedback, emergency Blackout/Hold, and
+/// Master Opacity even when the right-hand dock collapses.
+pub fn draw_compact_strip(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    let rect = ui.max_rect();
+    let painter = ui.painter().clone();
+    painter.hline(rect.x_range(), rect.top(), theme::line());
+
+    let pad = 8.0;
+    let gap = 6.0;
+    let mut x = rect.left() + pad;
+    let cy = rect.center().y;
+    let ctrl_h = 24.0;
+    let ctrl_top = cy - ctrl_h * 0.5;
+
+    // 1. Mini 16:9 live preview viewport.
+    let vp_h = (rect.height() - 8.0).clamp(24.0, 34.0);
+    let vp_w = (vp_h * 16.0 / 9.0).round();
+    let vp = Rect::from_min_size(Pos2::new(x, cy - vp_h * 0.5), Vec2::new(vp_w, vp_h));
+    let on = state.preview_enabled();
+    let vp_resp = ui
+        .interact(vp, ui.scope_id().with("compact_monitor_preview"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if on {
+            "Live stage preview (click or P to pause)"
+        } else {
+            "Stage preview paused (click or P to resume)"
+        });
+    painter.rect_filled(vp, 3.0, Color32::from_rgb(8, 9, 12));
+    match state.preview.as_ref() {
+        Some((texture, aspect)) if on => {
+            let (dx, dy, w, h) = fit(*aspect, (vp.width(), vp.height()));
+            let picture = Rect::from_min_size(vp.min + Vec2::new(dx, dy), Vec2::new(w, h));
+            painter.image(
+                texture.id(),
+                picture,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        _ => {
+            painter.text(
+                vp.center(),
+                Align2::CENTER_CENTER,
+                if on { "stage" } else { "paused" },
+                theme::tiny(),
+                theme::FAINT,
+            );
+        }
+    }
+    if state.master.blackout {
+        painter.rect_filled(vp, 3.0, theme::alpha(Color32::BLACK, 0.78));
+        painter.text(vp.center(), Align2::CENTER_CENTER, "BLK", theme::tiny(), theme::DANGER);
+    }
+    let vp_stroke = if state.master.blackout || state.recording {
+        Stroke::new(1.5, theme::DANGER)
+    } else if state.master.hold {
+        Stroke::new(1.5, theme::AMBER)
+    } else if vp_resp.hovered() {
+        Stroke::new(1.0, theme::FAINT)
+    } else {
+        theme::line()
+    };
+    painter.rect_stroke(vp, 3.0, vp_stroke, StrokeKind::Inside);
+    if vp_resp.clicked() {
+        state.preview_on = Some(!on);
+    }
+    state.preview_shown |= on;
+    x = vp.right() + gap + 2.0;
+
+    let mut master_changed = false;
+
+    // 2. Program / Selected Clip monitor source switch.
+    let src_w = 88.0;
+    let src_rect = Rect::from_min_size(Pos2::new(x, ctrl_top), Vec2::new(src_w, ctrl_h));
+    let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
+    if let Some(index) = widgets::segmented(
+        ui,
+        src_rect,
+        "compact_monitor_source",
+        &["Stage", "Clip"],
+        sources
+            .iter()
+            .position(|s| *s == state.master.monitor_source),
+        &[
+            "Show composited stage program output",
+            "Preview currently selected clip",
+        ],
+    ) {
+        state.master.monitor_source = sources[index];
+        master_changed = true;
+    }
+    x = src_rect.right() + gap;
+
+    // 3. Emergency BLK (Blackout) toggle.
+    let bo_w = 46.0;
+    let bo_rect = Rect::from_min_size(Pos2::new(x, ctrl_top), Vec2::new(bo_w, ctrl_h));
+    let bo_clicked = pill_toggle(
+        ui,
+        bo_rect,
+        "compact_master_bo",
+        "BLK",
+        state.master.blackout,
+        theme::DANGER,
+        theme::ON_ACCENT,
+        "Instant master blackout (Shift+B)",
+    );
+    if !midi_learn_overlay(
+        ui,
+        bo_rect,
+        state,
+        model,
+        "compact_mon_bo",
+        ControlEvent::ToggleBlackout,
+        out,
+    ) && bo_clicked
+    {
+        state.master.blackout = !state.master.blackout;
+        master_changed = true;
+    }
+    x = bo_rect.right() + 4.0;
+
+    // 4. HOLD (Freeze) toggle.
+    let hold_w = 50.0;
+    let hold_rect = Rect::from_min_size(Pos2::new(x, ctrl_top), Vec2::new(hold_w, ctrl_h));
+    let hold_clicked = pill_toggle(
+        ui,
+        hold_rect,
+        "compact_master_hold",
+        "HOLD",
+        state.master.hold,
+        theme::AMBER,
+        theme::ON_ACCENT,
+        "Freeze visual output on current frame (Shift+H)",
+    );
+    if !midi_learn_overlay(
+        ui,
+        hold_rect,
+        state,
+        model,
+        "compact_mon_hold",
+        ControlEvent::ToggleHold,
+        out,
+    ) && hold_clicked
+    {
+        state.master.hold = !state.master.hold;
+        master_changed = true;
+    }
+    x = hold_rect.right() + gap + 2.0;
+
+    // 5. Compact Master Opacity drag bar.
+    let right_limit = rect.right() - pad;
+    let op_w = (right_limit - x).clamp(80.0, 168.0);
+    if x + 60.0 <= right_limit {
+        let op_rect = Rect::from_min_size(Pos2::new(x, ctrl_top), Vec2::new(op_w.min(right_limit - x), ctrl_h));
+        let next_opacity =
+            master_fader(ui, op_rect, state.master.opacity, state.master.blackout);
+        if !midi_learn_overlay(
+            ui,
+            op_rect,
+            state,
+            model,
+            "compact_mon_master_op",
+            ControlEvent::SetMasterOpacity(1.0),
+            out,
+        ) && let Some(opacity) = next_opacity
+        {
+            state.master.opacity = opacity;
+            master_changed = true;
+        }
+        x = op_rect.right() + gap + 2.0;
+    }
+
+    // 6. Optional compact A/B crossfader + REC/OBS pills when space permits.
+    let mut rx = right_limit;
+    if rx - x >= 136.0 {
+        let obs_w = 64.0;
+        let obs_rect = Rect::from_min_size(Pos2::new(rx - obs_w, ctrl_top), Vec2::new(obs_w, ctrl_h));
+        if pill_toggle(
+            ui,
+            obs_rect,
+            "compact_shm_out",
+            if state.virtual_out { "OBS: ON" } else { "OBS" },
+            state.virtual_out,
+            theme::ACCENT,
+            theme::ON_ACCENT,
+            "Broadcast live video via Spout2 (\"ilanaVisual\") to OBS, Resolume, or TouchDesigner",
+        ) {
+            state.actions.push(UiAction::ToggleVirtualOut);
+        }
+        rx = obs_rect.left() - 4.0;
+
+        let rec_w = 64.0;
+        let rec_rect = Rect::from_min_size(Pos2::new(rx - rec_w, ctrl_top), Vec2::new(rec_w, ctrl_h));
+        let rec_label = if state.recording {
+            format!("REC {:.0}s", state.record_elapsed_s)
+        } else {
+            "REC MP4".to_string()
+        };
+        if pill_toggle(
+            ui,
+            rec_rect,
+            "compact_rec_mp4",
+            &rec_label,
+            state.recording,
+            theme::DANGER,
+            theme::ON_ACCENT,
+            "Record live GPU output to H.264 MP4 in Videos\\ilanaVisual",
+        ) {
+            state.actions.push(UiAction::ToggleRecording);
+        }
+        rx = rec_rect.left() - gap - 2.0;
+    }
+
+    if rx - x >= 96.0 {
+        let xf_w = (rx - x).min(148.0);
+        let xf_rect = Rect::from_min_size(Pos2::new(x, ctrl_top), Vec2::new(xf_w, ctrl_h));
+        let next_xfade =
+            crossfader_bar(ui, xf_rect, "compact_monitor_xfade", state.master.crossfader);
+        if !midi_learn_overlay(
+            ui,
+            xf_rect,
+            state,
+            model,
+            "compact_mon_xfade",
+            ControlEvent::SetCrossfader(0.5),
+            out,
+        ) && let Some(v) = next_xfade
+        {
+            state.master.crossfader = v;
+            master_changed = true;
+        }
+    }
+
+    if master_changed {
+        state.actions.push(UiAction::SetMasterMix(state.master));
     }
 }
 
