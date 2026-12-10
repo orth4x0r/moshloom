@@ -8,6 +8,7 @@ use crate::editor::theme;
 use crate::editor::ui::{
     EditorUi, PendingDestructive, UiAction, draw_modal_backdrop, execute_destructive,
 };
+use crate::monitor::OutputMode;
 use crate::settings::{
     AudioCaptureMode, GpuChoice, PowerProfile, RecordResolution, default_record_dir,
 };
@@ -16,6 +17,7 @@ use crate::settings::{
 pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
     if !state.settings_open {
         state.record_dir_draft = None;
+        state.pending_gpu_choice = None;
         return;
     }
     let mut open = state.settings_open;
@@ -336,16 +338,58 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
 
                     // -- 4. GPU ADAPTER PREFERENCE --
                     section_heading(ui, "GPU ADAPTER");
+                    let output_live = state.stage.output_mode != OutputMode::Off
+                        || state.recording
+                        || state.virtual_out;
+                    let displayed_gpu = state
+                        .pending_gpu_choice
+                        .unwrap_or(state.settings.gpu_choice);
                     ui.horizontal_wrapped(|ui| {
                         for choice in [GpuChoice::Auto, GpuChoice::Discrete, GpuChoice::Integrated]
                         {
-                            let sel = state.settings.gpu_choice == choice;
+                            let sel = displayed_gpu == choice;
                             if ui.selectable_label(sel, choice.label()).clicked() && !sel {
-                                state.settings.gpu_choice = choice;
-                                changed = true;
+                                if output_live {
+                                    if choice == state.settings.gpu_choice {
+                                        state.pending_gpu_choice = None;
+                                    } else {
+                                        state.pending_gpu_choice = Some(choice);
+                                    }
+                                } else {
+                                    state.pending_gpu_choice = None;
+                                    state.settings.gpu_choice = choice;
+                                    changed = true;
+                                }
                             }
                         }
                     });
+                    if let Some(pending) = state.pending_gpu_choice {
+                        if !output_live || pending == state.settings.gpu_choice {
+                            state.pending_gpu_choice = None;
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(
+                                                "Apply GPU switch (rebuilds stage)",
+                                            )
+                                            .color(theme::ON_ACCENT),
+                                        )
+                                        .fill(theme::AMBER),
+                                    )
+                                    .clicked()
+                                {
+                                    state.settings.gpu_choice = pending;
+                                    state.pending_gpu_choice = None;
+                                    changed = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    state.pending_gpu_choice = None;
+                                }
+                            });
+                        }
+                    }
                     if !state.gpu_name.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("Active Vulkan GPU: {}", state.gpu_name))
@@ -370,7 +414,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                     let resolved = state.settings.power_profile.resolve(
                         state.on_battery,
                         crate::settings::is_integrated_gpu_name(&state.gpu_name),
-                        60,
+                        state.cli_fps,
                     );
                     let supply = if state.on_battery {
                         match state.battery_percent {
@@ -474,6 +518,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
             }
         }
         state.record_dir_draft = None;
+        state.pending_gpu_choice = None;
     }
 
     if mosh_changed {

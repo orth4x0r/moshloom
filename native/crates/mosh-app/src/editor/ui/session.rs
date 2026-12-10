@@ -183,23 +183,97 @@ fn kind_short(kind: LayerKind) -> &'static str {
 
 /// The opacity control: a thin bar that fills with the value and carries the percentage. Drag
 /// sideways to change it (a pixel is a percent), double-click for 100%.
-fn opacity_bar(ui: &mut egui::Ui, rect: Rect, layer: usize, opacity: f32) -> Option<f32> {
-    let response = ui
-        .interact(rect, ui.scope_id().with(("opacity", layer)), Sense::click_and_drag())
-        .on_hover_text(format!(
+///
+/// When `gated` is true (Autopilot on Layer 2+ at Energy Level 1), renders a subtle amber/dim
+/// `"gated"` badge inside the opacity area with an explanatory tooltip.
+fn opacity_bar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    layer: usize,
+    opacity: f32,
+    gated: bool,
+) -> Option<f32> {
+    let tip = if gated {
+        "Gated by Autopilot energy (Level 1) — Layer 2+ swells on builds, drops, and Level 2+"
+            .to_string()
+    } else {
+        format!(
             "opacity {:.0}%\ndrag left or right, double-click for 100%",
             opacity * 100.0
-        ));
+        )
+    };
+    let response = ui
+        .interact(rect, ui.scope_id().with(("opacity", layer)), Sense::click_and_drag())
+        .on_hover_text(tip);
     let painter = ui.painter();
     let hot = response.hovered() || response.dragged();
-    widgets::fader_body(painter, rect, opacity, hot, theme::DIM);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{:.0}%", opacity * 100.0),
-        theme::small(),
-        theme::TEXT,
+    widgets::fader_body(
+        painter,
+        rect,
+        opacity,
+        hot,
+        if gated { theme::AMBER } else { theme::DIM },
     );
+    if gated {
+        painter.rect_stroke(
+            rect,
+            theme::RADIUS,
+            Stroke::new(1.0, theme::alpha(theme::AMBER, 0.55)),
+            StrokeKind::Inside,
+        );
+        if rect.width() >= 86.0 {
+            let pill_w = 38.0;
+            let pill = Rect::from_min_max(
+                Pos2::new(rect.right() - pill_w - 2.0, rect.top() + 4.0),
+                Pos2::new(rect.right() - 2.0, rect.bottom() - 4.0),
+            );
+            let pct_rect = Rect::from_min_max(rect.min, Pos2::new(pill.left() - 2.0, rect.bottom()));
+            painter.text(
+                pct_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("{:.0}%", opacity * 100.0),
+                theme::small(),
+                theme::DIM,
+            );
+            painter.rect_filled(pill, 3.0, theme::alpha(theme::AMBER_DIM, 0.85));
+            painter.text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                "gated",
+                egui::FontId::proportional(10.0),
+                theme::AMBER,
+            );
+        } else {
+            let top_center = Pos2::new(rect.center().x, rect.top() + 6.5);
+            painter.text(
+                top_center,
+                Align2::CENTER_CENTER,
+                format!("{:.0}%", opacity * 100.0),
+                egui::FontId::proportional(10.0),
+                theme::DIM,
+            );
+            let pill = Rect::from_min_max(
+                Pos2::new(rect.left() + 3.0, rect.top() + 13.0),
+                Pos2::new(rect.right() - 3.0, rect.bottom() - 2.0),
+            );
+            painter.rect_filled(pill, 2.5, theme::alpha(theme::AMBER_DIM, 0.85));
+            painter.text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                "gated",
+                egui::FontId::proportional(9.5),
+                theme::AMBER,
+            );
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.0}%", opacity * 100.0),
+            theme::small(),
+            theme::TEXT,
+        );
+    }
     if response.double_clicked() {
         return Some(1.0);
     }
@@ -393,7 +467,10 @@ pub(super) fn layer_header(
         },
     );
 
-    let next_opacity = opacity_bar(ui, rects.opacity, index, layer.opacity);
+    let gated = model.project().mode == mosh_core::ShowMode::Autopilot
+        && index > 0
+        && status.level <= 1;
+    let next_opacity = opacity_bar(ui, rects.opacity, index, layer.opacity, gated);
     if !midi_learn_overlay(
         ui,
         rects.opacity,

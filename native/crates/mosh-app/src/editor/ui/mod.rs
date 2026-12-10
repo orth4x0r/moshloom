@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use egui::{Align2, Key, Rect, Sense};
 use mosh_core::{ClipId, ClipParams, ControlEvent, EffectKind, LaunchQuantize, ShowMode};
 
-use crate::editor::model::{ClipSource, Command, EditorModel, View};
+use crate::editor::model::{ClipSource, Command, EditorModel, NoteSeverity, View};
 use crate::editor::theme;
 use crate::monitor::{LayerMix, MasterMix, OutputMode};
 use crate::preview::{Picture, ThumbRequest, has_thumbnail, thumb_key};
@@ -419,6 +419,12 @@ pub struct EditorUi {
     pub bpm_edit_open: bool,
     /// Draft text for the top-bar click-to-type BPM field.
     pub bpm_edit_buf: String,
+    /// Seed text captured when opening the BPM field so clicking away unchanged never overrides tempo.
+    pub bpm_edit_seed: String,
+    /// Pending GPU adapter switch staged while a stage output, recording, or virtual stream is live.
+    pub pending_gpu_choice: Option<crate::settings::GpuChoice>,
+    /// Timestamp (`egui` input time) of the first `0` press arming the 2-second Stop All confirmation.
+    pub stop_all_armed_at: Option<f64>,
     /// Pending New/Open action waiting on unsaved-changes confirmation.
     pub pending_destructive: Option<PendingDestructive>,
     /// Independent search filter text per Browser tab.
@@ -522,6 +528,9 @@ impl Default for EditorUi {
             bpm_drag_value: None,
             bpm_edit_open: false,
             bpm_edit_buf: String::new(),
+            bpm_edit_seed: String::new(),
+            pending_gpu_choice: None,
+            stop_all_armed_at: None,
             pending_destructive: None,
             browser_filters: std::array::from_fn(|_| String::new()),
             monitor_audio_open: false,
@@ -734,6 +743,14 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .resizable(false)
         .frame(egui::Frame::new().fill(theme::BG))
         .show(root, |ui| status_bar(ui, state, model, &mut out));
+    let dock_w = monitor::dock_width(window_w, model.panels().monitor);
+    if dock_w == 0.0 && window_w < monitor::MIN_WINDOW_WIDTH && model.panels().monitor {
+        egui::Panel::bottom("compact_monitor")
+            .exact_size(monitor::COMPACT_STRIP_HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(theme::PANEL))
+            .show(root, |ui| monitor::draw_compact_strip(ui, state, model, &mut out));
+    }
     let [def_browser, def_detail, def_monitor] = match state.saved_panels {
         Some([b, d, m]) => [b as f32, d as f32, m as f32],
         None => [browser::WIDTH, detail::HEIGHT, monitor::WIDTH],
@@ -760,7 +777,6 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             .show(root, |ui| panel_body(ui, |ui| detail::draw(ui, state, model, &mut out)));
         state.panel_rects[1] = Some(resp.response.rect);
     }
-    let dock_w = monitor::dock_width(window_w, model.panels().monitor);
     if dock_w > 0.0 {
         let wide_max = (window_w * 0.62).clamp(240.0, 820.0);
         let (panel_id, panel_def, monitor_max) = if state.preview_expanded || state.perform_mode {
@@ -813,7 +829,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     // Tab is a view switch here, not a walk through the widgets: give back the focus egui just
     // moved, unless it is in a text field (where Tab and every other key belong to the field).
     let ctx = root.ctx().clone();
-    if !ctx.text_edit_focused() {
+    if !ctx.text_edit_focused() && !state.bpm_edit_open {
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
                 memory.surrender_focus(id);
@@ -1267,6 +1283,7 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 } else if state.settings_open {
                     state.settings_open = false;
                     state.record_dir_draft = None;
+                    state.pending_gpu_choice = None;
                 } else if model.panels().help {
                     out.push(Command::SetHelp(false));
                 }
@@ -1335,8 +1352,13 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
             state.actions.push(UiAction::SongTogglePlay);
         }
 
-        // 1-9 launch scenes, 0 stops every layer: the top row of the keyboard is the scene
-        // column of the grid.
+        if let Some(armed_at) = state.stop_all_armed_at
+            && (!armed_at.is_finite() || (input.time - armed_at) > 2.0)
+        {
+            state.stop_all_armed_at = None;
+        }
+
+        // 1-9 launch scenes, 0 stops every layer (guarded double-press within 2s when playing).
         if plain && !shift {
             const DIGITS: [Key; 9] = [
                 Key::Num1,
@@ -1355,8 +1377,24 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 }
             }
             if pressed(Key::Num0) {
-                for layer in 0..layers {
-                    out.push(Command::StopLayer(layer));
+                if model.status().playing.iter().any(Option::is_some) {
+                    if let Some(armed_at) = state.stop_all_armed_at
+                        && (input.time - armed_at) <= 2.0
+                    {
+                        state.stop_all_armed_at = None;
+                        state.ui_toast = None;
+                        for layer in 0..layers {
+                            out.push(Command::StopLayer(layer));
+                        }
+                    } else {
+                        state.stop_all_armed_at = Some(input.time);
+                        state.ui_toast = Some((
+                            "Press 0 again within 2s to stop all layers".to_string(),
+                            input.time,
+                        ));
+                    }
+                } else {
+                    state.stop_all_armed_at = None;
                 }
             }
         }
@@ -1441,6 +1479,7 @@ fn shortcuts(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                     state.actions.push(UiAction::RefreshDevices);
                 } else {
                     state.record_dir_draft = None;
+                    state.pending_gpu_choice = None;
                 }
             }
         }
@@ -1721,10 +1760,12 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         }
     }
     let mut left_edge = browser.right() + pad;
-    // One-click Undo / Redo / Save controls in the status strip for effortless discoverability.
-    if rect.width() >= 960.0 {
-        divider(ui, left_edge);
-        left_edge += pad;
+    let wide_left = rect.width() >= 960.0;
+    let left_pad = if wide_left { pad } else { 6.0 };
+    divider(ui, left_edge);
+    left_edge += left_pad;
+    // One-click Undo / Redo / Save controls in the status strip on wider windows.
+    if wide_left {
         for (label, id, width, enabled, tip, command) in [
             (
                 "Undo",
@@ -1785,45 +1826,55 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                 state.actions.push(UiAction::PickSaveProject);
             }
         }
-        let setup = button(save.right(), 46.0);
-        if widgets::ghost_button(ui, setup, "status_setup", "Setup", theme::DIM, false)
-            .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
-            .clicked()
-        {
-            state.settings_open = !state.settings_open;
-            if state.settings_open {
-                state.actions.push(UiAction::RefreshDevices);
-            }
-        }
-        let pwr = button(setup.right() + 2.0, 40.0);
-        let (pwr_label, pwr_color) = match state.active_power_label {
-            "Battery" => ("BAT", theme::AMBER),
-            "Balanced" => ("ECO", theme::ACCENT),
-            _ => ("PERF", theme::DIM),
-        };
-        let bat_note = if state.on_battery {
-            match state.battery_percent {
-                Some(pct) => format!("on battery {pct}%"),
-                None => "on battery".to_string(),
-            }
-        } else {
-            "on AC".to_string()
-        };
-        let pwr_tip = format!(
-            "Power mode: {} ({bat_note}) — click to adjust Battery / iGPU limits",
-            state.active_power_label
-        );
-        if widgets::ghost_button(ui, pwr, "status_power", pwr_label, pwr_color, false)
-            .on_hover_text(pwr_tip)
-            .clicked()
-        {
-            state.settings_open = true;
-            state.actions.push(UiAction::RefreshDevices);
-        }
-        left_edge = pwr.right() + pad;
-        divider(ui, left_edge);
-        left_edge += pad;
+        left_edge = save.right();
     }
+    // Keep Setup and Power accessible even on narrow windows (< 960 px, e.g. 833 px).
+    let (setup_w, setup_label, pwr_w) = if wide_left {
+        (46.0, "Setup", 40.0)
+    } else {
+        (34.0, "Set", 36.0)
+    };
+    let setup = button(left_edge, setup_w);
+    if widgets::ghost_button(ui, setup, "status_setup", setup_label, theme::DIM, false)
+        .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
+        .clicked()
+    {
+        state.settings_open = !state.settings_open;
+        if state.settings_open {
+            state.actions.push(UiAction::RefreshDevices);
+        } else {
+            state.record_dir_draft = None;
+            state.pending_gpu_choice = None;
+        }
+    }
+    let pwr = button(setup.right() + 2.0, pwr_w);
+    let (pwr_label, pwr_color) = match state.active_power_label {
+        "Battery" => ("BAT", theme::AMBER),
+        "Balanced" => ("ECO", theme::ACCENT),
+        _ => ("PERF", theme::DIM),
+    };
+    let bat_note = if state.on_battery {
+        match state.battery_percent {
+            Some(pct) => format!("on battery {pct}%"),
+            None => "on battery".to_string(),
+        }
+    } else {
+        "on AC".to_string()
+    };
+    let pwr_tip = format!(
+        "Power mode: {} ({bat_note}) — click to adjust Battery / iGPU limits",
+        state.active_power_label
+    );
+    if widgets::ghost_button(ui, pwr, "status_power", pwr_label, pwr_color, false)
+        .on_hover_text(pwr_tip)
+        .clicked()
+    {
+        state.settings_open = true;
+        state.actions.push(UiAction::RefreshDevices);
+    }
+    left_edge = pwr.right() + left_pad;
+    divider(ui, left_edge);
+    left_edge += left_pad;
     let detail = button(rect.right() - pad - 52.0, 52.0);
     if panel_toggle(
         ui,
@@ -1967,61 +2018,147 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         state.ui_toast = None;
     }
 
-    let is_warn_msg = |msg: &str| {
-        let lower = msg.to_ascii_lowercase();
-        lower.contains("cannot")
-            || lower.contains("no ")
-            || lower.contains("failed")
-            || lower.contains("error")
-            || lower.contains("last ")
-            || lower.contains("could not")
-    };
+    let msg_right = right_edge - pad;
+    let mut msg_left = left_edge;
+
+    // Compact left mode badges: MIDI LEARN (plus optional "No MIDI device — Setup") and RECORDING.
+    // Keeping these as compact pills ensures Info / Warn / Error messages always stay visible beside them.
+    if state.midi_learn_mode && msg_right - msg_left >= 76.0 {
+        let (pill_text, bg, stroke, fg, tip) = if state.midi_armed.is_some() {
+            (
+                "MIDI ARMED",
+                theme::AMBER_DIM,
+                theme::AMBER,
+                theme::AMBER,
+                "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)",
+            )
+        } else {
+            (
+                "MIDI LEARN",
+                theme::PURPLE_DIM,
+                theme::PURPLE,
+                theme::TEXT,
+                "MIDI LEARN — click any purple control to arm, right-click to clear (Ctrl+M to exit)",
+            )
+        };
+        let pill_w = 78.0_f32.min(msg_right - msg_left);
+        let pill = button(msg_left, pill_w);
+        ui.painter().rect_filled(pill, theme::RADIUS, bg);
+        ui.painter().rect_stroke(
+            pill,
+            theme::RADIUS,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        widgets::clipped_text(
+            ui.painter(),
+            pill.shrink2(egui::vec2(4.0, 0.0)),
+            Align2::CENTER_CENTER,
+            pill_text,
+            theme::tiny(),
+            fg,
+        );
+        ui.interact(pill, ui.scope_id().with("status_midi_learn_pill"), Sense::hover())
+            .on_hover_text(tip);
+        msg_left = pill.right() + 4.0;
+
+        if state.connected_midi.is_none() && msg_right - msg_left >= 110.0 {
+            let warn_w = 138.0_f32.min(msg_right - msg_left);
+            let warn_pill = button(msg_left, warn_w);
+            let warn_resp = ui
+                .interact(
+                    warn_pill,
+                    ui.scope_id().with("status_no_midi_setup"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("No MIDI controller connected — click to open Setup & refresh MIDI ports");
+            let hot = warn_resp.hovered();
+            ui.painter().rect_filled(
+                warn_pill,
+                theme::RADIUS,
+                if hot { theme::AMBER } else { theme::AMBER_DIM },
+            );
+            ui.painter().rect_stroke(
+                warn_pill,
+                theme::RADIUS,
+                egui::Stroke::new(1.0, theme::AMBER),
+                egui::StrokeKind::Inside,
+            );
+            widgets::clipped_text(
+                ui.painter(),
+                warn_pill.shrink2(egui::vec2(5.0, 0.0)),
+                Align2::CENTER_CENTER,
+                "No MIDI device — Setup",
+                theme::tiny(),
+                if hot { theme::ON_ACCENT } else { theme::AMBER },
+            );
+            if warn_resp.clicked() {
+                state.settings_open = true;
+                state.actions.push(UiAction::RefreshDevices);
+            }
+            msg_left = warn_pill.right() + 4.0;
+        }
+    }
+
+    if state.recording && msg_right - msg_left >= 64.0 {
+        let secs = state.record_elapsed_s.max(0.0) as u32;
+        let rec_label = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+        let rec_w = 78.0_f32.min(msg_right - msg_left);
+        let rec_pill = button(msg_left, rec_w);
+        ui.painter()
+            .rect_filled(rec_pill, theme::RADIUS, theme::DANGER_DIM);
+        ui.painter().rect_stroke(
+            rec_pill,
+            theme::RADIUS,
+            egui::Stroke::new(1.0, theme::DANGER),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().circle_filled(
+            egui::pos2(rec_pill.left() + 8.0, rec_pill.center().y),
+            3.0,
+            theme::DANGER,
+        );
+        widgets::clipped_text(
+            ui.painter(),
+            Rect::from_min_max(
+                egui::pos2(rec_pill.left() + 14.0, rec_pill.top()),
+                egui::pos2(rec_pill.right() - 4.0, rec_pill.bottom()),
+            ),
+            Align2::LEFT_CENTER,
+            &rec_label,
+            theme::tiny(),
+            theme::TEXT,
+        );
+        ui.interact(rec_pill, ui.scope_id().with("status_rec_pill"), Sense::hover())
+            .on_hover_text("RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual");
+        msg_left = rec_pill.right() + 4.0;
+    }
 
     enum StatusDisplay<'a> {
-        Banner {
-            text: &'a str,
-            bg: egui::Color32,
-            stroke: egui::Color32,
-            fg: egui::Color32,
-        },
         Toast {
             text: &'a str,
-            warn: bool,
+            severity: NoteSeverity,
             is_local: bool,
         },
         Hint(&'a str),
     }
 
-    let default_hint = if model.modified() {
+    let default_hint = if state.midi_learn_mode {
+        if state.midi_armed.is_some() {
+            "Move a MIDI knob, fader, or pad to bind · Esc to cancel"
+        } else {
+            "Click any purple control to arm · right-click to clear · Esc to exit"
+        }
+    } else if state.recording {
+        "Click REC again to stop & save MP4 to Videos\\ilanaVisual"
+    } else if model.modified() {
         "Unsaved changes · Ctrl+S to save · Click × on a layer header to delete it · F1 shortcuts"
     } else {
         "Click + on any visual to add · Click play triangle to launch · Space plays song · F1 shortcuts"
     };
 
-    let display = if state.midi_learn_mode {
-        if state.midi_armed.is_some() {
-            StatusDisplay::Banner {
-                text: "MIDI LEARN ARMED — move a MIDI knob, fader, or pad to bind (Esc to cancel)",
-                bg: theme::AMBER_DIM,
-                stroke: theme::AMBER,
-                fg: theme::AMBER,
-            }
-        } else {
-            StatusDisplay::Banner {
-                text: "MIDI LEARN — click any purple control to arm, right-click to clear (Ctrl+M to exit)",
-                bg: theme::PURPLE_DIM,
-                stroke: theme::PURPLE,
-                fg: theme::TEXT,
-            }
-        }
-    } else if state.recording {
-        StatusDisplay::Banner {
-            text: "RECORDING MP4 — click REC again to stop & save to Videos\\ilanaVisual",
-            bg: theme::DANGER_DIM,
-            stroke: theme::DANGER,
-            fg: theme::TEXT,
-        }
-    } else if let Some((msg, at)) = state.ui_toast.as_ref() {
+    let display = if let Some((msg, at)) = state.ui_toast.as_ref() {
         let remaining = 5.0 - (now - *at);
         if remaining > 0.0 {
             ui.ctx()
@@ -2029,15 +2166,15 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         }
         StatusDisplay::Toast {
             text: msg.as_str(),
-            warn: false,
+            severity: NoteSeverity::Info,
             is_local: true,
         }
     } else if let Some(msg) = model.message() {
-        let warn = is_warn_msg(msg);
+        let severity = model.message_severity();
         let seen_at = state.message_seen.as_ref().map_or(now, |(_, t)| *t);
         let active = if !seen_at.is_finite() {
             false
-        } else if warn {
+        } else if severity != NoteSeverity::Info {
             true
         } else {
             let remaining = 5.0 - (now - seen_at);
@@ -2052,7 +2189,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         if active {
             StatusDisplay::Toast {
                 text: msg,
-                warn,
+                severity,
                 is_local: false,
             }
         } else {
@@ -2063,50 +2200,50 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     };
 
     let message = Rect::from_min_max(
-        egui::pos2(left_edge + pad * 0.5, rect.top() + 3.0),
-        egui::pos2(right_edge - pad, rect.bottom() - 3.0),
+        egui::pos2(msg_left, rect.top() + 3.0),
+        egui::pos2(msg_right.max(msg_left), rect.bottom() - 3.0),
     );
     match display {
-        StatusDisplay::Banner {
-            text,
-            bg,
-            stroke,
-            fg,
-        } => {
-            if message.width() > 40.0 {
-                ui.painter().rect_filled(message, theme::RADIUS, bg);
-                ui.painter().rect_stroke(
-                    message,
-                    theme::RADIUS,
-                    egui::Stroke::new(1.0, stroke),
-                    egui::StrokeKind::Inside,
-                );
-                widgets::clipped_text(
-                    ui.painter(),
-                    message.shrink2(egui::vec2(8.0, 0.0)),
-                    Align2::LEFT_CENTER,
-                    text,
-                    theme::small(),
-                    fg,
-                );
-            }
-        }
         StatusDisplay::Toast {
             text,
-            warn,
+            severity,
             is_local,
         } => {
             if message.width() > 40.0 {
-                ui.painter().rect_filled(message, theme::RADIUS, theme::PANEL);
+                let (bg, stroke, dot) = match severity {
+                    NoteSeverity::Info => (theme::PANEL, egui::Stroke::NONE, theme::ACCENT),
+                    NoteSeverity::Warn => (
+                        theme::PANEL,
+                        egui::Stroke::new(1.0, theme::AMBER),
+                        theme::AMBER,
+                    ),
+                    NoteSeverity::Error => (
+                        theme::DANGER_DIM,
+                        egui::Stroke::new(1.0, theme::DANGER),
+                        theme::DANGER,
+                    ),
+                };
+                ui.painter().rect_filled(message, theme::RADIUS, bg);
+                if stroke != egui::Stroke::NONE {
+                    ui.painter().rect_stroke(
+                        message,
+                        theme::RADIUS,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.painter().circle_filled(
                     egui::pos2(message.left() + 10.0, message.center().y),
                     3.0,
-                    if warn { theme::AMBER } else { theme::ACCENT },
+                    dot,
                 );
                 let dismiss_w = 20.0;
                 let text_rect = Rect::from_min_max(
                     egui::pos2(message.left() + 20.0, message.top()),
-                    egui::pos2((message.right() - dismiss_w - 2.0).max(message.left() + 20.0), message.bottom()),
+                    egui::pos2(
+                        (message.right() - dismiss_w - 2.0).max(message.left() + 20.0),
+                        message.bottom(),
+                    ),
                 );
                 widgets::clipped_text(
                     ui.painter(),
@@ -2149,14 +2286,16 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             }
         }
         StatusDisplay::Hint(hint) => {
-            widgets::clipped_text(
-                ui.painter(),
-                message,
-                Align2::LEFT_CENTER,
-                hint,
-                theme::small(),
-                theme::FAINT,
-            );
+            if message.width() > 24.0 {
+                widgets::clipped_text(
+                    ui.painter(),
+                    message,
+                    Align2::LEFT_CENTER,
+                    hint,
+                    theme::small(),
+                    theme::FAINT,
+                );
+            }
         }
     }
 }
@@ -2277,7 +2416,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         "Rehearsing",
         &[
             ("1 - 9", "launch a scene"),
-            ("0", "stop every layer"),
+            ("0", "stop every layer (press twice within 2s)"),
             ("Enter", "launch the selected slot"),
             ("Space", "play / pause loaded song"),
             ("M", "playback mode: Timeline, Manual, Auto-DJ"),

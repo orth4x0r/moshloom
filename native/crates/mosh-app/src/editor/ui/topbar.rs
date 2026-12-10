@@ -12,7 +12,7 @@ use egui::{Align2, Pos2, Rect, Vec2};
 use mosh_core::ShowMode;
 
 use crate::budget::{CPU_MS_PER_FRAME, GPU_MS_PER_FRAME};
-use crate::core::SourceKind;
+use crate::core::{SourceKind, TempoSource};
 use crate::editor::model::{Command, EditorModel, View, bar_len_at};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
@@ -21,9 +21,7 @@ use crate::monitor::OutputMode;
 use crate::preview::fit;
 
 const BRAND: f32 = 104.0;
-/// The tempo, then half, double and tap.
-const TEMPO: f32 = 110.0;
-const POSITION: f32 = 58.0;
+const POSITION: f32 = 56.0;
 const FRAME: f32 = 62.0;
 const PREVIEW: f32 = 86.0;
 const STAGE: f32 = 84.0;
@@ -45,41 +43,46 @@ pub struct TopBarPlan {
 
 impl TopBarPlan {
     fn view(self) -> f32 {
-        if self.compact { 2.0 * 42.0 } else { 2.0 * 84.0 }
+        if self.compact { 2.0 * 40.0 } else { 2.0 * 78.0 }
     }
 
     fn mode(self) -> f32 {
-        if self.compact { 3.0 * 38.0 } else { 3.0 * 64.0 }
+        if self.compact { 3.0 * 36.0 } else { 3.0 * 60.0 }
     }
 
     fn lamps(self) -> f32 {
-        if self.compact { 3.0 * 26.0 } else { 3.0 * 46.0 }
+        if self.compact { 3.0 * 26.0 } else { 3.0 * 44.0 }
     }
 
     fn source(self) -> f32 {
-        if self.compact { 78.0 } else { 96.0 }
+        if self.compact { 78.0 } else { 94.0 }
+    }
+
+    /// Tempo readout (`{:.1}`) plus `÷2`, `×2`, `Tap`, and source pill above.
+    fn tempo(self) -> f32 {
+        if self.compact { 112.0 } else { 126.0 }
     }
 
     fn intensity(self) -> f32 {
-        if self.compact { 84.0 } else { 104.0 }
+        if self.compact { 84.0 } else { 100.0 }
     }
 
     /// The gap between groups.
     fn pad(self) -> f32 {
-        if self.compact { 8.0 } else { 12.0 }
+        if self.compact { 8.0 } else { 10.0 }
     }
 }
 
 /// Decide what fits in `width`: the essentials always (view, mode, source, tempo, position,
-/// intensity, lamps, stage, help), then the preview, the frame times, the song and the brand as
-/// room allows.
+/// intensity, lamps, stage, help), then the preview, full labels, the song, the frame times and
+/// the brand as room allows.
 pub fn top_bar_plan(width: f32) -> TopBarPlan {
     let total = |plan: TopBarPlan| {
         let mut items = vec![
             plan.view(),
             plan.mode(),
             plan.source(),
-            TEMPO,
+            plan.tempo(),
             POSITION,
             plan.intensity(),
             plan.lamps(),
@@ -108,12 +111,12 @@ pub fn top_bar_plan(width: f32) -> TopBarPlan {
         preview: false,
         used: 0.0,
     };
-    // Each step is kept only if the bar still fits with it.
+    // Each step is kept only if the bar still fits with it. Song stays visible ahead of frame ms.
     let steps: [fn(&mut TopBarPlan); 5] = [
         |plan| plan.preview = true,
         |plan| plan.compact = false,
-        |plan| plan.frame = true,
         |plan| plan.song = 96.0,
+        |plan| plan.frame = true,
         |plan| plan.brand = true,
     ];
     for step in steps {
@@ -190,7 +193,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     // View: the two main views, Tab toggles.
     let area = group(&mut x, plan.view(), "VIEW");
     let labels: [&str; 2] = if plan.compact {
-        ["Time", "Deck"]
+        ["Arr", "Deck"]
     } else {
         ["Timeline", "Live Deck"]
     };
@@ -219,7 +222,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     // Show mode: what drives the stage.
     let area = group(&mut x, plan.mode(), "STAGE FOLLOWS");
     let labels: [&str; 3] = if plan.compact {
-        ["Time", "Man", "Auto"]
+        ["Arr", "Man", "Auto"]
     } else {
         ["Timeline", "Manual", "Auto-DJ"]
     };
@@ -358,18 +361,132 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         }
     }
 
-    let tempo_heading = if status.manual_bpm {
-        "MAN"
+    let tempo_source = if status.tempo_source != TempoSource::Audio {
+        status.tempo_source
+    } else if status.manual_bpm {
+        TempoSource::Manual
     } else if status.midi_sync {
-        "MIDI"
+        TempoSource::Midi
     } else {
-        "BPM"
+        TempoSource::Audio
     };
-    let area = group(&mut x, TEMPO, tempo_heading);
-    // Number, then one row of three equal cells: half, double, tap.
-    let cell_w = 22.0;
+    let is_manual = tempo_source == TempoSource::Manual;
+    let is_midi = matches!(tempo_source, TempoSource::Midi | TempoSource::MidiStopped);
+    let area = group(&mut x, plan.tempo(), "BPM");
+    let (pill_label, pill_bg, pill_stroke, pill_fg, pill_tip) = match tempo_source {
+        TempoSource::Live => (
+            "LIVE",
+            theme::ACCENT_DIM,
+            theme::ACCENT,
+            theme::ACCENT,
+            "Tempo locked to Ableton Live via Tap plugin",
+        ),
+        TempoSource::SongAsd => (
+            "ASD",
+            theme::ACCENT_DIM,
+            theme::ACCENT,
+            theme::ACCENT,
+            "Tempo locked to Ableton .asd warp grid",
+        ),
+        TempoSource::Midi => (
+            "MIDI",
+            theme::PURPLE_DIM,
+            theme::PURPLE,
+            theme::TEXT,
+            "Tempo synced to external MIDI Clock (0xF8)",
+        ),
+        TempoSource::MidiStopped => (
+            "MIDI·STOP",
+            theme::AMBER_DIM,
+            theme::AMBER,
+            theme::AMBER,
+            "External MIDI Clock connected (transport stopped)",
+        ),
+        TempoSource::Audio => (
+            "AUDIO",
+            theme::RAISED,
+            theme::SELECTED,
+            theme::DIM,
+            "Tempo estimated automatically from audio",
+        ),
+        TempoSource::Manual => (
+            "MANUAL ×",
+            theme::AMBER_DIM,
+            theme::AMBER,
+            theme::AMBER,
+            "Manual BPM override active — click to return to Auto sync",
+        ),
+    };
+    let pill_text_w = painter
+        .layout_no_wrap(pill_label.to_string(), theme::tiny(), pill_fg)
+        .size()
+        .x;
+    let pill_w = (pill_text_w + 10.0).clamp(38.0, (area.width() - 26.0).max(38.0));
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(area.right() - pill_w, rect.top() + 2.0),
+        Vec2::new(pill_w, 15.0),
+    );
+    if is_manual {
+        let pill_resp = ui
+            .interact(
+                pill_rect,
+                ui.scope_id().with("tempo_source_manual_clear"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(pill_tip);
+        let hot = pill_resp.hovered();
+        painter.rect_filled(
+            pill_rect,
+            3.0,
+            if hot { theme::AMBER } else { pill_bg },
+        );
+        painter.rect_stroke(
+            pill_rect,
+            3.0,
+            egui::Stroke::new(1.0, pill_stroke),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            pill_label,
+            theme::tiny(),
+            if hot { theme::ON_ACCENT } else { pill_fg },
+        );
+        if pill_resp.clicked() {
+            state.bpm_edit_open = false;
+            state.bpm_drag_value = None;
+            state.actions.push(UiAction::SetManualBpm(None));
+        }
+    } else {
+        painter.rect_filled(pill_rect, 3.0, pill_bg);
+        painter.rect_stroke(
+            pill_rect,
+            3.0,
+            egui::Stroke::new(1.0, pill_stroke),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            pill_label,
+            theme::tiny(),
+            pill_fg,
+        );
+        ui.interact(
+            pill_rect,
+            ui.scope_id().with("tempo_source_badge"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(pill_tip);
+    }
+
+    // Number, then one row of three cells: half, double, tap.
+    let cell_w = if plan.compact { 20.0 } else { 22.0 };
+    let tap_w = if plan.compact { 24.0 } else { 26.0 };
     let cells = Rect::from_min_max(
-        Pos2::new(area.right() - cell_w * 2.0 - 26.0, area.center().y - 10.0),
+        Pos2::new(area.right() - cell_w * 2.0 - tap_w, area.center().y - 10.0),
         Pos2::new(area.right(), area.center().y + 10.0),
     );
     painter.rect_filled(cells, theme::RADIUS, theme::RAISED);
@@ -401,11 +518,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
     if tempo_cell(
         cells.left() + cell_w * 2.0,
-        26.0,
+        tap_w,
         "tap_tempo",
         "Tap",
-        if status.manual_bpm { theme::AMBER } else { theme::TEXT },
-        "Tap tempo (T) — sets manual BPM and resyncs beat phase.\nDouble-click BPM to return to Auto.",
+        if is_manual { theme::AMBER } else { theme::TEXT },
+        "Tap tempo (T) — sets manual BPM and resyncs beat phase.\nClick MANUAL × or double-click BPM to return to Auto.",
     ) {
         state.actions.push(UiAction::TapTempo);
     }
@@ -446,7 +563,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     {
                         let clamped = val.clamp(40.0, 240.0);
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter || (clamped - status.tempo_bpm).abs() > 0.05 {
+                        if enter || state.bpm_edit_buf.trim() != state.bpm_edit_seed.trim() {
                             state.actions.push(UiAction::SetManualBpm(Some(clamped)));
                         }
                     }
@@ -458,22 +575,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let bpm_resp = ui
             .interact(bpm_area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-            .on_hover_text(if status.manual_bpm {
-                "Manual BPM override active.\nDrag up/down to adjust, click to type BPM, double-click for Auto."
-            } else if status.midi_sync {
+            .on_hover_text(if is_manual {
+                "Manual BPM override active.\nDrag up/down to adjust, click to type BPM, click MANUAL × or double-click for Auto."
+            } else if is_midi {
                 "Synced to external MIDI Clock.\nDrag up/down or click to type manual override, or press T / click Tap."
             } else {
-                "Live/loopback tempo.\nDrag up/down or click to type BPM, or press T / click Tap."
+                "Auto tempo.\nDrag up/down or click to type BPM, or press T / click Tap."
             });
         let shown_bpm = state.bpm_drag_value.unwrap_or(status.tempo_bpm);
+        let bpm_font = if plan.compact {
+            egui::FontId::proportional(17.5)
+        } else {
+            theme::big()
+        };
         painter.text(
             bpm_area.left_center(),
             Align2::LEFT_CENTER,
-            format!("{:.0}", shown_bpm),
-            theme::big(),
-            if status.manual_bpm {
+            format!("{:.1}", shown_bpm),
+            bpm_font,
+            if is_manual {
                 theme::AMBER
-            } else if bpm_resp.hovered() || bpm_resp.dragged() || status.midi_sync {
+            } else if bpm_resp.hovered() || bpm_resp.dragged() || is_midi {
                 theme::ACCENT
             } else {
                 theme::TEXT
@@ -504,7 +626,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             state.bpm_drag_value = None;
             if bpm_resp.clicked() {
                 state.bpm_edit_open = true;
-                state.bpm_edit_buf = format!("{:.0}", status.tempo_bpm.clamp(40.0, 240.0));
+                state.bpm_edit_buf = format!("{:.1}", status.tempo_bpm.clamp(40.0, 240.0));
+                state.bpm_edit_seed = state.bpm_edit_buf.clone();
                 ui.ctx().memory_mut(|m| m.request_focus(bpm_edit_id));
             }
         }
@@ -911,7 +1034,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     let dock_open =
         crate::editor::ui::monitor_dock_width(rect.width(), model.panels().monitor) > 0.0;
-    if plan.preview && !dock_open {
+    let compact_monitor_open = !dock_open
+        && rect.width() < crate::editor::ui::monitor::MIN_WINDOW_WIDTH
+        && model.panels().monitor;
+    if plan.preview && !dock_open && !compact_monitor_open {
         let slot = Rect::from_min_size(
             Pos2::new(right - PREVIEW, rect.top() + 4.0),
             Vec2::new(PREVIEW, rect.height() - 9.0),
@@ -983,9 +1109,12 @@ mod tests {
         // 800 wide: the essentials, with short labels.
         let narrow = top_bar_plan(800.0);
         assert!(narrow.compact && !narrow.brand && narrow.song == 0.0 && !narrow.frame);
-        // 1280: full labels and the preview.
+        // 1280: full labels, preview, and song stay visible while GPU/CPU frame ms yields first.
         let laptop = top_bar_plan(1280.0);
-        assert!(!laptop.compact && laptop.preview && laptop.frame, "{laptop:?}");
+        assert!(
+            !laptop.compact && laptop.preview && laptop.song > 0.0 && !laptop.frame,
+            "{laptop:?}"
+        );
         // 1920: everything, and the song name gets the spare room.
         let wide = top_bar_plan(1920.0);
         assert!(wide.brand && wide.preview && wide.frame && wide.song >= 200.0, "{wide:?}");
