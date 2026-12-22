@@ -77,6 +77,7 @@ struct SystemPowerStatus {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    fn SetThreadExecutionState(flags: u32) -> u32;
 }
 
 /// Windows battery / AC line status for iGPU power-budget selection.
@@ -108,6 +109,31 @@ pub fn power_status() -> PowerStatus {
 pub fn is_on_battery() -> bool {
     let s = power_status();
     s.on_battery || s.battery_saver
+}
+
+/// Keep the system, and with `display` also the display, from idling to sleep until the next call.
+/// Windows ties the request to the calling thread. `false` when the call failed.
+pub fn keep_awake(system: bool, display: bool) -> bool {
+    #[cfg(windows)]
+    {
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        let mut flags = ES_CONTINUOUS;
+        if system {
+            flags |= ES_SYSTEM_REQUIRED;
+        }
+        if display {
+            flags |= ES_DISPLAY_REQUIRED;
+        }
+        // Returns the previous state, or zero on failure.
+        unsafe { SetThreadExecutionState(flags) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (system, display);
+        true
+    }
 }
 
 #[link(name = "dwmapi")]
@@ -488,6 +514,13 @@ mod tests {
             assert!(MEDIA_FILES_FILTER.contains(ext), "missing {ext}");
         }
         assert!(MEDIA_FILES_FILTER.ends_with("\0\0"));
+    }
+
+    #[test]
+    fn windows_accepts_and_releases_a_keep_awake_request() {
+        let held = keep_awake(true, true);
+        let released = keep_awake(false, false);
+        assert!(held && released);
     }
 
     #[test]
