@@ -505,7 +505,26 @@ impl HapReader {
             return Ok(None);
         }
         let index = self.next;
-        let pts_s = self.file.read_sample(index, &mut self.sample)?;
+        self.read_sample(index, frame)?;
+        self.next += 1;
+        Ok(Some(self.file.samples[index].pts_s))
+    }
+
+    /// Steps to the next sample without reading it: its index and presentation time.
+    pub(crate) fn step(&mut self) -> Option<(usize, f64)> {
+        let index = self.next;
+        let pts_s = self.file.samples.get(index)?.pts_s;
+        self.next += 1;
+        Some((index, pts_s))
+    }
+
+    /// Reads sample `index` into `frame`.
+    pub(crate) fn read_sample(
+        &mut self,
+        index: usize,
+        frame: &mut HapFrame,
+    ) -> Result<(), VideoError> {
+        self.file.read_sample(index, &mut self.sample)?;
         parse_frame_into(&self.sample, frame)
             .map_err(|error| VideoError::Decode(format!("sample {index}: {error}")))?;
 
@@ -563,8 +582,7 @@ impl HapReader {
             }
         }
 
-        self.next += 1;
-        Ok(Some(pts_s))
+        Ok(())
     }
 
     /// CPU memory the reader holds: the sample table, the compressed sample and itself. The

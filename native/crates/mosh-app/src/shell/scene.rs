@@ -215,7 +215,7 @@ fn block_format(format: HapTextureFormat) -> BlockFormat {
 
 struct VideoEntry {
     path: String,
-    source: mosh_video::VideoSource,
+    player: mosh_video::VideoPlayer,
     last_t_s: Option<f64>,
     accum_s: f64,
 }
@@ -248,13 +248,15 @@ impl VideoBank {
                 return None;
             }
             self.failed.remove(&clip.id);
-            match mosh_video::VideoSource::open(path) {
-                Ok(source) => {
+            // Opened and decoded on the player's own thread: the layer stays empty until the first
+            // picture is there, and the rest of the show never waits for it.
+            match mosh_video::VideoPlayer::open(path) {
+                Ok(player) => {
                     self.sources.insert(
                         clip.id,
                         VideoEntry {
                             path: path.clone(),
-                            source,
+                            player,
                             last_t_s: None,
                             accum_s: 0.0,
                         },
@@ -267,6 +269,16 @@ impl VideoBank {
                 }
             }
         }
+        if let Some(entry) = self.sources.get(&clip.id)
+            && let Some(error) = entry.player.take_error()
+        {
+            eprintln!("ilanaVisual: overlay video {} ({path}): {error}", clip.id);
+            if entry.player.failed() {
+                self.sources.remove(&clip.id);
+                self.failed.insert(clip.id, path.clone());
+                return None;
+            }
+        }
         let entry = self.sources.get_mut(&clip.id)?;
         let speed = mosh_visuals::overlay::playback_speed(params.p[0]);
         let ping_pong = mosh_visuals::overlay::is_ping_pong(params.p[5]);
@@ -275,7 +287,7 @@ impl VideoBank {
             entry.accum_s += dt * speed;
         }
         entry.last_t_s = Some(t_s);
-        entry.source.frame_at_ex(entry.accum_s, ping_pong)
+        entry.player.frame_at(entry.accum_s, ping_pong)
     }
 
     /// Release decoders for clips that were removed or pointed to a different file.

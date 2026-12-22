@@ -30,6 +30,9 @@
 //! # Ok::<(), mosh_video::VideoError>(())
 //! ```
 //!
+//! A show plays clips through a [`VideoPlayer`], which runs a source on its own thread and hands
+//! the render loop whatever is due; [`VideoSource`] itself decodes on the calling thread.
+//!
 //! Memory: one frame buffer per source, reused for every frame. A Media Foundation source keeps
 //! one BGRA frame (8.3 MB at 1080p); a HAP source keeps the compressed sample plus one BCn plane
 //! (0.25-0.5 MB at 1080p, so four HAP overlays cost less than one BGRA frame of CPU memory).
@@ -47,9 +50,11 @@ pub mod camera;
 pub mod hap;
 mod image_win;
 mod mov;
+mod player;
 pub mod record;
 mod win;
 
+pub use player::VideoPlayer;
 pub use record::{RecordConfig, RecordStats, VideoRecorder};
 
 /// A decoded frame. Exactly one of the two payloads holds the picture:
@@ -150,6 +155,14 @@ enum Decoder {
     Fake(seek_tests::FakeReader),
 }
 
+/// A decoded picture still in the decoder's own memory (or on disk, for HAP).
+enum Sample {
+    MediaFoundation(win::Sample),
+    Hap(usize),
+    #[cfg(test)]
+    Fake,
+}
+
 impl Decoder {
     fn seek(&mut self, t_s: f64) -> Result<(), VideoError> {
         match self {
@@ -165,6 +178,36 @@ impl Decoder {
                 Ok(())
             }
         }
+    }
+
+    /// Decodes the next picture without copying it out: its presentation time and what
+    /// [`Self::fetch`] needs to do that. Most of the cost of a picture is in the copy.
+    fn step(&mut self) -> Result<Option<(f64, Sample)>, VideoError> {
+        Ok(match self {
+            Self::MediaFoundation(reader) => reader
+                .step()?
+                .map(|(pts, sample)| (pts, Sample::MediaFoundation(sample))),
+            Self::Hap(reader) => reader.step().map(|(index, pts)| (pts, Sample::Hap(index))),
+            Self::Image => None,
+            #[cfg(test)]
+            Self::Fake(reader) => reader.read_frame().map(|pts| (pts, Sample::Fake)),
+        })
+    }
+
+    /// Fills the frame's payload from a sample of [`Self::step`].
+    fn fetch(&mut self, sample: &Sample, frame: &mut VideoFrame) -> Result<(), VideoError> {
+        match (self, sample) {
+            (Self::MediaFoundation(reader), Sample::MediaFoundation(sample)) => {
+                reader.fetch(sample, &mut frame.bgra)?;
+                frame.hap = None;
+            }
+            (Self::Hap(reader), Sample::Hap(index)) => {
+                reader.read_sample(*index, frame.hap.get_or_insert_default())?;
+                frame.bgra.clear();
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Fills the frame's payload (`bgra` or `hap`) and returns its presentation time, or `None`
@@ -554,8 +597,8 @@ mod loop_tests {
 mod seek_tests {
     use super::{Decoder, VideoFrame, VideoInfo, VideoSource};
 
-    const FPS: f64 = 24.0;
-    const DURATION_S: f64 = 20.0;
+    pub(super) const FPS: f64 = 24.0;
+    pub(super) const DURATION_S: f64 = 20.0;
     /// Frame index of the first flagged keyframe in [`late_key_clip`].
     const FIRST_KEY: usize = 194;
 
@@ -589,7 +632,7 @@ mod seek_tests {
     }
 
     /// `skipped` is the frame index whose timestamp the file leaves out.
-    fn clip(keys_at: &[usize], skipped: Option<usize>) -> VideoSource {
+    pub(super) fn clip(keys_at: &[usize], skipped: Option<usize>) -> VideoSource {
         let frames = (DURATION_S * FPS) as usize;
         let kept: Vec<usize> = (0..frames).filter(|i| Some(*i) != skipped).collect();
         let keys = (0..kept.len())
@@ -617,7 +660,7 @@ mod seek_tests {
     }
 
     /// The shape of many real H.264 files: pts 0.0 then 0.0833, first flagged keyframe near 8 s.
-    fn late_key_clip() -> VideoSource {
+    pub(super) fn late_key_clip() -> VideoSource {
         clip(&[FIRST_KEY, 300, 400], Some(1))
     }
 
@@ -626,7 +669,7 @@ mod seek_tests {
     }
 
     /// Seeks and reads since the last call.
-    fn work(src: &mut VideoSource) -> (usize, usize) {
+    pub(super) fn work(src: &mut VideoSource) -> (usize, usize) {
         let Decoder::Fake(reader) = &mut src.decoder else {
             unreachable!()
         };

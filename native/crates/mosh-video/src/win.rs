@@ -4,21 +4,32 @@
 //! run on the GPU; the reader's video processor then converts whatever the decoder emits into
 //! top-down or bottom-up RGB32, which is BGRA in memory on little-endian Windows.
 //!
+//! Both halves run on the GPU when a Direct3D 11 device can be had: converting 1080p to RGB32 on
+//! the CPU costs three times what decoding it does. A reader that fails there, at open or in the
+//! middle of a clip (a driver reset), carries on in software.
+//!
 //! Frame rate and size are read from the negotiated media types, not guessed from samples, so a
 //! variable-frame-rate clip still gets a usable `fps` (the nominal rate, used only to decide which
 //! frame covers a timestamp).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Multithread,
+};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
+    IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_RATE_RANGE_MAX, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFStartup,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFStartup,
     MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::StructuredStorage::{
@@ -36,6 +47,9 @@ const MAX_EMPTY_READS: usize = 16;
 /// 8K RGBA: a real frame never needs more, so a bad media type cannot ask for a huge allocation.
 const MAX_FRAME_BYTES: usize = 7680 * 4320 * 4;
 
+/// A decoded picture, in GPU memory when the reader decodes there.
+pub(crate) type Sample = IMFSample;
+
 /// The decoder for one file. Owned by [`crate::VideoSource`]; not `Send`, because Media Foundation
 /// source readers are used from the thread that created them (COM apartment).
 pub(crate) struct WinReader {
@@ -48,10 +62,24 @@ pub(crate) struct WinReader {
     /// RGB32 from the reader is normally bottom-up: `MF_MT_DEFAULT_STRIDE` is negative, meaning
     /// that the first byte of the buffer is the bottom row of the picture.
     flip: bool,
+    /// The file, while decoding on the GPU: what a fall back to software reopens.
+    on_gpu: Option<PathBuf>,
+    /// Where the reader is: the last picture's time, or the last seek's target before one.
+    at: At,
+}
+
+#[derive(Clone, Copy)]
+enum At {
+    Seek(f64),
+    Picture(f64),
 }
 
 impl WinReader {
     pub(crate) fn open(path: &Path) -> Result<(Self, VideoInfo), VideoError> {
+        Self::open_on(path, true).or_else(|_| Self::open_on(path, false))
+    }
+
+    fn open_on(path: &Path, gpu: bool) -> Result<(Self, VideoInfo), VideoError> {
         ensure_media_foundation()?;
         let url = file_url(path)?;
 
@@ -64,7 +92,16 @@ impl WinReader {
         // video processor MFT that produces the RGB32 output type asked for below.
         unsafe { attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) }
             .map_err(|e| VideoError::Backend(format!("hardware transforms: {}", describe(&e))))?;
-        unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }
+        let processing = if gpu {
+            let manager = d3d_manager()
+                .map_err(|e| VideoError::Backend(format!("Direct3D 11: {}", describe(&e))))?;
+            unsafe { attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager) }
+                .map_err(|e| VideoError::Backend(format!("D3D manager: {}", describe(&e))))?;
+            &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING
+        } else {
+            &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING
+        };
+        unsafe { attributes.SetUINT32(processing, 1) }
             .map_err(|e| VideoError::Backend(format!("video processing: {}", describe(&e))))?;
 
         let reader = unsafe { MFCreateSourceReaderFromURL(&url, &attributes) }.map_err(|e| {
@@ -160,6 +197,8 @@ impl WinReader {
                 h: h as usize,
                 pitch,
                 flip,
+                on_gpu: gpu.then(|| path.to_path_buf()),
+                at: At::Seek(0.0),
             },
             info,
         ))
@@ -167,6 +206,33 @@ impl WinReader {
 
     /// Moves the reader to the keyframe at or before `t_s`; the next read starts from there.
     pub(crate) fn seek(&mut self, t_s: f64) -> Result<(), VideoError> {
+        self.at = At::Seek(t_s);
+        match self.set_position(t_s) {
+            Err(error) if self.on_gpu.is_some() => self.fall_back(error),
+            result => result,
+        }
+    }
+
+    /// Carry on in software from the same place, after `error` on the GPU.
+    fn fall_back(&mut self, error: VideoError) -> Result<(), VideoError> {
+        let Some(path) = self.on_gpu.take() else {
+            return Err(error);
+        };
+        let at = self.at;
+        *self = Self::open_on(&path, false)?.0;
+        self.at = at;
+        match at {
+            At::Seek(t_s) => self.set_position(t_s),
+            At::Picture(pts_s) => {
+                self.set_position(pts_s)?;
+                // Up to and including the picture already handed over.
+                while self.next_sample()?.is_some_and(|(pts, _)| pts + 1e-4 < pts_s) {}
+                Ok(())
+            }
+        }
+    }
+
+    fn set_position(&self, t_s: f64) -> Result<(), VideoError> {
         let position = (t_s.max(0.0) * 1e7).round().clamp(0.0, i64::MAX as f64) as i64;
         let value = propvariant_i64(position);
         unsafe { self.reader.SetCurrentPosition(&GUID::from_u128(0), &value) }
@@ -175,13 +241,40 @@ impl WinReader {
 
     /// Decodes the next picture into `dst` and returns its presentation time, or `None` at the end
     /// of the stream. `dst` keeps its allocation between calls.
+    pub(crate) fn read_frame(&mut self, dst: &mut Vec<u8>) -> Result<Option<f64>, VideoError> {
+        match self.step()? {
+            Some((pts_s, sample)) => self.fetch(&sample, dst).map(|()| Some(pts_s)),
+            None => Ok(None),
+        }
+    }
+
+    /// Decodes the next picture and leaves it where it is; [`Self::fetch`] copies it out.
+    pub(crate) fn step(&mut self) -> Result<Option<(f64, Sample)>, VideoError> {
+        let next = match self.next_sample() {
+            Err(error) if self.on_gpu.is_some() => {
+                self.fall_back(error)?;
+                self.next_sample()?
+            }
+            next => next?,
+        };
+        if let Some((pts_s, _)) = &next {
+            self.at = At::Picture(*pts_s);
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn fetch(&self, sample: &Sample, dst: &mut Vec<u8>) -> Result<(), VideoError> {
+        blit(dst, sample, self.w, self.h, self.pitch, self.flip)
+    }
+
+    /// The reader's next picture and its presentation time.
     ///
     /// The geometry fixed at `open` is the reader's output type, which the video processor
     /// negotiates once. `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` is therefore ignored: what the
     /// reader reports mid-stream is the decoder's own padded frame size (90 rows become 96 for
     /// H.264), not the RGB32 output requested here, and following it resized the frame buffer to
     /// the wrong geometry.
-    pub(crate) fn read_frame(&mut self, dst: &mut Vec<u8>) -> Result<Option<f64>, VideoError> {
+    fn next_sample(&self) -> Result<Option<(f64, Sample)>, VideoError> {
         let stream = stream_index();
         let mut empty_reads = 0;
         loop {
@@ -204,8 +297,7 @@ impl WinReader {
                 return Err(VideoError::Decode("source reader reported an error".into()));
             }
             if let Some(sample) = sample {
-                blit(dst, &sample, self.w, self.h, self.pitch, self.flip)?;
-                return Ok(Some(timestamp as f64 / 1e7));
+                return Ok(Some((timestamp as f64 / 1e7, sample)));
             }
             if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 return Ok(None);
@@ -382,6 +474,32 @@ fn propvariant_i64(value: i64) -> PROPVARIANT {
 
 /// Media Foundation needs `MFStartup` once per process, and COM once per thread. Every call is
 /// cheap after the first, so `open` just runs both.
+/// A Direct3D 11 device of its own for one reader, on the default adapter.
+fn d3d_manager() -> windows::core::Result<IMFDXGIDeviceManager> {
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }?;
+    let device = device.ok_or_else(windows::core::Error::empty)?;
+    // Media Foundation's worker threads and this one share the device.
+    let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
+    let (mut token, mut manager) = (0, None);
+    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }?;
+    let manager: IMFDXGIDeviceManager = manager.ok_or_else(windows::core::Error::empty)?;
+    unsafe { manager.ResetDevice(&device, token) }?;
+    Ok(manager)
+}
+
 fn ensure_media_foundation() -> Result<(), VideoError> {
     // SAFETY: no reserved pointer; MTA is what a decode thread wants. A thread that is already in
     // an apartment gets RPC_E_CHANGED_MODE, which is fine: Media Foundation works in both.
@@ -474,6 +592,26 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_that_loses_the_gpu_carries_on_in_software_from_the_same_picture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/clip.mp4");
+        let Ok((mut gpu, _)) = WinReader::open_on(&path, true) else {
+            eprintln!("no Direct3D 11 video device here: software only");
+            return;
+        };
+        let (mut soft, _) = WinReader::open_on(&path, false).expect("software reader");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for frame in 0..20 {
+            if frame == 10 {
+                gpu.fall_back(crate::VideoError::Decode("device lost".into())).expect("fall back");
+                assert!(gpu.on_gpu.is_none());
+            }
+            let pts = gpu.read_frame(&mut a).expect("gpu").expect("a picture");
+            assert_eq!(Some(pts), soft.read_frame(&mut b).expect("software"));
+            assert_eq!(a.len(), b.len());
+        }
+    }
+
+    #[test]
     fn roundtrip_recorded_mp4_preserves_vertical_orientation() {
         let dir = std::env::temp_dir().join("ilana_video_orientation_test");
         let path = dir.join("orient.mp4");
@@ -500,6 +638,17 @@ mod tests {
         }
         let stats = rec.finish().expect("finalize orientation mp4");
         assert!(stats.frames_written >= 1);
+
+        // The GPU converts colours like the CPU does (this clip carries no colour tags).
+        if let Ok((mut gpu, _)) = WinReader::open_on(&path, true) {
+            let (mut soft, _) = WinReader::open_on(&path, false).expect("software reader");
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            gpu.read_frame(&mut a).expect("gpu").expect("a picture");
+            soft.read_frame(&mut b).expect("software").expect("a picture");
+            let off: u64 = a.iter().zip(&b).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+            let mean = off as f64 / a.len() as f64;
+            assert!(mean < 3.0, "mean difference {mean} of 255");
+        }
 
         let (mut reader, info) = WinReader::open(&path).expect("open recorded mp4");
         assert_eq!((info.w as usize, info.h as usize), (w, h));
