@@ -42,6 +42,24 @@ pub(crate) fn idle_allowed(last_edit: Option<Instant>, now: Instant) -> bool {
     last_edit.is_none_or(|at| now.saturating_duration_since(at) >= EDIT_IDLE_GRACE)
 }
 
+/// Whether this frame drops to the 12 FPS idle pace: only offscreen, with the transport stopped
+/// and silent, and nothing else waiting for frames. A visible stage keeps its normal pace between
+/// songs, because the audience is still looking at it.
+fn low_power_pace(
+    transport_idle: bool,
+    has_stage: bool,
+    export_active: bool,
+    thumb_work: bool,
+    last_edit: Option<Instant>,
+    now: Instant,
+) -> bool {
+    transport_idle
+        && !has_stage
+        && !export_active
+        && !thumb_work
+        && idle_allowed(last_edit, now)
+}
+
 /// Apply a UI `MasterMix` update only when `base_rev >= current_rev`, preventing a stale UI frame
 /// from overwriting a concurrent MIDI Blackout/Hold/Crossfader change.
 pub(crate) fn apply_ui_master_mix(
@@ -937,10 +955,14 @@ impl RenderThread {
             && self.master.hold
             && self.hold_flush_frames == 0
             && !thumb_work;
-        let low_power_wait = frame.low_power_idle
-            && !export_active
-            && !thumb_work
-            && idle_allowed(self.last_edit_at, frame_start);
+        let low_power_wait = low_power_pace(
+            frame.low_power_idle,
+            has_stage,
+            export_active,
+            thumb_work,
+            self.last_edit_at,
+            frame_start,
+        );
         let offscreen_due = if offscreen_idle || offscreen_held {
             false
         } else if low_power_wait {
@@ -1062,7 +1084,12 @@ impl RenderThread {
             for key in self.thumb_queue.lost() {
                 let _ = self.proxy.send_event(UserEvent::ThumbRetry(key));
             }
-            if self.power_budget.adaptive_scaling && !frame.low_power_idle && gpu_ms > 0.0 {
+            // Idle offscreen frames say little about load. A stage runs at full pace even when the
+            // music stops, so it still needs the scaling to hold that pace.
+            if self.power_budget.adaptive_scaling
+                && (has_stage || !frame.low_power_idle)
+                && gpu_ms > 0.0
+            {
                 let target_fps = target_pacer_fps(self.base_fps, self.power_budget).max(15) as f32;
                 let budget_ms = 1000.0 / target_fps;
                 let prev_scale = self.adaptive_scale;
@@ -1608,6 +1635,27 @@ fn downscale_preview_picture(picture: Picture, preview_width: u32) -> Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_stage_never_drops_to_the_idle_pace() {
+        let now = Instant::now();
+        let long_ago = now.checked_sub(EDIT_IDLE_GRACE * 2);
+        for last_edit in [None, long_ago, Some(now)] {
+            assert!(!low_power_pace(true, true, false, false, last_edit, now));
+        }
+    }
+
+    #[test]
+    fn offscreen_idles_only_when_quiet_and_nothing_needs_the_frames() {
+        let now = Instant::now();
+        assert!(low_power_pace(true, false, false, false, None, now));
+        assert!(low_power_pace(true, false, false, false, Some(now), now + EDIT_IDLE_GRACE));
+
+        assert!(!low_power_pace(false, false, false, false, None, now), "transport running");
+        assert!(!low_power_pace(true, false, true, false, None, now), "export");
+        assert!(!low_power_pace(true, false, false, true, None, now), "thumbnail");
+        assert!(!low_power_pace(true, false, false, false, Some(now), now), "recent edit");
+    }
 
     #[test]
     fn resize_rgba_handles_downscale_and_upscale_for_virtual_out_mismatch() {
