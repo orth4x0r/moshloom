@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Multithread,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
+    IMF2DBuffer2, MF2DBuffer_LockFlags_Read, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_RATE_RANGE_MAX, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
@@ -90,7 +90,7 @@ impl WinReader {
             .ok_or_else(|| VideoError::Backend("MFCreateAttributes returned null".into()))?;
         // Task 1.11: allow the reader to bind a hardware decoder MFT (DXVA), and to insert the
         // video processor MFT that produces the RGB32 output type asked for below.
-        unsafe { attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) }
+        unsafe { attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(gpu)) }
             .map_err(|e| VideoError::Backend(format!("hardware transforms: {}", describe(&e))))?;
         let processing = if gpu {
             let manager = d3d_manager()
@@ -263,8 +263,13 @@ impl WinReader {
         Ok(next)
     }
 
-    pub(crate) fn fetch(&self, sample: &Sample, dst: &mut Vec<u8>) -> Result<(), VideoError> {
-        blit(dst, sample, self.w, self.h, self.pitch, self.flip)
+    /// Copies a decoded picture out. A GPU that cannot do it is given up; the picture is lost.
+    pub(crate) fn fetch(&mut self, sample: &Sample, dst: &mut Vec<u8>) -> Result<(), VideoError> {
+        let result = blit(dst, sample, self.w, self.h, self.pitch, self.flip);
+        if result.is_err() && self.on_gpu.is_some() {
+            self.fall_back(VideoError::Decode("the GPU picture cannot be read".into()))?;
+        }
+        result
     }
 
     /// The reader's next picture and its presentation time.
@@ -345,12 +350,33 @@ fn blit(
     // The preferred path: a 2D buffer knows its own signed stride and gives us visual row 0 in
     // `scanline` (`pbScanline0`). For bottom-up RGB32 (`buffer_pitch < 0`), `scanline` points to
     // the highest row in memory and subsequent visual rows sit at negative offsets from it.
-    if let Ok(image) = buffer.cast::<IMF2DBuffer>() {
+    // Locked for reading only, or a GPU picture would be copied back on unlock.
+    if let Ok(image) = buffer.cast::<IMF2DBuffer2>() {
         let mut scanline: *mut u8 = std::ptr::null_mut();
-        let mut buffer_pitch = 0i32;
-        if unsafe { image.Lock2D(&mut scanline, &mut buffer_pitch) }.is_ok() {
+        let mut start: *mut u8 = std::ptr::null_mut();
+        let (mut buffer_pitch, mut len) = (0i32, 0u32);
+        let locked = unsafe {
+            image.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scanline,
+                &mut buffer_pitch,
+                &mut start,
+                &mut len,
+            )
+        };
+        if locked.is_ok() {
             let abs_pitch = buffer_pitch.unsigned_abs() as usize;
-            let copied = !scanline.is_null() && buffer_pitch != i32::MIN && abs_pitch >= row;
+            // The rows run up from `scanline`, or down from it when bottom-up: a picture smaller
+            // than the size negotiated at open must not be read past its buffer.
+            let rows = (h - 1) * abs_pitch;
+            let offset = (scanline as usize).wrapping_sub(start as usize);
+            let fits = offset <= len as usize
+                && if buffer_pitch < 0 {
+                    offset >= rows && offset + row <= len as usize
+                } else {
+                    offset + rows + row <= len as usize
+                };
+            let copied = !scanline.is_null() && abs_pitch >= row && fits;
             if copied {
                 copy_rows(dst, need, row, h, scanline, buffer_pitch as isize);
             }
