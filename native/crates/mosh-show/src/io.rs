@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use mosh_core::{Project, PROJECT_SCHEMA};
 
@@ -97,11 +98,30 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::R
     let written = file.write_all(contents.as_ref()).and_then(|()| file.sync_all());
     // Windows cannot rename or remove the file while this handle is open.
     drop(file);
-    let result = written.and_then(|()| fs::rename(&temp, &path));
+    let result = written.and_then(|()| rename_patiently(&temp, &path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Rename, giving a virus scanner or a sync client a moment to let go of either file.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if tries < 5
+                    && (error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The file a write to `path` lands in: the far end when `path` is a symlink, else `path` itself.

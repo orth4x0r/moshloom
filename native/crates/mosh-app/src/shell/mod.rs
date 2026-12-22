@@ -1019,8 +1019,12 @@ impl Shell {
         let on_display = window.current_monitor().as_ref() == self.monitors.get(monitor as usize);
         let shown_at = match target.shown_at {
             Some(shown_at) => shown_at,
-            // The performer chose the display the stage is already on.
-            None if on_display && self.stage_applied.is_fullscreen() => info.screen(),
+            // The performer chose the display the stage is already on, or should be on.
+            None if self.stage_applied == (StageWindow::Fullscreen { monitor })
+                || (on_display && self.stage_applied.is_fullscreen()) =>
+            {
+                info.screen()
+            }
             None => return,
         };
         if stage_strayed(shown_at, info, on_display, area) {

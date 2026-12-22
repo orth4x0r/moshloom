@@ -210,7 +210,7 @@ struct Shown {
     /// timestamp or a seek landed ahead of its target, so only a request earlier than this has
     /// really moved backwards.
     from_s: f64,
-    /// A seek landed ahead of its target on this frame, and earlier frames were not read.
+    /// The frame is ahead of what was asked for: a seek landed there, or a reverse holds it.
     landed_ahead: bool,
 }
 
@@ -240,8 +240,9 @@ fn next_move(shown: Option<Shown>, first_key_s: Option<f64>, t: f64, frame_dt: f
     if t + EPSILON_S < shown.from_s {
         return match (unseekable, rewind_is_cheap(t, frame_dt)) {
             (true, true) => Move::Rewind,
-            // Decoding from 0 for every step of a long reverse would stall the show.
-            (true, false) if shown.landed_ahead => Move::Hold,
+            // Decoding from 0 for every step of a long reverse would stall the show, and a seek
+            // would only jump ahead to the first keyframe.
+            (true, false) => Move::Hold,
             _ => Move::Seek,
         };
     }
@@ -399,6 +400,8 @@ impl VideoSource {
         if step == Move::Hold {
             if let Some(shown) = &mut self.shown {
                 shown.from_s = t;
+                // Once the reverse ends, a picture far ahead is worth a rewind.
+                shown.landed_ahead = true;
             }
         } else if step != Move::Read {
             self.start_from(if step == Move::Seek { t } else { 0.0 })?;
@@ -730,6 +733,31 @@ mod seek_tests {
             }
         }
         assert!(held <= 2, "holding cost {held} seeks and reads");
+    }
+
+    #[test]
+    fn reversing_in_the_opening_holds_the_picture_instead_of_jumping_ahead() {
+        let mut src = late_key_clip();
+        // Learn where the first keyframe is, then play the opening up to 5 s.
+        for t in [0.0, 12.0, 6.0] {
+            pts(&mut src, t, false);
+        }
+        for step in 0..=(5.0 * FPS) as usize {
+            pts(&mut src, DURATION_S + step as f64 / FPS, false);
+        }
+        let held = pts(&mut src, 5.0, false);
+        assert!((held - 5.0).abs() < 0.05, "pts {held}");
+        work(&mut src);
+        for step in 1..90 {
+            assert_eq!(pts(&mut src, 5.0 - step as f64 / 45.0, false), held);
+        }
+        assert_eq!(work(&mut src), (0, 0));
+        // Forward again from 3 s: back to the right picture within a few calls.
+        for step in 0..20 {
+            pts(&mut src, 3.05 + step as f64 / 45.0, false);
+        }
+        let t = 3.05 + 20.0 / 45.0;
+        assert!((pts(&mut src, t, false) - t).abs() < 0.05);
     }
 
     #[test]

@@ -340,7 +340,12 @@ pub fn follow_target(
         return OutputMode::Off;
     };
     let away = matches!(mode, OutputMode::Waiting { .. });
-    match monitors.iter().find(|monitor| target.is(monitor)) {
+    // While waiting, a monitor whose path is not known yet may be another one on the same output:
+    // the next check knows. A stage that is already up is not closed for that.
+    let known = |monitor: &MonitorInfo| {
+        !away || target.device_path.is_none() || monitor.device_path.is_some()
+    };
+    match monitors.iter().find(|monitor| target.is(monitor) && known(monitor)) {
         Some(info) if !away || !info.primary || target.primary => OutputMode::Fullscreen {
             monitor_index: info.index,
         },
@@ -1272,6 +1277,10 @@ mod tests {
         // Another display on the same output, even one of the same model, is not it.
         assert_eq!(follow(waiting(1), &[panel(0), display(1, Some("tv"))]), waiting(1));
         assert_eq!(follow(waiting(1), &[panel(0), display(1, Some(TWIN))]), waiting(1));
+        // Something on its output that the OS cannot name yet: not taken while waiting, but no
+        // reason to close a stage that is up.
+        assert_eq!(follow(waiting(1), &[panel(0), display(1, None)]), waiting(1));
+        assert_eq!(follow(fullscreen(1), &[panel(0), display(1, None)]), fullscreen(1));
         // Back as the primary display: the controls are there now.
         let primary = MonitorInfo {
             primary: true,
