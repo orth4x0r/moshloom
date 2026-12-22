@@ -1017,10 +1017,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     }
                     OutputMode::Windowed { width, height } => {
                         let _ = (width, height);
-                        "Windowed zero-GUI stage active. Press Esc on the stage or select Off to detach."
+                        "Windowed zero-GUI stage active. Press Esc twice on the stage or select Off to detach."
                     }
                     OutputMode::Fullscreen { .. } => {
-                        "Fullscreen zero-GUI stage active. Press Esc on the stage or select Off to detach."
+                        "Fullscreen zero-GUI stage active. Press Esc twice on the stage or select Off to detach."
                     }
                 });
         },
