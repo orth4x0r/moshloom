@@ -631,6 +631,15 @@ mod seek_tests {
         }
     }
 
+    /// Leave out every frame before `start_s`: a clip whose picture starts late.
+    pub(super) fn drop_before(source: &mut VideoSource, start_s: f64) {
+        let Decoder::Fake(reader) = &mut source.decoder else {
+            unreachable!("a fake clip");
+        };
+        reader.pts.retain(|&pts| pts >= start_s);
+        reader.keys = vec![0];
+    }
+
     /// `skipped` is the frame index whose timestamp the file leaves out.
     pub(super) fn clip(keys_at: &[usize], skipped: Option<usize>) -> VideoSource {
         let frames = (DURATION_S * FPS) as usize;

@@ -40,6 +40,8 @@ struct Due {
 struct Want {
     at_s: f64,
     ping_pong: bool,
+    /// Counts the switches of `ping_pong`: each one moves every playback time to another place.
+    switches: u64,
 }
 
 #[derive(Default)]
@@ -97,14 +99,17 @@ impl VideoPlayer {
     /// before the first one there is `None`.
     pub fn frame_at(&mut self, t_s: f64, ping_pong: bool) -> Option<&VideoFrame> {
         let mut state = self.shared.lock();
+        let mut switches = state.want.map_or(0, |want| want.switches);
         if state.want.is_some_and(|want| want.ping_pong != ping_pong) && !state.still {
             // The same playback time now means another place in the clip.
+            switches += 1;
             let dropped: Vec<_> = state.queue.drain(..).map(|due| due.frame).collect();
             state.spent.extend(dropped);
         }
         state.want = Some(Want {
             at_s: t_s,
             ping_pong,
+            switches,
         });
         state.asked = state.asked.wrapping_add(1);
         while state.queue.front().is_some_and(|due| due.from_s <= t_s + EPSILON_S) {
@@ -186,30 +191,34 @@ fn decode_thread(shared: &Shared, path: PathBuf) {
                 if state.asked != asked {
                     idle = false;
                 } else if idle {
-                    state.queue.clear();
+                    // Freed without the lock: that much memory takes a while to give back.
+                    let queue = std::mem::take(&mut state.queue);
+                    drop(state);
+                    drop(queue);
                     producer.release();
+                    state = shared.lock();
+                    idle = state.asked == asked;
                 }
             }
         };
         let result = producer.produce(want, &mut made, || {
             let state = shared.lock();
-            state.quit || state.want.is_some_and(|now| now.ping_pong != want.ping_pong)
+            state.quit || state.want.is_some_and(|now| now.switches != want.switches)
         });
-        let mut state = shared.lock();
-        let still_wanted = state.want.is_some_and(|now| now.ping_pong == want.ping_pong);
-        if still_wanted {
-            producer.note_pace(state.want.map_or(0.0, |now| now.at_s));
-            state.queue.extend(made.drain(..));
-        } else {
-            made.clear();
-            producer.restart();
-        }
-        if let Err(error) = result {
-            state.error = Some(error);
-            producer.restart();
-            if !state.quit {
-                let _ = shared.wake.wait_timeout_while(state, RETRY, |state| !state.quit);
+        {
+            let mut state = shared.lock();
+            if state.want.is_some_and(|now| now.switches == want.switches) {
+                producer.note_pace(state.want.map_or(0.0, |now| now.at_s));
+                state.queue.extend(made.drain(..));
             }
+        }
+        // Still here when the clip was switched to other times meanwhile; `produce` starts over.
+        made.clear();
+        if let Err(error) = result {
+            producer.retry();
+            let mut state = shared.lock();
+            state.error = Some(error);
+            let _ = shared.wake.wait_timeout_while(state, RETRY, |state| !state.quit);
         }
     }
 }
@@ -227,6 +236,7 @@ struct Producer {
     /// Playback time the next picture is due at; `None` starts from whatever is asked for.
     cursor_s: Option<f64>,
     ping_pong: bool,
+    switches: u64,
     /// The picture decoded last, not copied out yet. Its successor's time says where it ends.
     pending: Option<(f64, Sample)>,
     /// Clip time up to which a forward pass has handed frames over.
@@ -255,6 +265,7 @@ impl Producer {
             source,
             cursor_s: None,
             ping_pong: false,
+            switches: 0,
             pending: None,
             forward_to: None,
             tail: VecDeque::new(),
@@ -305,8 +316,8 @@ impl Producer {
         made: &mut Vec<Due>,
         stop: impl Fn() -> bool,
     ) -> Result<(), VideoError> {
-        if self.ping_pong != want.ping_pong {
-            self.ping_pong = want.ping_pong;
+        if (self.ping_pong, self.switches) != (want.ping_pong, want.switches) {
+            (self.ping_pong, self.switches) = (want.ping_pong, want.switches);
             self.restart();
         }
         // Pictures already overdue are skipped, not decoded.
@@ -344,6 +355,8 @@ impl Producer {
             self.pending = self.source.decoder.step()?;
             let end_s = self.pending.as_ref().map_or(duration, |next| next.0).min(duration);
             if end_s <= into + EPSILON_S && self.pending.is_some() {
+                // The tail has to be whole to be played backwards.
+                self.tail.clear();
                 continue;
             }
             let frame = self.fetch(pts_s, &sample)?;
@@ -386,7 +399,7 @@ impl Producer {
             let span = (self.chunk * self.stride) as f64 * self.source.frame_dt();
             let bottom = (top - span).max(0.0);
             self.position(bottom)?;
-            let mut kept = 0usize;
+            let (mut kept, mut whole) = (0usize, true);
             while let Some((pts_s, sample)) = self.pending.take() {
                 if stop() {
                     self.restart();
@@ -407,17 +420,16 @@ impl Producer {
                 if pieces.len() > self.chunk {
                     let first = pieces.pop_front().map(|piece| piece.frame);
                     self.recycle(first);
+                    whole = false;
                 }
                 if end_s >= top - EPSILON_S {
                     break;
                 }
             }
-            if bottom <= 0.0
-                && let Some(first) = pieces.front_mut()
-                && kept <= self.chunk * self.stride
-            {
-                // A clip whose first frame is late shows it from the very start.
-                first.pts_s = 0.0;
+            if whole && let Some(first) = pieces.front_mut() {
+                // Nothing comes before a clip's first picture, however late it is: it also
+                // covers what is before it.
+                first.pts_s = first.pts_s.min(bottom);
             }
             self.pending = None;
         }
@@ -465,7 +477,9 @@ impl Producer {
         self.pending = self.source.decoder.step()?;
         let landed = self.pending.as_ref().map(|frame| frame.0);
         if target > EPSILON_S && landed.is_none_or(|pts| pts > t + self.source.landing_slack(t)) {
-            self.source.first_key_s = landed.or(self.source.first_key_s);
+            // Never later than known: a seek can overshoot in the middle of a clip too.
+            let known_s = self.source.first_key_s.unwrap_or(f64::INFINITY);
+            self.source.first_key_s = landed.map(|pts| pts.min(known_s)).or(self.source.first_key_s);
             self.source.decoder.seek(0.0)?;
             self.pending = self.source.decoder.step()?;
         }
@@ -493,6 +507,13 @@ impl Producer {
                 self.pool.push(frame);
             }
         }
+    }
+
+    /// After an error: find the place again, behind the pictures already handed over.
+    fn retry(&mut self) {
+        let cursor_s = self.cursor_s;
+        self.restart();
+        self.cursor_s = cursor_s;
     }
 
     /// Start over at whatever is asked for next.
@@ -529,6 +550,7 @@ mod tests {
             let want = Want {
                 at_s: from + step as f64 / 45.0,
                 ping_pong,
+                switches: 0,
             };
             while producer.wants_more(want, &queue) {
                 producer.produce(want, &mut made, || false).expect("decode");
@@ -576,6 +598,7 @@ mod tests {
         let at = |at_s| Want {
             at_s,
             ping_pong: true,
+            switches: 0,
         };
         while producer.cursor_s.is_none_or(|next| next < DURATION_S - 1e-6) {
             producer.produce(at(10.0), &mut made, || false).expect("decode");
@@ -608,6 +631,7 @@ mod tests {
         let want = Want {
             at_s: DURATION_S + 5.0,
             ping_pong: true,
+            switches: 0,
         };
         producer.produce(want, &mut made, || false).expect("decode");
         assert_eq!(made.len(), 10);
@@ -621,12 +645,72 @@ mod tests {
     }
 
     #[test]
+    fn a_late_first_picture_covers_the_start_without_spinning() {
+        let mut source = clip(&[0], None);
+        crate::seek_tests::drop_before(&mut source, 5.0);
+        let mut producer = Producer::new(source);
+        let mut made = Vec::new();
+        let mut calls = 0;
+        while producer.cursor_s.is_none_or(|next| next < 2.0 * DURATION_S - 1e-6) {
+            let at_s = producer.cursor_s.unwrap_or(2.0 * DURATION_S - 8.0);
+            let want = Want {
+                at_s,
+                ping_pong: true,
+                switches: 0,
+            };
+            producer.produce(want, &mut made, || false).expect("decode");
+            calls += 1;
+            assert!(calls < 60, "stuck at {at_s}");
+        }
+        assert_eq!(made.last().map(|due| due.frame.pts_s), Some(5.0));
+    }
+
+    #[test]
+    fn a_tail_with_skipped_pictures_is_not_played_backwards() {
+        let mut producer = Producer::new(clip(&[0], None));
+        let mut made = Vec::new();
+        let at = |at_s| Want {
+            at_s,
+            ping_pong: true,
+            switches: 0,
+        };
+        for at_s in [DURATION_S - 1.0, DURATION_S - 0.9, DURATION_S - 0.3] {
+            producer.produce(at(at_s), &mut made, || false).expect("decode");
+        }
+        while producer.cursor_s.is_none_or(|next| next < DURATION_S - 1e-6) {
+            producer.produce(at(DURATION_S - 0.3), &mut made, || false).expect("decode");
+        }
+        made.clear();
+        while producer.cursor_s.is_none_or(|next| next < DURATION_S + 1.0) {
+            producer.produce(at(DURATION_S), &mut made, || false).expect("decode");
+        }
+        assert!(made.windows(2).all(|pair| pair[1].from_s - pair[0].from_s < 2.0 / FPS));
+    }
+
+    #[test]
+    fn switching_ping_pong_twice_starts_over() {
+        let mut producer = Producer::new(clip(&[0], None));
+        let mut made = Vec::new();
+        for switches in [0, 2] {
+            made.clear();
+            let want = Want {
+                at_s: DURATION_S + 5.0,
+                ping_pong: true,
+                switches,
+            };
+            producer.produce(want, &mut made, || false).expect("decode");
+            assert_eq!(made[0].from_s, want.at_s, "{switches} switches");
+        }
+    }
+
+    #[test]
     fn a_stopped_decode_starts_over_cleanly() {
         let mut producer = Producer::new(clip(&[0], None));
         let mut made = Vec::new();
         let want = Want {
             at_s: DURATION_S + 5.0,
             ping_pong: true,
+            switches: 0,
         };
         producer.produce(want, &mut made, || true).expect("stopped");
         assert!(made.is_empty() && producer.cursor_s.is_none());

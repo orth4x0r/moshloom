@@ -606,7 +606,9 @@ mod tests {
                 assert!(gpu.on_gpu.is_none());
             }
             let pts = gpu.read_frame(&mut a).expect("gpu").expect("a picture");
-            assert_eq!(Some(pts), soft.read_frame(&mut b).expect("software"));
+            // The two round to 100 ns differently.
+            let expected = soft.read_frame(&mut b).expect("software").expect("a picture");
+            assert!((pts - expected).abs() < 1e-5, "{pts} instead of {expected}");
             assert_eq!(a.len(), b.len());
         }
     }
