@@ -55,9 +55,28 @@ struct RawMonitorInfo {
     flags: u32,
 }
 
+/// `DISPLAY_DEVICEW` (wingdi.h).
+#[repr(C)]
+struct RawDisplayDevice {
+    size: u32,
+    name: [u16; 32],
+    description: [u16; 128],
+    state: u32,
+    id: [u16; 128],
+    key: [u16; 128],
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetMonitorInfoW(monitor: isize, info: *mut RawMonitorInfo) -> i32;
+    fn EnumDisplayDevicesW(
+        device: *const u16,
+        index: u32,
+        display: *mut RawDisplayDevice,
+        flags: u32,
+    ) -> i32;
+    fn GetForegroundWindow() -> isize;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
 }
 
 /// `SYSTEM_POWER_STATUS` (winbase.h).
@@ -416,6 +435,43 @@ pub fn work_area(hmonitor: isize) -> Option<(i32, i32, u32, u32)> {
     )
 }
 
+/// The device interface path of the monitor on an output (`\\.\DISPLAY2`), or `None` when the
+/// system gives none.
+///
+/// The output's own name is handed to whichever monitor turns up there next. The path names the
+/// monitor's model and the connector it is on, so it is the same after a replug.
+pub fn monitor_device_path(output: &str) -> Option<String> {
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    let output: Vec<u16> = output.encode_utf16().chain([0]).collect();
+    let mut display = RawDisplayDevice {
+        size: std::mem::size_of::<RawDisplayDevice>() as u32,
+        name: [0; 32],
+        description: [0; 128],
+        state: 0,
+        id: [0; 128],
+        key: [0; 128],
+    };
+    // `output` is NUL-terminated and `display` a properly sized, writable DISPLAY_DEVICEW.
+    let ok = unsafe {
+        EnumDisplayDevicesW(output.as_ptr(), 0, &mut display, EDD_GET_DEVICE_INTERFACE_NAME)
+    };
+    let end = display.id.iter().position(|&c| c == 0).unwrap_or(display.id.len());
+    (ok != 0 && end > 0).then(|| String::from_utf16_lossy(&display.id[..end]))
+}
+
+/// The window that has the keyboard, in any program (0 when none does).
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow() }
+}
+
+/// Give the keyboard back to a window that had it before one of ours took it.
+pub fn restore_foreground(hwnd: isize) {
+    if hwnd != 0 && hwnd != foreground_window() {
+        // A window that is gone by now is refused by the system.
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+}
+
 /// A work rectangle in desktop coordinates, made relative to its monitor's corner.
 fn work_in_monitor(
     monitor: (i32, i32, i32, i32),
@@ -474,6 +530,13 @@ mod tests {
         assert_eq!(work_in_monitor((0, 0, 1920, 1080), (0, 0, 0, 0)), None);
         // A handle that is not a monitor is refused by the system, not trusted.
         assert_eq!(work_area(0), None);
+    }
+
+    #[test]
+    fn an_output_that_does_not_exist_has_no_device_path() {
+        // The size user32 knows the structure by.
+        assert_eq!(std::mem::size_of::<RawDisplayDevice>(), 840);
+        assert_eq!(monitor_device_path(r"\\.\DISPLAY9999"), None);
     }
 
     #[test]

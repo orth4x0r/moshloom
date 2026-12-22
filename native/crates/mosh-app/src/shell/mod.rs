@@ -26,8 +26,9 @@ use crate::editor::model::{
 use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
-    Area, Chrome, LayerMix, MonitorInfo, OutputMode, SavedLayout, SavedWindow, StageWindow,
-    control_plan_standalone, recall, remember, setup_key, stage_window_for_mode, usable,
+    Area, Chrome, LayerMix, MonitorInfo, OutputMode, SavedLayout, SavedWindow, StageTarget,
+    StageWindow, control_plan_standalone, follow_target, recall, remember, setup_key,
+    stage_strayed, stage_window_for_mode, usable,
 };
 use crate::preview::{PREVIEW_WIDTH, PREVIEW_WIDTH_COMPACT};
 use crate::settings::{
@@ -61,6 +62,8 @@ struct Shell {
     output_mode: OutputMode,
     /// Deferred output-mode request from UI widgets, applied on `about_to_wait` with event loop.
     pending_output_mode: Option<OutputMode>,
+    /// The display a fullscreen `output_mode` was chosen for, followed across monitor changes.
+    stage_target: Option<StageTarget>,
     /// Last applied OS stage placement, so unchanged monitor polls do nothing.
     stage_applied: StageWindow,
     /// Last selected clip forwarded to the render thread (for MonitorSource::SelectedClip).
@@ -167,6 +170,7 @@ impl Shell {
             monitor_list: Vec::new(),
             output_mode: OutputMode::Off,
             pending_output_mode: None,
+            stage_target: None,
             stage_applied: StageWindow::Hidden,
             last_selected: None,
             render: None,
@@ -278,7 +282,11 @@ impl Shell {
         let primary = event_loop.primary_monitor();
         self.monitors.clear();
         self.monitor_list.clear();
-        for (index, monitor) in event_loop.available_monitors().enumerate() {
+        // A monitor unplugged since the enumeration has no work area, and winit panics on it.
+        let present = event_loop
+            .available_monitors()
+            .filter_map(|monitor| Some((crate::win::work_area(monitor.hmonitor())?, monitor)));
+        for (index, ((x, y, width, height), monitor)) in present.enumerate() {
             let size = monitor.size();
             let position = monitor.position();
             let name = monitor.name().unwrap_or_else(|| format!("Display {}", index + 1));
@@ -286,22 +294,22 @@ impl Shell {
                 Some(primary) => same_monitor(primary, &monitor),
                 None => index == 0,
             };
-            let mut info = MonitorInfo::new(
+            let device_path = crate::win::monitor_device_path(&name);
+            let info = MonitorInfo::new(
                 index as u32,
                 name,
                 is_primary,
                 size.width,
                 size.height,
             )
-            .at(position.x, position.y);
-            if let Some((x, y, width, height)) = crate::win::work_area(monitor.hmonitor()) {
-                info = info.with_work(Area {
-                    x,
-                    y,
-                    width,
-                    height,
-                });
-            }
+            .at(position.x, position.y)
+            .with_device_path(device_path)
+            .with_work(Area {
+                x,
+                y,
+                width,
+                height,
+            });
             self.monitor_list.push(info);
             self.monitors.push(monitor);
         }
@@ -385,7 +393,7 @@ impl Shell {
         let shared = match self.output_mode {
             OutputMode::Fullscreen { monitor_index } => monitor_index == primary_idx,
             OutputMode::Windowed { .. } => self.monitor_list.len() <= 1,
-            OutputMode::Off => false,
+            OutputMode::Off | OutputMode::Waiting { .. } => false,
         };
         let displays = self.stage_displays();
         self.editor_ui.stage = StageInfo {
@@ -790,7 +798,7 @@ impl Shell {
                 }
             }
             OutputMode::Windowed { .. } => preferred_fullscreen.unwrap_or(OutputMode::Off),
-            OutputMode::Fullscreen { .. } => OutputMode::Off,
+            OutputMode::Fullscreen { .. } | OutputMode::Waiting { .. } => OutputMode::Off,
         }
     }
 
@@ -892,6 +900,7 @@ impl Shell {
     fn detach_stage_to_off(&mut self) {
         self.output_mode = OutputMode::Off;
         self.pending_output_mode = None;
+        self.stage_target = None;
         self.stage_window = None;
         self.stage_applied = StageWindow::Hidden;
         self.send(Command::DetachSurface);
@@ -902,11 +911,95 @@ impl Shell {
         }
     }
 
+    /// Route the output where the performer asked; this ends any wait for a lost display.
+    fn choose_output(&mut self, mode: OutputMode, event_loop: &ActiveEventLoop) {
+        self.output_mode = mode;
+        self.stage_target = StageTarget::of(mode, &self.monitor_list);
+        // The list can be a whole check old, and the display gone or renumbered since.
+        self.refresh_monitors(event_loop);
+        self.sync_stage_window(event_loop);
+    }
+
+    /// Follow the chosen display through a monitor change: wait for it, return to it, or take its
+    /// new index.
+    fn follow_stage_display(&mut self) {
+        let before = self.output_mode;
+        self.output_mode = follow_target(before, self.stage_target.as_ref(), &self.monitor_list);
+        let (severity, note) = match (before, self.output_mode) {
+            (OutputMode::Fullscreen { .. }, OutputMode::Waiting { monitor_index }) => (
+                NoteSeverity::Warn,
+                format!(
+                    "Display {} was lost: the output returns to it when it is reconnected",
+                    monitor_index + 1
+                ),
+            ),
+            (OutputMode::Waiting { .. }, OutputMode::Fullscreen { monitor_index }) => (
+                NoteSeverity::Info,
+                format!("Display {} is back", monitor_index + 1),
+            ),
+            _ => return,
+        };
+        self.log(note.clone());
+        self.model.note_with(severity, note);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    /// Check a fullscreen stage against its display, now at index `monitor`: take the new index
+    /// when the window is in place, close it (to be opened again) when the OS swept it away.
+    fn check_stage_place(&mut self, monitor: u32) {
+        let Some(window) = self.stage_window.as_ref() else {
+            return;
+        };
+        let Some(info) = self.monitor_list.iter().find(|info| info.index == monitor) else {
+            return;
+        };
+        let Some(target) = self.stage_target.as_mut() else {
+            return;
+        };
+        if window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let position = window.outer_position().unwrap_or_default();
+        let size = window.outer_size();
+        let area = Area {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        };
+        let on_display = window.current_monitor().as_ref() == self.monitors.get(monitor as usize);
+        let shown_at = match target.shown_at {
+            Some(shown_at) => shown_at,
+            // The performer chose the display the stage is already on.
+            None if on_display && self.stage_applied.is_fullscreen() => info.screen(),
+            None => return,
+        };
+        if stage_strayed(shown_at, info, on_display, area) {
+            self.send(Command::DetachSurface);
+            self.stage_window = None;
+            self.stage_applied = StageWindow::Hidden;
+        } else {
+            target.shown_at = Some(info.screen());
+            self.stage_applied = StageWindow::Fullscreen { monitor };
+        }
+    }
+
     /// Synchronise the OS stage window with `self.output_mode` (hot-spawn, reconfigure, or drop).
     fn sync_stage_window(&mut self, event_loop: &ActiveEventLoop) {
+        let was_waiting = matches!(self.output_mode, OutputMode::Waiting { .. });
+        self.follow_stage_display();
+        if self.monitor_list.is_empty() && self.output_mode != OutputMode::Off {
+            // A display mode change in progress: leave the stage alone until the list is back.
+            return;
+        }
         let target = stage_window_for_mode(self.output_mode, &self.monitor_list, self.chrome);
-        if target == StageWindow::Hidden && self.output_mode != OutputMode::Off {
-            self.output_mode = OutputMode::Off;
+        let waiting = matches!(self.output_mode, OutputMode::Waiting { .. });
+        let front = crate::win::foreground_window();
+        let stage_had_focus = self.stage_window.as_ref().is_some_and(Window::has_focus);
+        if let StageWindow::Fullscreen { monitor } = target {
+            self.check_stage_place(monitor);
         }
         if target == self.stage_applied && (target == StageWindow::Hidden) == self.stage_window.is_none()
         {
@@ -917,8 +1010,12 @@ impl Shell {
                 self.stage_window = None;
                 self.stage_applied = StageWindow::Hidden;
                 self.send(Command::DetachSurface);
-                self.log("stage output off (internal monitor only)".to_string());
-                if let Some(editor) = self.editor.as_ref() {
+                if !waiting {
+                    self.log("stage output off (internal monitor only)".to_string());
+                }
+                if let Some(editor) = self.editor.as_ref()
+                    && (!waiting || stage_had_focus)
+                {
                     editor.bring_to_front();
                 }
             }
@@ -928,6 +1025,18 @@ impl Shell {
                     return;
                 };
                 self.log(stage_label(target, &self.monitor_list));
+                let screen = self
+                    .monitor_list
+                    .iter()
+                    .find(|info| info.index == monitor)
+                    .map(MonitorInfo::screen);
+                let shown_before = self
+                    .stage_target
+                    .as_mut()
+                    .and_then(|display| std::mem::replace(&mut display.shown_at, screen));
+                // Not chosen just now: the stage returns by itself, and must not take the
+                // keyboard from whatever has it.
+                let returning = was_waiting || shown_before.is_some();
                 if let Some(window) = self.stage_window.as_ref() {
                     window.set_visible(true);
                     window.set_decorations(false);
@@ -939,20 +1048,42 @@ impl Shell {
                     let mut attributes = Window::default_attributes()
                         .with_title("ilanaVisual - stage (Esc to detach)")
                         .with_visible(true)
-                        .with_decorations(false)
-                        .with_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
+                        .with_decorations(false);
+                    let fullscreen = Some(Fullscreen::Borderless(Some(handle)));
+                    // winit forces a window created fullscreen to the foreground.
+                    attributes = match screen {
+                        Some(screen) if returning => attributes
+                            .with_active(false)
+                            .with_position(PhysicalPosition::new(screen.x, screen.y))
+                            .with_inner_size(PhysicalSize::new(screen.width, screen.height)),
+                        _ => attributes.with_fullscreen(fullscreen.clone()),
+                    };
                     if let Some(icon) = crate::icon::window_icon() {
                         attributes = attributes.with_window_icon(Some(icon));
                     }
                     match event_loop.create_window(attributes) {
                         Ok(window) => {
-                            window.focus_window();
+                            if returning {
+                                window.set_fullscreen(fullscreen);
+                                if !stage_had_focus {
+                                    crate::win::restore_foreground(front);
+                                }
+                            } else {
+                                window.focus_window();
+                            }
                             self.stage_window = Some(window);
                             self.stage_applied = target;
                             self.send_replace_surface(Some(monitor));
                         }
                         Err(error) => {
                             self.log(format!("stage window could not be created: {error}"));
+                            if returning {
+                                // The display may still be settling: the next check tries again.
+                                self.output_mode = OutputMode::Waiting {
+                                    monitor_index: monitor,
+                                };
+                                return;
+                            }
                             self.detach_stage_to_off();
                         }
                     }
@@ -1497,6 +1628,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if is_stage || is_control {
                     self.layout_dirty = true;
                 }
+                if is_stage && self.stage_applied.is_fullscreen() {
+                    // The OS moves the stage off a lost display, onto the controls: look now.
+                    self.next_monitor_check = None;
+                }
             }
             WindowEvent::Resized(size) => {
                 if is_stage || is_control {
@@ -1539,7 +1674,13 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.handle_dropped_file(path);
             }
             WindowEvent::Destroyed => {
-                if is_stage {
+                if is_stage && self.output_mode.is_fullscreen() {
+                    // Not the performer (that is `CloseRequested`): the next monitor check opens
+                    // the stage again, or waits for its display.
+                    self.stage_window = None;
+                    self.stage_applied = StageWindow::Hidden;
+                    self.send(Command::DetachSurface);
+                } else if is_stage {
                     self.detach_stage_to_off();
                 } else if is_control {
                     self.editor = None;
@@ -1787,8 +1928,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         let now = Instant::now();
         self.flush_settings_if_due(now, false);
         if let Some(mode) = self.pending_output_mode.take() {
-            self.output_mode = mode;
-            self.sync_stage_window(event_loop);
+            self.choose_output(mode, event_loop);
         }
         if self.next_monitor_check.is_none_or(|at| now >= at) {
             self.next_monitor_check = Some(now + MONITOR_CHECK);
@@ -1824,8 +1964,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         // Apply any output mode requested during this paint immediately on the same tick.
         if let Some(mode) = self.pending_output_mode.take() {
-            self.output_mode = mode;
-            self.sync_stage_window(event_loop);
+            self.choose_output(mode, event_loop);
         }
         let mut next = self.next_monitor_check.unwrap_or(now + MONITOR_CHECK);
         if let Some(dirty_at) = self.settings_dirty_at {

@@ -97,7 +97,11 @@ impl Chrome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub index: u32,
+    /// The OS's name for the output (`\\.\DISPLAY2`), which can move to another monitor.
     pub name: String,
+    /// The monitor's device interface path: its model and the connector it is on. Two monitors of
+    /// one model have different paths, and a monitor plugged back in gets its old one.
+    pub device_path: Option<String>,
     /// The laptop panel, as the OS names it.
     pub primary: bool,
     pub width: u32,
@@ -115,6 +119,7 @@ impl MonitorInfo {
         MonitorInfo {
             index,
             name: name.into(),
+            device_path: None,
             primary,
             width,
             height,
@@ -134,6 +139,22 @@ impl MonitorInfo {
         self.x = x;
         self.y = y;
         self
+    }
+
+    /// The device interface path, when the OS gives one.
+    pub fn with_device_path(mut self, path: Option<String>) -> Self {
+        self.device_path = path;
+        self
+    }
+
+    /// The whole monitor in desktop coordinates.
+    pub fn screen(&self) -> Area {
+        Area {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
     }
 
     /// The work area, relative to the monitor's corner. One that is empty or not on the monitor
@@ -239,9 +260,13 @@ pub enum OutputMode {
     Windowed { width: u32, height: u32 },
     /// Borderless fullscreen stage window on the display at `monitor_index`.
     Fullscreen { monitor_index: u32 },
+    /// The fullscreen display went away (it was at `monitor_index`): no stage window until the
+    /// same display is back or the performer routes the output somewhere else.
+    Waiting { monitor_index: u32 },
 }
 
 impl OutputMode {
+    /// Whether the output is routed to a stage, including one that waits for its display.
     pub fn is_active(self) -> bool {
         !matches!(self, OutputMode::Off)
     }
@@ -253,9 +278,85 @@ impl OutputMode {
     pub fn monitor_index(self) -> Option<u32> {
         match self {
             OutputMode::Fullscreen { monitor_index } => Some(monitor_index),
-            OutputMode::Off | OutputMode::Windowed { .. } => None,
+            OutputMode::Off | OutputMode::Windowed { .. } | OutputMode::Waiting { .. } => None,
         }
     }
+}
+
+/// The display the performer sent the stage to, by identity: its index in the monitor list
+/// changes when other displays come and go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageTarget {
+    name: String,
+    device_path: Option<String>,
+    primary: bool,
+    /// Where the display was when the stage was last put on it; `None` until it has been.
+    pub shown_at: Option<Area>,
+}
+
+impl StageTarget {
+    /// The display a fullscreen `mode` points at; `None` for any other mode.
+    pub fn of(mode: OutputMode, monitors: &[MonitorInfo]) -> Option<StageTarget> {
+        let index = mode.monitor_index()?;
+        let info = monitors.iter().find(|monitor| monitor.index == index)?;
+        Some(StageTarget {
+            name: info.name.clone(),
+            device_path: info.device_path.clone(),
+            primary: info.primary,
+            shown_at: None,
+        })
+    }
+
+    /// Whether `monitor` is this display. The device path decides; the output's name only stands
+    /// in when the OS did not give a path for one of the two.
+    fn is(&self, monitor: &MonitorInfo) -> bool {
+        match (&self.device_path, &monitor.device_path) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            _ => self.name == monitor.name,
+        }
+    }
+}
+
+/// Where the output goes now that the monitor list is `monitors`: a fullscreen stage follows its
+/// display to a new index, waits while the display is gone, and returns when it is back.
+///
+/// An empty list is a display mode change in progress and changes nothing. A display that comes
+/// back as the primary one is where the controls are, so the stage does not return to it unless
+/// it was the primary when the performer chose it.
+pub fn follow_target(
+    mode: OutputMode,
+    target: Option<&StageTarget>,
+    monitors: &[MonitorInfo],
+) -> OutputMode {
+    let (OutputMode::Fullscreen { monitor_index } | OutputMode::Waiting { monitor_index }) = mode
+    else {
+        return mode;
+    };
+    if monitors.is_empty() {
+        return mode;
+    }
+    let Some(target) = target else {
+        // A display nobody can identify: better no stage than one over the controls.
+        return OutputMode::Off;
+    };
+    let away = matches!(mode, OutputMode::Waiting { .. });
+    match monitors.iter().find(|monitor| target.is(monitor)) {
+        Some(info) if !away || !info.primary || target.primary => OutputMode::Fullscreen {
+            monitor_index: info.index,
+        },
+        _ => OutputMode::Waiting { monitor_index },
+    }
+}
+
+/// Whether a fullscreen stage has to be put on its display again: the OS moved the window to
+/// another monitor, or the display changed place or size and the window did not follow.
+pub fn stage_strayed(
+    shown_at: Area,
+    display: &MonitorInfo,
+    on_display: bool,
+    window: Area,
+) -> bool {
+    !on_display || (shown_at != display.screen() && window != display.screen())
 }
 
 /// What the top-right Output Monitor viewport displays.
@@ -463,7 +564,7 @@ pub fn stage_window_for_mode(
     chrome: Chrome,
 ) -> StageWindow {
     match mode {
-        OutputMode::Off => StageWindow::Hidden,
+        OutputMode::Off | OutputMode::Waiting { .. } => StageWindow::Hidden,
         OutputMode::Fullscreen { monitor_index } => {
             if monitors.iter().any(|m| m.index == monitor_index) {
                 StageWindow::Fullscreen {
@@ -1124,6 +1225,146 @@ mod tests {
             }
             other => panic!("expected windowed stage, got {other:?}"),
         }
+    }
+
+    const PROJECTOR: &str = r"\\?\DISPLAY#EPS1234#5&1a2b&0&UID4352#{e6f07b5f}";
+    /// The same model on another connector.
+    const TWIN: &str = r"\\?\DISPLAY#EPS1234#5&1a2b&0&UID4357#{e6f07b5f}";
+
+    fn display(index: u32, path: Option<&str>) -> MonitorInfo {
+        MonitorInfo::new(index, format!(r"\\.\DISPLAY{}", index + 1), false, 1920, 1080)
+            .at(1920 * index as i32, 0)
+            .with_device_path(path.map(str::to_string))
+    }
+
+    fn panel(index: u32) -> MonitorInfo {
+        MonitorInfo {
+            primary: true,
+            ..display(index, Some("panel"))
+        }
+    }
+
+    const fn fullscreen(monitor_index: u32) -> OutputMode {
+        OutputMode::Fullscreen { monitor_index }
+    }
+
+    const fn waiting(monitor_index: u32) -> OutputMode {
+        OutputMode::Waiting { monitor_index }
+    }
+
+    #[test]
+    fn a_lost_display_is_waited_for_and_taken_back() {
+        let both = [panel(0), display(1, Some(PROJECTOR))];
+        let target = StageTarget::of(fullscreen(1), &both);
+        let follow = |mode, monitors: &[MonitorInfo]| follow_target(mode, target.as_ref(), monitors);
+        assert_eq!(follow(fullscreen(1), &both), fullscreen(1));
+        // The cable is bumped: no stage, and never the laptop panel instead.
+        assert_eq!(follow(fullscreen(1), &[panel(0)]), waiting(1));
+        assert_eq!(follow(waiting(1), &[panel(0)]), waiting(1));
+        assert_eq!(
+            stage_window_for_mode(waiting(1), &both, Chrome::default()),
+            StageWindow::Hidden
+        );
+        // Back, at its old index or at another one.
+        assert_eq!(follow(waiting(1), &both), fullscreen(1));
+        let moved = [panel(0), display(1, Some("tv")), display(2, Some(PROJECTOR))];
+        assert_eq!(follow(waiting(1), &moved), fullscreen(2));
+        // Another display on the same output, even one of the same model, is not it.
+        assert_eq!(follow(waiting(1), &[panel(0), display(1, Some("tv"))]), waiting(1));
+        assert_eq!(follow(waiting(1), &[panel(0), display(1, Some(TWIN))]), waiting(1));
+        // Back as the primary display: the controls are there now.
+        let primary = MonitorInfo {
+            primary: true,
+            ..display(0, Some(PROJECTOR))
+        };
+        assert_eq!(follow(waiting(1), &[primary]), waiting(1));
+    }
+
+    #[test]
+    fn a_present_display_keeps_the_stage_when_indices_shift() {
+        let before = [panel(0), display(1, Some(TWIN)), display(2, Some(PROJECTOR))];
+        let target = StageTarget::of(fullscreen(2), &before);
+        let follow = |monitors: &[MonitorInfo]| {
+            follow_target(fullscreen(2), target.as_ref(), monitors)
+        };
+        // The twin leaves; then the laptop panel turns up at the stage's old index.
+        assert_eq!(follow(&[panel(0), display(1, Some(PROJECTOR))]), fullscreen(1));
+        assert_eq!(
+            follow(&[display(0, Some(PROJECTOR)), display(1, Some(TWIN)), panel(2)]),
+            fullscreen(0)
+        );
+        // Of two identical models, the one that left was the stage's.
+        assert_eq!(follow(&[panel(0), display(1, Some(TWIN))]), waiting(2));
+        // The laptop lid closes: the projector becomes the primary with the stage already on it.
+        let alone = MonitorInfo {
+            primary: true,
+            ..display(0, Some(PROJECTOR))
+        };
+        assert_eq!(follow(&[alone]), fullscreen(0));
+    }
+
+    #[test]
+    fn an_empty_monitor_list_loses_nothing() {
+        let both = [panel(0), display(1, Some(PROJECTOR))];
+        let target = StageTarget::of(fullscreen(1), &both);
+        let windowed = OutputMode::Windowed {
+            width: 1280,
+            height: 720,
+        };
+        for mode in [fullscreen(1), waiting(1), windowed, OutputMode::Off] {
+            assert_eq!(follow_target(mode, target.as_ref(), &[]), mode);
+        }
+    }
+
+    #[test]
+    fn an_explicit_choice_cancels_the_wait() {
+        let both = [panel(0), display(1, Some(PROJECTOR))];
+        let windowed = OutputMode::Windowed {
+            width: 1280,
+            height: 720,
+        };
+        for mode in [OutputMode::Off, windowed] {
+            assert_eq!(StageTarget::of(mode, &both), None);
+            // Not even a target left behind brings the stage back.
+            let stale = StageTarget::of(fullscreen(1), &both);
+            assert_eq!(follow_target(mode, stale.as_ref(), &both), mode);
+        }
+        // Another display: from now on that one is followed.
+        let tv = [panel(0), display(1, Some("tv"))];
+        let target = StageTarget::of(fullscreen(1), &tv);
+        let all = [panel(0), display(1, Some(PROJECTOR)), display(2, Some("tv"))];
+        assert_eq!(follow_target(fullscreen(1), target.as_ref(), &all), fullscreen(2));
+    }
+
+    #[test]
+    fn a_display_without_a_device_path_is_known_by_name() {
+        let both = [panel(0), display(1, None)];
+        let target = StageTarget::of(fullscreen(1), &both);
+        assert_eq!(follow_target(fullscreen(1), target.as_ref(), &[panel(0)]), waiting(1));
+        assert_eq!(follow_target(waiting(1), target.as_ref(), &both), fullscreen(1));
+        // The OS withholds the path for one poll: still the same display.
+        let known = StageTarget::of(fullscreen(1), &[panel(0), display(1, Some(PROJECTOR))]);
+        assert_eq!(follow_target(fullscreen(1), known.as_ref(), &both), fullscreen(1));
+    }
+
+    #[test]
+    fn a_stage_the_os_moved_is_put_back_once() {
+        let info = display(1, Some(PROJECTOR));
+        let home = info.screen();
+        assert!(!stage_strayed(home, &info, true, home));
+        // Swept onto the laptop panel while the display was away for a moment.
+        assert!(stage_strayed(home, &info, false, panel(0).screen()));
+        // The display came back at another resolution, with and without the window following.
+        let smaller = MonitorInfo {
+            width: 1280,
+            height: 720,
+            ..info.clone()
+        };
+        assert!(stage_strayed(home, &smaller, true, home));
+        assert!(!stage_strayed(home, &smaller, true, smaller.screen()));
+        // A window that never fits exactly is not reopened on every poll.
+        let odd = Area { height: 1079, ..home };
+        assert!(!stage_strayed(home, &info, true, odd));
     }
 
     #[test]

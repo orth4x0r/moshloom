@@ -422,6 +422,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 && !state.virtual_out
             {
                 ("SELECTED CLIP", theme::PURPLE)
+            } else if matches!(state.stage.output_mode, OutputMode::Waiting { .. }) {
+                ("STAGE · WAITING", theme::WARN)
             } else if state.stage.output_mode.is_active() {
                 ("STAGE · LIVE", theme::ACCENT)
             } else {
@@ -1121,6 +1123,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         sub,
                     )
                 }
+                OutputMode::Waiting { monitor_index } => (
+                    theme::WARN,
+                    format!("Display {} lost", monitor_index + 1),
+                    "waiting for it".to_string(),
+                ),
             };
             painter.circle_filled(
                 Pos2::new(route_rect.left() + 11.0, route_rect.top() + if subtitle.is_empty() { 16.0 } else { 12.0 }),
