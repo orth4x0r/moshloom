@@ -91,14 +91,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 search_resp.request_focus();
                 state.focus_search = false;
             }
-            if !active_filter.is_empty()
-                && ui
-                    .add_sized(Vec2::new(22.0, 24.0), egui::Button::new("×"))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Clear search filter")
-                    .clicked()
-            {
-                active_filter.clear();
+            if !active_filter.is_empty() {
+                let (clear, _) = ui.allocate_exact_size(Vec2::new(21.0, 24.0), Sense::hover());
+                if widgets::ghost_icon(
+                    ui,
+                    clear,
+                    "clear_filter",
+                    theme::DIM,
+                    false,
+                    widgets::close_icon,
+                )
+                .on_hover_text("Clear search filter")
+                .clicked()
+                {
+                    active_filter.clear();
+                }
             }
         });
         if state.browser_tab == BrowserTab::Visuals {
@@ -405,13 +412,16 @@ fn draw_fx(
             theme::tiny(),
             theme::FAINT,
         );
-        painter.text(
+        let mark = Rect::from_center_size(
             Pos2::new(rect.right() - 12.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            if active { "×" } else { "+" },
-            theme::strong(),
-            theme::FAINT,
+            Vec2::splat(20.0),
         );
+        let ink = if response.hovered() { theme::TEXT } else { theme::FAINT };
+        if active {
+            widgets::close_icon(painter, mark, ink);
+        } else {
+            widgets::plus_icon(painter, mark, ink);
+        }
         if response
             .on_hover_text(if active {
                 "click to remove this FX from the selected clip"
@@ -907,11 +917,9 @@ fn draw_songs(
                 theme::body(),
                 theme::TEXT,
             );
-            ui.painter().text(
-                rm_rect.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                theme::strong(),
+            widgets::close_icon(
+                ui.painter(),
+                rm_rect,
                 if rm_resp.hovered() {
                     theme::DANGER
                 } else {
@@ -1156,11 +1164,9 @@ fn row_with_add(
     if add_resp.hovered() {
         painter.rect_filled(add_rect, theme::RADIUS, theme::SELECTED);
     }
-    painter.text(
-        add_rect.center(),
-        Align2::CENTER_CENTER,
-        "+",
-        theme::strong(),
+    widgets::plus_icon(
+        painter,
+        add_rect,
         if add_resp.hovered() || response.hovered() { theme::TEXT } else { theme::FAINT },
     );
     (response, add_resp.clicked())

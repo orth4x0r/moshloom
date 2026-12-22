@@ -903,7 +903,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         Pos2::new(right - STAGE, control_top),
         Vec2::new(STAGE, control_h),
     );
-    caption(&painter, Pos2::new(stage.left(), top), "OUTPUT");
+    let output_caption = caption(&painter, Pos2::new(stage.left(), top), "OUTPUT");
     let mode = state.stage.output_mode;
     let short_label = match mode {
         OutputMode::Off => "Off".to_string(),
@@ -926,7 +926,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
             ui.spacing_mut().interact_size.y = control_h;
             if mode.is_active() {
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::ACCENT_DIM;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                    if matches!(mode, OutputMode::Waiting { .. }) {
+                        theme::AMBER_DIM
+                    } else {
+                        theme::ACCENT_DIM
+                    };
             }
             egui::ComboBox::from_id_salt("output_mode")
                 .width(stage.width())
@@ -1032,7 +1037,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         },
     );
     painter.circle_filled(
-        Pos2::new(stage.right() - 5.0, top + 6.0),
+        Pos2::new(output_caption.right() + 8.0, output_caption.center().y),
         3.0,
         dot_color,
     );

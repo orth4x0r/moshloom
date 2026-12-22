@@ -751,51 +751,55 @@ fn clip_column(
     // Visual 8-palette color swatch strip (hidden for media clips that ignore palettes).
     if !is_media {
         let (pal_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 14.0), Sense::hover());
-        let gap = 3.0;
+        let gap = 6.0;
         let sw_w = ((pal_row.width() - gap * 7.0) / 8.0).max(12.0);
         for (i, &(c0, c1, c2, name)) in theme::PALETTE_SWATCHES.iter().enumerate() {
-            let sw = Rect::from_min_size(
+            let hit = Rect::from_min_size(
                 Pos2::new(pal_row.left() + i as f32 * (sw_w + gap), pal_row.top()),
                 Vec2::new(sw_w, pal_row.height()),
             );
             let resp = ui
-                .interact(sw, ui.scope_id().with(("pal_swatch", id, i)), Sense::click())
+                .interact(
+                    hit.expand2(Vec2::new(gap * 0.5, 0.0)),
+                    ui.scope_id().with(("pal_swatch", id, i)),
+                    Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("Palette {}: {name}", i + 1));
+            // One chip per palette: its three colours side by side, rounded only at the ends.
+            let sw = hit.shrink2(Vec2::new(0.0, 2.0));
             let third = sw.width() / 3.0;
-            ui.painter().rect_filled(
-                Rect::from_min_size(sw.min, Vec2::new(third + 0.5, sw.height())),
-                2.0,
-                c0,
-            );
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(sw.left() + third, sw.top()),
-                    Vec2::new(third + 0.5, sw.height()),
-                ),
-                0.0,
-                c1,
-            );
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(sw.left() + third * 2.0, sw.top()),
-                    Vec2::new(third, sw.height()),
-                ),
-                2.0,
-                c2,
-            );
-            let active = usize::from(clip.params.palette) == i;
-            if active || resp.hovered() {
-                ui.painter().rect_stroke(
-                    sw,
-                    2.0,
-                    Stroke::new(
-                        if active { 2.0 } else { 1.0 },
-                        if active { theme::TEXT } else { theme::DIM },
+            let left = egui::CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 };
+            let right = egui::CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 };
+            for (part, (color, corners)) in
+                [(c0, left), (c1, egui::CornerRadius::ZERO), (c2, right)].into_iter().enumerate()
+            {
+                let x = sw.left() + third * part as f32;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(x, sw.top()),
+                        Pos2::new((x + third + 0.5).min(sw.right()), sw.bottom()),
                     ),
-                    StrokeKind::Inside,
+                    corners,
+                    color,
                 );
             }
+            // The outline goes around the chip, so it never covers the colours it marks.
+            let active = usize::from(clip.params.palette) == i;
+            let outline = if active {
+                theme::TEXT
+            } else if resp.hovered() {
+                theme::DIM
+            } else {
+                // Enough to close the chips whose colours are nearly the panel's.
+                theme::SELECTED
+            };
+            ui.painter().rect_stroke(
+                sw.expand(1.0),
+                3.0,
+                Stroke::new(1.0, outline),
+                StrokeKind::Outside,
+            );
             if resp.clicked() {
                 out.push(Command::SetPalette {
                     clip: id,
@@ -1545,11 +1549,9 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                         let up = ui
                             .interact(up_rect, ui.scope_id().with(("fx_up", id, index)), Sense::click())
                             .on_hover_text("Move effect earlier in chain");
-                        ui.painter().text(
-                            up_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "^",
-                            theme::small(),
+                        widgets::up_icon(
+                            ui.painter(),
+                            up_rect,
                             if up.hovered() { theme::TEXT } else { theme::DIM },
                         );
                         if up.clicked() {
@@ -1568,11 +1570,9 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                                 Sense::click(),
                             )
                             .on_hover_text("Move effect later in chain");
-                        ui.painter().text(
-                            down_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "v",
-                            theme::small(),
+                        widgets::down_icon(
+                            ui.painter(),
+                            down_rect,
                             if down.hovered() { theme::TEXT } else { theme::DIM },
                         );
                         if down.clicked() {
@@ -1600,11 +1600,9 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
                 let rm = ui
                     .interact(rm_rect, ui.scope_id().with(("fx_rm", id, index)), Sense::click())
                     .on_hover_text("Remove effect from chain");
-                ui.painter().text(
-                    rm_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    theme::strong(),
+                widgets::close_icon(
+                    ui.painter(),
+                    rm_rect,
                     if rm.hovered() { theme::DANGER } else { theme::DIM },
                 );
                 if rm.clicked() {
@@ -1685,11 +1683,7 @@ fn fx_chip(ui: &mut egui::Ui, rect: Rect, kind: EffectKind, on: bool) -> egui::R
     } else {
         (theme::TEXT, theme::PURPLE_DIM)
     };
-    let fill = match (on, response.hovered()) {
-        (true, _) => dim,
-        (false, true) => theme::HOVER,
-        (false, false) => theme::RAISED,
-    };
+    let fill = if on { dim } else { widgets::button_fill(&response, theme::RAISED) };
     ui.painter().rect_filled(rect, theme::RADIUS - 1.0, fill);
     ui.painter().text(
         rect.center(),
@@ -1910,10 +1904,8 @@ pub(super) fn toggle_button(
         .on_hover_text(tip);
     let fill = if active {
         active_bg
-    } else if response.hovered() {
-        theme::HOVER
     } else {
-        theme::RAISED
+        widgets::button_fill(&response, theme::RAISED)
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
     ui.painter().text(

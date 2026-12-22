@@ -7,15 +7,27 @@ use mosh_core::LayerKind;
 
 use crate::editor::theme;
 
-/// A clear section heading over a control group (WCAG AA readable).
-pub fn caption(painter: &egui::Painter, pos: Pos2, text: &str) {
+/// The body of a custom-painted button: `rest` until the pointer is on it, lighter under the
+/// pointer, lightest while it is held down, so every press is answered on the frame it lands.
+pub fn button_fill(response: &Response, rest: Color32) -> Color32 {
+    if response.is_pointer_button_down_on() {
+        theme::SELECTED
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        rest
+    }
+}
+
+/// A clear section heading over a control group (WCAG AA readable). Returns where it was drawn.
+pub fn caption(painter: &egui::Painter, pos: Pos2, text: &str) -> Rect {
     painter.text(
         pos,
         Align2::LEFT_TOP,
         text,
         theme::tiny(),
         theme::FAINT,
-    );
+    )
 }
 
 /// All 15 effect kinds in display order (9 core effects + 6 audio/time-reactive FX).
@@ -247,10 +259,8 @@ pub fn segmented(
         let on = selected == Some(index);
         let fill = if on {
             theme::SELECTED
-        } else if response.hovered() {
-            theme::HOVER
         } else {
-            Color32::TRANSPARENT
+            button_fill(&response, Color32::TRANSPARENT)
         };
         ui.painter().rect_filled(cell.shrink(1.5), theme::RADIUS - 1.0, fill);
         ui.painter().text(
@@ -327,10 +337,8 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if on {
         theme::ACCENT_DIM
-    } else if response.hovered() {
-        theme::HOVER
     } else {
-        theme::RAISED
+        button_fill(&response, theme::RAISED)
     };
     ui.painter().rect_filled(rect, 11.0, fill);
     if on {
@@ -364,10 +372,8 @@ pub fn flat_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if on {
         theme::SELECTED
-    } else if response.hovered() {
-        theme::HOVER
     } else {
-        theme::RAISED
+        button_fill(&response, theme::RAISED)
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
     clipped_text(
@@ -394,26 +400,47 @@ pub fn ghost_button(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hot = response.hovered();
-    if hot {
-        ui.painter().rect_filled(
-            rect,
-            theme::RADIUS,
-            if destructive { theme::DANGER_DIM } else { theme::HOVER },
-        );
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        theme::small(),
-        match (hot, destructive) {
-            (true, true) => theme::DANGER,
-            (true, false) => theme::TEXT,
-            (false, _) => ink,
-        },
-    );
+    let ink = ghost_body(ui.painter(), rect, &response, ink, destructive);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, theme::small(), ink);
     response
+}
+
+/// A [`ghost_button`] with a drawn icon instead of a word.
+pub fn ghost_icon(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    ink: Color32,
+    destructive: bool,
+    paint: fn(&egui::Painter, Rect, Color32),
+) -> Response {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ink = ghost_body(ui.painter(), rect, &response, ink, destructive);
+    paint(ui.painter(), rect, ink);
+    response
+}
+
+/// The body of a ghost button under the pointer; returns the ink its label or icon takes.
+fn ghost_body(
+    painter: &egui::Painter,
+    rect: Rect,
+    response: &Response,
+    ink: Color32,
+    destructive: bool,
+) -> Color32 {
+    if !response.hovered() {
+        return ink;
+    }
+    let (fill, ink) = if destructive {
+        (theme::DANGER_DIM, theme::DANGER)
+    } else {
+        (button_fill(response, theme::HOVER), theme::TEXT)
+    };
+    painter.rect_filled(rect, theme::RADIUS, fill);
+    ink
 }
 
 /// Two bars, "pause", centred in `rect`.
@@ -459,10 +486,79 @@ pub fn dice_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
+/// Half the width of a line icon in `rect`: the same few pixels in a small button and a large one.
+fn icon_reach(rect: Rect) -> f32 {
+    (rect.width().min(rect.height()) * 0.22).clamp(3.0, 5.0)
+}
+
+/// The middle of `rect` on a pixel centre, so an icon's lines stay sharp at every display scale.
+fn icon_center(painter: &egui::Painter, rect: Rect) -> Pos2 {
+    let c = rect.center();
+    Pos2::new(painter.round_to_pixel_center(c.x), painter.round_to_pixel_center(c.y))
+}
+
+/// A cross centred in `rect`: close, remove, clear.
+pub fn close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect) * 0.75;
+    let stroke = Stroke::new(1.3, color);
+    painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], stroke);
+    painter.line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
+}
+
+/// An open arrowhead pointing up, centred in `rect`.
+pub fn up_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    chevron(painter, rect, color, -1.0);
+}
+
+/// An open arrowhead pointing down, centred in `rect`.
+pub fn down_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    chevron(painter, rect, color, 1.0);
+}
+
+fn chevron(painter: &egui::Painter, rect: Rect, color: Color32, down: f32) {
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect);
+    let tip = r * 0.5 * down;
+    painter.add(Shape::line(
+        vec![c + Vec2::new(-r, -tip), c + Vec2::new(0.0, tip), c + Vec2::new(r, -tip)],
+        Stroke::new(1.4, color),
+    ));
+}
+
+/// A minus centred in `rect`.
+pub fn minus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect);
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)],
+        Stroke::new(1.5, color),
+    );
+}
+
+/// A bar and a triangle pointing at it, centred in `rect`: back to the start.
+pub fn rewind_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect);
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+        Stroke::new(1.5, color),
+    );
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - r + 2.0, c.y),
+            Pos2::new(c.x + r, c.y - r),
+            Pos2::new(c.x + r, c.y + r),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 /// A plus centred in `rect`.
 pub fn plus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.22;
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect);
     let stroke = Stroke::new(1.5, color);
     painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
     painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
@@ -480,10 +576,10 @@ pub fn icon_button(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if response.hovered() && fill != theme::ACCENT {
-        theme::HOVER
-    } else {
+    let fill = if fill == theme::ACCENT {
         fill
+    } else {
+        button_fill(&response, fill)
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
     paint(ui.painter(), rect, ink);

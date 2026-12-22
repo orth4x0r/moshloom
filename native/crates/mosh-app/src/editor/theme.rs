@@ -23,6 +23,8 @@ pub const RAISED: Color32 = Color32::from_rgb(0x20, 0x23, 0x2b);
 pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x38);
 /// The chosen one of several: a tab, a segment, a panel toggle that is on.
 pub const SELECTED: Color32 = Color32::from_rgb(0x38, 0x3e, 0x4b);
+/// A [`SELECTED`]-toned box under the pointer.
+pub const SELECTED_HOVER: Color32 = Color32::from_rgb(0x48, 0x4f, 0x5f);
 /// How far a fader is up.
 pub const FADER: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
 pub const LINE: Color32 = Color32::from_rgb(0x24, 0x27, 0x30);
@@ -213,15 +215,17 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = PANEL;
     visuals.widgets.noninteractive.bg_stroke = line();
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, DIM);
-    visuals.widgets.inactive.bg_fill = RAISED;
+    // `bg_fill` is the box of a checkbox and the rail of a slider: at the tone of a button they
+    // could not be told from the panel under them.
+    visuals.widgets.inactive.bg_fill = SELECTED;
     visuals.widgets.inactive.weak_bg_fill = RAISED;
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.hovered.bg_fill = HOVER;
+    visuals.widgets.hovered.bg_fill = SELECTED_HOVER;
     visuals.widgets.hovered.weak_bg_fill = HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-    visuals.widgets.active.bg_fill = SELECTED;
+    visuals.widgets.active.bg_fill = SELECTED_HOVER;
     visuals.widgets.active.weak_bg_fill = SELECTED;
     visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);

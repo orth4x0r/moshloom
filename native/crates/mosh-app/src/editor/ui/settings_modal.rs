@@ -28,7 +28,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
 
     draw_modal_backdrop(ctx, "settings_modal_backdrop");
     let screen = ctx.content_rect();
-    let win_w = (screen.width() - 28.0).clamp(260.0, 580.0);
+    let win_w = (screen.width() - 28.0).clamp(260.0, 640.0);
     let win_h = (screen.height() - 40.0).clamp(240.0, 540.0);
 
     egui::Window::new("Settings — Appearance, Audio, MIDI, Recording & GPU")
