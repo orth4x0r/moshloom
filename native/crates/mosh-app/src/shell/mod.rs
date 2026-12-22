@@ -1,6 +1,7 @@
 //! The window shell: two windows and one render thread.
 
 mod persistence;
+mod presence;
 mod render_thread;
 mod scene;
 
@@ -37,6 +38,7 @@ use crate::song::is_supported_audio;
 use crate::win::WindowHandle;
 
 use persistence::{read_layouts, read_recent, write_layouts, write_recent};
+use presence::{Awake, KeepAwake, hides_cursor};
 use render_thread::{Command, RenderHandle, RenderThread, UserEvent, render_main};
 #[cfg(test)]
 use scene::Scene;
@@ -101,6 +103,9 @@ struct Shell {
     mix_rev: u64,
     /// Trailing-edge debounce timestamp for persisting `settings.txt` after UI slider/toggle changes.
     settings_dirty_at: Option<Instant>,
+    keep_awake: KeepAwake,
+    /// The stage last asked winit to hide the cursor.
+    cursor_hidden: bool,
 }
 
 impl Shell {
@@ -195,6 +200,8 @@ impl Shell {
             power_synced: false,
             mix_rev: 0,
             settings_dirty_at: None,
+            keep_awake: KeepAwake::default(),
+            cursor_hidden: false,
         }
     }
 
@@ -1007,6 +1014,40 @@ impl Shell {
         }
     }
 
+    /// Match the power request and the stage's cursor to the stage as it is now. Runs once per
+    /// tick, so every path that opens, switches or drops the stage window is covered.
+    fn sync_presence(&mut self) {
+        let exporting = self.editor_ui.recording || self.editor_ui.virtual_out;
+        self.request_awake(Awake::wanted(self.stage_window.is_some(), exporting));
+
+        let hide = self.stage_window.is_some() && hides_cursor(self.stage_applied);
+        if hide {
+            // Repeated every tick: winit keeps one hidden flag for all windows, and the control
+            // window's late "mouse left" message clears it after the stage has set it.
+            if let Some(window) = self.stage_window.as_ref() {
+                window.set_cursor_visible(false);
+            }
+        } else if self.cursor_hidden {
+            // A stage dropped under the cursor leaves that flag set, so any live window clears it.
+            let control = self.editor.as_ref().map(|editor| editor.window());
+            if let Some(window) = self.stage_window.as_ref().or(control) {
+                window.set_cursor_visible(true);
+            }
+        }
+        self.cursor_hidden = hide;
+    }
+
+    fn request_awake(&mut self, wanted: Awake) {
+        let Some(awake) = self.keep_awake.change(wanted) else {
+            return;
+        };
+        let ok = crate::win::keep_awake(awake != Awake::Released, awake == Awake::Display);
+        if !ok && !self.keep_awake.failure_logged {
+            self.keep_awake.failure_logged = true;
+            self.log("Windows refused the request to keep the display on".to_string());
+        }
+    }
+
     fn send_replace_surface(&mut self, monitor: Option<u32>) {
         let Some(window) = self.stage_window.as_ref() else {
             self.send(Command::DetachSurface);
@@ -1175,6 +1216,7 @@ impl Shell {
     }
 
     fn shutdown(&mut self) {
+        self.request_awake(Awake::Released);
         self.flush_settings_if_due(Instant::now(), true);
         self.save_layout();
         self.send(Command::Quit);
@@ -1827,6 +1869,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.output_mode = mode;
             self.sync_stage_window(event_loop);
         }
+        self.sync_presence();
         let mut next = self.next_monitor_check.unwrap_or(now + MONITOR_CHECK);
         if let Some(dirty_at) = self.settings_dirty_at {
             next = next.min(dirty_at + SETTINGS_SAVE_DEBOUNCE);
