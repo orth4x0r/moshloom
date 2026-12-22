@@ -152,6 +152,8 @@ pub enum UiAction {
     RefreshDevices,
     /// Open the MP4 recordings folder in Windows Explorer.
     OpenRecordFolder,
+    /// Open the folder with this run's log and the ones before it in Windows Explorer.
+    OpenLogFolder,
     /// Install the built `mosh-tap` VST3 plugin for Ableton Live.
     InstallTapPlugin,
     /// Recover the crash-recovery autosave project.
@@ -1195,6 +1197,10 @@ fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             if ui.button("Keyboard Shortcuts…     F1 / ?").clicked() {
                 out.push(Command::SetHelp(true));
+                ui.close();
+            }
+            if ui.button("Open log folder").clicked() {
+                state.actions.push(UiAction::OpenLogFolder);
                 ui.close();
             }
         });

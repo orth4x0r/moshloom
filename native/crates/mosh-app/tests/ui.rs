@@ -527,6 +527,25 @@ fn the_keyboard_does_what_the_overlay_says() {
 }
 
 #[test]
+fn the_help_menu_opens_the_log_folder() {
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    for label in ["Help", "Open log folder"] {
+        let out = harness.idle(&model);
+        let pos = out.find_text(label).expect(label).center();
+        harness.pointer(&model, pos, None);
+        harness.pointer(&model, pos, Some(true));
+        harness.pointer(&model, pos, Some(false));
+        harness.idle(&model);
+    }
+    assert_eq!(
+        std::mem::take(&mut harness.state.actions),
+        vec![UiAction::OpenLogFolder]
+    );
+}
+
+#[test]
 fn a_click_on_a_slot_selects_it_and_its_triangle_launches_it() {
     let mut model = demo_project();
     model.apply(Command::SelectView(View::Session)).expect("session");

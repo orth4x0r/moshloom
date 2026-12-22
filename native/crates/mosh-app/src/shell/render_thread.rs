@@ -184,8 +184,6 @@ pub enum UserEvent {
     Status(Status),
     /// The surface was lost (a monitor went away): re-place the stage window.
     SurfaceLost,
-    /// A line for the terminal (a recovered error, a missing device).
-    Note(String),
     /// A user-visible status bar notification (e.g. song loaded / queued, recording error).
     StatusNote(NoteSeverity, String),
     /// One frame of the stage preview.
@@ -1172,17 +1170,17 @@ impl RenderThread {
         }
 
         for line in self.budget.sample(cpu_ms, gpu_ms, Instant::now()) {
-            eprintln!("ilanaVisual: {line}");
+            crate::log::line(line);
         }
         if let Some(at) = self.budget_log
             && at.elapsed() >= Duration::from_secs(1)
         {
             self.budget_log = Some(Instant::now());
-            eprintln!(
-                "ilanaVisual: budget window: render thread {:.2} ms, GPU {:.2} ms per frame",
+            crate::log::line(format!(
+                "budget window: render thread {:.2} ms, GPU {:.2} ms per frame",
                 self.budget.last_cpu_ms(),
                 self.budget.last_gpu_ms()
-            );
+            ));
         }
 
         if self
@@ -1499,8 +1497,10 @@ impl RenderThread {
         }
     }
 
+    /// A line for the log (a recovered error, a missing device). Not through the window thread,
+    /// which may be the one that is stuck.
     fn note(&self, text: String) {
-        let _ = self.proxy.send_event(UserEvent::Note(text));
+        crate::log::line(text);
     }
 }
 

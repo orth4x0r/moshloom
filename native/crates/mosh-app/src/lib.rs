@@ -8,6 +8,7 @@
 //! | [`budget`] | the design's performance budgets and the once-per-exceeded-budget log |
 //! | [`editor`] | the control window: the editing model (no window), the theme, the egui views, the window itself |
 //! | [`leds`] | the APC mini's pad LEDs as a mirror of the Session grid |
+//! | [`log`] | the log file: previous runs, the size cap, the writer thread, panics |
 //! | [`monitor`] | which monitor the stage takes and where both windows go, from whatever monitors exist |
 //! | [`preview`] | the stage preview and clip thumbnails: sizes, rate, the offscreen readbacks |
 //! | [`shell`] | the winit event loop, the two windows and the render thread |
@@ -16,6 +17,7 @@ pub mod core;
 pub mod editor;
 pub mod icon;
 pub mod leds;
+pub mod log;
 pub mod monitor;
 pub mod preview;
 pub mod settings;

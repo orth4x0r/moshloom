@@ -618,6 +618,11 @@ impl Shell {
                         .unwrap_or_else(crate::settings::default_record_dir);
                     crate::win::open_folder_in_explorer(&dir);
                 }
+                UiAction::OpenLogFolder => {
+                    if let Some(dir) = crate::log::folder() {
+                        crate::win::open_folder_in_explorer(&dir);
+                    }
+                }
                 UiAction::InstallTapPlugin => match crate::settings::install_tap_plugin() {
                     Ok(dest) => {
                         self.editor_ui.tap_status = crate::settings::tap_plugin_status();
@@ -987,7 +992,7 @@ impl Shell {
             _ => return,
         };
         self.log(note.clone());
-        self.model.note_with(severity, note);
+        self.model.show_note(severity, note);
         if let Some(editor) = self.editor.as_mut() {
             editor.request_paint(Instant::now());
         }
@@ -1389,7 +1394,7 @@ impl Shell {
     }
 
     fn log(&self, text: String) {
-        eprintln!("ilanaVisual: {text}");
+        crate::log::line(text);
     }
 
     fn shutdown(&mut self) {
@@ -1836,9 +1841,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.send_replace_surface(self.stage_applied.monitor());
                 }
             }
-            UserEvent::Note(text) => self.log(text),
+            // The render thread logged this one and the shader messages below when they happened.
             UserEvent::StatusNote(severity, text) => {
-                self.model.note_with(severity, text);
+                self.model.show_note(severity, text);
                 if let Some(editor) = self.editor.as_mut() {
                     editor.request_paint(Instant::now());
                 }
@@ -1932,7 +1937,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 } else {
                     NoteSeverity::Error
                 };
-                self.model.note_with(severity, message);
+                self.model.show_note(severity, message);
                 if ok && !name.is_empty() && !self.editor_ui.custom_shaders.contains(&name) {
                     self.editor_ui.custom_shaders.push(name);
                 }

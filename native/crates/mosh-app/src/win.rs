@@ -97,6 +97,45 @@ struct SystemPowerStatus {
 unsafe extern "system" {
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     fn SetThreadExecutionState(flags: u32) -> u32;
+    fn GetLocalTime(time: *mut LocalTime);
+}
+
+/// `SYSTEMTIME` (minwinbase.h): a local wall-clock time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millisecond: u16,
+}
+
+impl std::fmt::Display for LocalTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+            self.millisecond
+        )
+    }
+}
+
+/// The wall-clock time where the show is.
+pub fn local_time() -> LocalTime {
+    let mut time = LocalTime::default();
+    // `time` is a properly sized, writable SYSTEMTIME; the call cannot fail.
+    unsafe { GetLocalTime(&mut time) };
+    time
 }
 
 /// Windows battery / AC line status for iGPU power-budget selection.
