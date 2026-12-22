@@ -87,9 +87,10 @@ slots and the lane.
   both wholly inside the monitor's work area (the taskbar is not covered): the controls take the
   left 58% from top to bottom, the stage the rest of the width with a 16:9 picture. Where the
   performer then puts the windows is remembered per monitor setup
-  (`%APPDATA%\ilanaVisual\windows.txt`) and used again while it is still on a screen. `F11` in either window takes the stage fullscreen and back; `Esc` on
-  the stage leaves fullscreen and brings the controls to the front. With a second monitor the
-  stage is fullscreen there and the controls are on the laptop. `Esc` no longer quits: closing
+  (`%APPDATA%\ilanaVisual\windows.txt`) and used again while it is still on a screen. `F11` in either window takes the stage fullscreen and back; `Esc` twice
+  on the stage closes it and brings the controls to the front. With a second monitor the
+  stage is fullscreen there and the controls are on the laptop. If that monitor is unplugged the
+  output waits for it and returns when it is reconnected. `Esc` no longer quits: closing
   the control window does.
 - **The pictures cost the stage nothing to speak of.** The preview and the clip thumbnails ride
   in frames the stage draws anyway: a blit and a copy inside the present submission, picked up
@@ -136,7 +137,8 @@ slots and the lane.
 | `Ctrl+D`, `Delete` | duplicate / remove the selected block (or empty the slot) |
 | `Ctrl+Z`, `Ctrl+Y` | undo, redo |
 | `Ctrl+S` | save |
-| `F11`, `Esc` (on the stage) | stage fullscreen on/off, back to the controls |
+| `F11`, `Esc` twice (on the stage) | stage fullscreen on/off, close it and go back to the controls |
+| `Shift+B`, `Shift+H` | blackout, hold: in the control window and on the stage |
 
 ## More pictures
 

@@ -909,9 +909,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         OutputMode::Off => "Off".to_string(),
         OutputMode::Windowed { .. } => "Window".to_string(),
         OutputMode::Fullscreen { monitor_index } => format!("Disp {}", monitor_index + 1),
+        OutputMode::Waiting { .. } => "Waiting".to_string(),
     };
     let dot_color = if state.recording {
         theme::DANGER
+    } else if matches!(mode, OutputMode::Waiting { .. }) {
+        theme::WARN
     } else if mode.is_active() {
         theme::ACCENT
     } else {
@@ -1021,6 +1024,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     }
                     OutputMode::Fullscreen { .. } => {
                         "Fullscreen zero-GUI stage active. Press Esc twice on the stage or select Off to detach."
+                    }
+                    OutputMode::Waiting { .. } => {
+                        "The stage's display was lost. The output returns to it by itself when it is reconnected; select Off to stop waiting."
                     }
                 });
         },
