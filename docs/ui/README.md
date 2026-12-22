@@ -72,8 +72,9 @@ slots and the lane.
   switches both saying "Arrangement / Session" next to each other is the mistake this avoids;
   the hover text names the mode in the project's terms.
 - **One accent colour means "live".** Playing slots, the playhead, lit lamps, the level meter,
-  the current song marker. A queued launch blinks in it until its bar line; a queued stop blinks
-  red. Clip colours are data: a hue per visualizer, the same in the browser, the grid and the
+  the current song marker. A queued launch, of a clip or of a whole scene, blinks amber until its
+  bar line, so what is on stage and what comes next are never the same colour; a queued stop
+  blinks red. Clip colours are data: a hue per visualizer, the same in the browser, the grid and the
   timeline. Text is at least 7:1 on every surface, dim text and the accent at least 4.5:1
   (tested).
 - **A slider of a clip that is on stage moves the stage at once.** The project still lands on

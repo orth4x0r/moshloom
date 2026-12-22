@@ -334,7 +334,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(inner_left + inner_w - 22.0, y),
                 Vec2::new(22.0, 22.0),
             );
-            if widgets::ghost_button(ui, close_rect, "close_monitor", "×", theme::FAINT, false)
+            if widgets::ghost_icon(ui, close_rect, "close_monitor", theme::DIM, false, widgets::close_icon)
                 .on_hover_text("Hide Stage Preview dock")
                 .clicked()
             {
@@ -1382,21 +1382,28 @@ pub fn crossfader_bar(ui: &mut egui::Ui, rect: Rect, salt: &str, value: f32) -> 
     let track_w = (track_right - track_left).max(16.0);
     let mid_x = track_left + track_w * 0.5;
     let thumb_x = track_left + track_w * v;
-    // Highlight A side (teal) or B side (amber) relative to center.
+    // The rail the thumb runs on, lit from the centre towards the side that is up: A teal, B amber.
+    let rail = |from: f32, to: f32, color: Color32| {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(from, rect.center().y - 1.5),
+                Pos2::new(to, rect.center().y + 1.5),
+            ),
+            1.5,
+            color,
+        );
+    };
+    rail(track_left, track_right, theme::SELECTED);
     if thumb_x < mid_x {
-        let fill = Rect::from_min_max(
-            Pos2::new(thumb_x, rect.top() + 2.0),
-            Pos2::new(mid_x, rect.bottom() - 2.0),
-        );
-        painter.rect_filled(fill, 2.0, theme::ACCENT_DIM);
+        rail(thumb_x, mid_x, theme::ACCENT);
     } else if thumb_x > mid_x {
-        let fill = Rect::from_min_max(
-            Pos2::new(mid_x, rect.top() + 2.0),
-            Pos2::new(thumb_x, rect.bottom() - 2.0),
-        );
-        painter.rect_filled(fill, 2.0, theme::AMBER_DIM);
+        rail(mid_x, thumb_x, theme::AMBER);
     }
-    painter.vline(mid_x, (rect.top() + 3.0)..=(rect.bottom() - 3.0), theme::line());
+    painter.vline(
+        mid_x,
+        (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+        Stroke::new(1.0, theme::FAINT),
+    );
     let thumb = Rect::from_center_size(Pos2::new(thumb_x, rect.center().y), Vec2::new(8.0, rect.height() - 4.0));
     painter.rect_filled(
         thumb,
@@ -1500,10 +1507,8 @@ fn pill_toggle(
         .on_hover_text(tip);
     let fill = if active {
         active_bg
-    } else if response.hovered() {
-        theme::HOVER
     } else {
-        theme::RAISED
+        widgets::button_fill(&response, theme::RAISED)
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
     let font = if rect.height() <= 22.0 || rect.width() < 90.0 {

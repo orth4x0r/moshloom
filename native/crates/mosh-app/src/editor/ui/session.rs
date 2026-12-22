@@ -171,6 +171,9 @@ pub struct HeaderDrawn {
     pub blend: Rect,
 }
 
+/// The text width "queued · 16b" needs, in the small face.
+const QUEUED_LABEL: f32 = 76.0;
+
 /// A layer kind's short name, for a header too narrow for the long one.
 fn kind_short(kind: LayerKind) -> &'static str {
     match kind {
@@ -536,11 +539,9 @@ pub(super) fn layer_header(
         ui.painter()
             .rect_filled(rects.remove, theme::RADIUS, theme::DANGER_DIM);
     }
-    ui.painter().text(
-        rects.remove.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        theme::strong(),
+    widgets::close_icon(
+        ui.painter(),
+        rects.remove,
         match (can_delete, hot) {
             (false, _) => theme::SELECTED,
             (true, true) => theme::DANGER,
@@ -708,25 +709,47 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     });
                     let queued =
                         (0..layers.min(8)).any(|layer| status.queued[layer] == Some(scene as u16));
-                    let lit = on || (queued && blink(ui, state.settings.reduced_motion));
+                    let selected = model.selected_scene() == Some(scene);
                     ui.painter().rect_filled(
                         button,
                         theme::RADIUS,
-                        if response.hovered() {
-                            theme::HOVER
-                        } else {
-                            theme::RAISED
-                        },
+                        widgets::button_fill(&response, theme::RAISED),
                     );
                     let launch = Rect::from_min_size(button.min, Vec2::new(LAUNCH, button.height()));
-                    if lit {
-                        ui.painter().rect_filled(launch, LAUNCH_CORNERS, theme::ACCENT);
+                    // The slots' colours: teal is playing, amber is waiting for its launch point.
+                    // A scene that is both (some of its clips play already) blinks between them.
+                    let (fill, ink) = if queued && blink(ui, state.settings.reduced_motion) {
+                        (theme::AMBER, theme::ON_ACCENT)
+                    } else if on {
+                        (theme::ACCENT, theme::ON_ACCENT)
+                    } else if queued {
+                        (theme::AMBER_DIM, theme::AMBER)
+                    } else {
+                        (
+                            egui::Color32::TRANSPARENT,
+                            if response.hovered() { theme::TEXT } else { theme::DIM },
+                        )
+                    };
+                    ui.painter().rect_filled(launch, LAUNCH_CORNERS, fill);
+                    widgets::play_icon(ui.painter(), launch, ink);
+                    if selected || queued || on {
+                        ui.painter().rect_stroke(
+                            button,
+                            theme::RADIUS,
+                            Stroke::new(
+                                1.0,
+                                // The state first: launching a scene also selects it.
+                                if queued {
+                                    theme::AMBER
+                                } else if on {
+                                    theme::ACCENT
+                                } else {
+                                    theme::DIM
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
                     }
-                    widgets::play_icon(
-                        ui.painter(),
-                        launch,
-                        if lit { theme::ON_ACCENT } else { theme::DIM },
-                    );
                     let label = Rect::from_min_max(
                         Pos2::new(launch.right() + 6.0, button.top()),
                         Pos2::new(button.right() - 6.0, button.bottom()),
@@ -737,7 +760,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         Align2::LEFT_CENTER,
                         &format!("{}   {}", scene + 1, row.name),
                         theme::body(),
-                        if model.selected_scene() == Some(scene) {
+                        if selected || queued || on {
                             theme::TEXT
                         } else {
                             theme::DIM
@@ -940,7 +963,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui,
                 bus_rect,
                 ("layer_bus", layer),
-                bus.label(),
+                if bus == CrossfaderBus::Thru { "A/B" } else { bus.label() },
                 bus != CrossfaderBus::Thru,
                 bus_color,
                 "Crossfader deck routing (click to cycle: Thru / A / B)",
@@ -1191,11 +1214,7 @@ fn slot(
     painter.rect_filled(
         rect,
         theme::RADIUS,
-        if response.hovered() {
-            theme::HOVER
-        } else {
-            theme::RAISED
-        },
+        widgets::button_fill(&response, theme::RAISED),
     );
     widgets::kind_texture(&painter, rect, kind);
 
@@ -1263,12 +1282,16 @@ fn slot(
     } else if playing {
         "playing"
     } else if queued {
-        queued_label = match (model.project().session.quantize, countdown) {
-            (LaunchQuantize::Beat, Some(_)) => "queued · 1b".to_string(),
-            (_, Some((rem_beats, _))) => {
-                format!("queued · {}b", rem_beats.ceil().max(1.0) as u32)
-            }
-            _ => "queued".to_string(),
+        let beats = match (model.project().session.quantize, countdown) {
+            (LaunchQuantize::Beat, Some(_)) => Some(1),
+            (_, Some((rem_beats, _))) => Some(rem_beats.ceil().max(1.0) as u32),
+            _ => None,
+        };
+        // Amber already says "queued": a narrow column keeps the count and drops the word.
+        queued_label = match beats {
+            Some(beats) if text.width() >= QUEUED_LABEL => format!("queued · {beats}b"),
+            Some(beats) => format!("in {beats}b"),
+            None => "queued".to_string(),
         };
         queued_label.as_str()
     } else {
@@ -1415,17 +1438,15 @@ fn mix_pill(
         .on_hover_text(tip);
     let fill = if active {
         active_bg
-    } else if response.hovered() {
-        theme::HOVER
     } else {
-        theme::RAISED
+        widgets::button_fill(&response, theme::RAISED)
     };
     ui.painter().rect_filled(rect, theme::RADIUS, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        theme::small(),
+        if label.len() > 1 { theme::tiny() } else { theme::small() },
         if active { theme::ON_ACCENT } else { theme::DIM },
     );
     response.clicked()

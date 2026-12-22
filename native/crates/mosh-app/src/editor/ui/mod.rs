@@ -1248,7 +1248,7 @@ fn quickstart_bar(ui: &mut egui::Ui, state: &mut EditorUi) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (close, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), Sense::hover());
-            if widgets::ghost_button(ui, close, "quickstart_close", "×", theme::FAINT, false)
+            if widgets::ghost_icon(ui, close, "quickstart_close", theme::DIM, false, widgets::close_icon)
                 .on_hover_text("Hide this strip (Help menu brings it back)")
                 .clicked()
             {
@@ -2271,11 +2271,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Dismiss message");
-                ui.painter().text(
-                    dismiss_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    theme::small(),
+                widgets::close_icon(
+                    ui.painter(),
+                    dismiss_rect,
                     if dismiss_resp.hovered() {
                         theme::TEXT
                     } else {
@@ -2447,6 +2445,23 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     ),
 ];
 
+/// One line of the help overlay: the keys in their own column, what they do wrapped beside them,
+/// so a long description grows its row and never the window.
+fn shortcut_row(ui: &mut egui::Ui, keys: &str, what: &str) {
+    let width = ui.available_width();
+    let key_w = 164.0_f32.min(width * 0.5);
+    let layout = |text: &str, color, wrap: f32| {
+        ui.painter().layout(text.to_string(), theme::body(), color, wrap)
+    };
+    let keys = layout(keys, theme::TEXT, key_w - 8.0);
+    let what = layout(what, theme::DIM, (width - key_w).max(40.0));
+    let height = keys.size().y.max(what.size().y) + 4.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let top = rect.top() + 2.0;
+    ui.painter().galley(egui::pos2(rect.left(), top), keys, theme::TEXT);
+    ui.painter().galley(egui::pos2(rect.left() + key_w, top), what, theme::DIM);
+}
+
 /// The `?` / `F1` overlay: searchable shortcuts modal on top of everything, closed by `Esc` or Close.
 fn help(ui: &mut egui::Ui, state: &mut EditorUi, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
@@ -2461,8 +2476,8 @@ fn help(ui: &mut egui::Ui, state: &mut EditorUi, out: &mut Vec<Command>) {
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .fixed_size(egui::vec2(
-            (screen.width() - 32.0).clamp(240.0, 720.0),
-            (screen.height() - 48.0).clamp(220.0, 460.0),
+            (screen.width() - 64.0).clamp(240.0, 860.0),
+            (screen.height() - 112.0).clamp(220.0, 560.0),
         ))
         .frame(
             egui::Frame::new()
@@ -2473,10 +2488,11 @@ fn help(ui: &mut egui::Ui, state: &mut EditorUi, out: &mut Vec<Command>) {
         )
         .show(&ctx, |ui| {
             ui.horizontal(|ui| {
+                let clear_w = if state.help_filter.is_empty() { 0.0 } else { 64.0 };
                 ui.add(
                     egui::TextEdit::singleline(&mut state.help_filter)
                         .hint_text("Search shortcuts (e.g. save, mosh, fullscreen, zoom)…")
-                        .desired_width(ui.available_width() - 72.0),
+                        .desired_width(ui.available_width() - clear_w),
                 );
                 if !state.help_filter.is_empty() && ui.button("Clear").clicked() {
                     state.help_filter.clear();
@@ -2509,24 +2525,7 @@ fn help(ui: &mut egui::Ui, state: &mut EditorUi, out: &mut Vec<Command>) {
                         );
                         ui.add_space(3.0);
                         for (keys, what) in matching {
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(162.0, 20.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(*keys)
-                                                .font(theme::body())
-                                                .color(theme::TEXT),
-                                        );
-                                    },
-                                );
-                                ui.label(
-                                    egui::RichText::new(*what)
-                                        .font(theme::body())
-                                        .color(theme::DIM),
-                                );
-                            });
+                            shortcut_row(ui, keys, what);
                         }
                         ui.add_space(10.0);
                     };

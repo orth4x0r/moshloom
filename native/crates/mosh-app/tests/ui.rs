@@ -209,6 +209,7 @@ struct FrameOut {
     repaint_after: std::time::Duration,
     texts: Vec<DrawnText>,
     circles: Vec<(Pos2, egui::Color32)>,
+    rects: Vec<(Rect, egui::Color32)>,
 }
 
 impl FrameOut {
@@ -228,6 +229,7 @@ fn collect_shapes(
     shape: &egui::epaint::Shape,
     texts: &mut Vec<DrawnText>,
     circles: &mut Vec<(Pos2, egui::Color32)>,
+    rects: &mut Vec<(Rect, egui::Color32)>,
 ) {
     match shape {
         egui::epaint::Shape::Text(text) => {
@@ -239,9 +241,12 @@ fn collect_shapes(
         egui::epaint::Shape::Circle(circle) => {
             circles.push((circle.center, circle.fill));
         }
+        egui::epaint::Shape::Rect(shape) => {
+            rects.push((shape.rect, shape.fill));
+        }
         egui::epaint::Shape::Vec(items) => {
             for item in items {
-                collect_shapes(item, texts, circles);
+                collect_shapes(item, texts, circles, rects);
             }
         }
         _ => {}
@@ -317,8 +322,9 @@ impl Harness {
             .map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
         let mut texts = Vec::new();
         let mut circles = Vec::new();
+        let mut rects = Vec::new();
         for clipped in &output.shapes {
-            collect_shapes(&clipped.shape, &mut texts, &mut circles);
+            collect_shapes(&clipped.shape, &mut texts, &mut circles, &mut rects);
         }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         FrameOut {
@@ -327,6 +333,7 @@ impl Harness {
             repaint_after,
             texts,
             circles,
+            rects,
         }
     }
 
@@ -1383,7 +1390,7 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 19] = [
+    let shots: [Shot; 24] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
@@ -1404,6 +1411,11 @@ fn screenshots() {
         ("session-800", (800.0, 600.0), View::Session, false, false, false),
         ("arrangement-800", (800.0, 600.0), View::Arrangement, true, true, false),
         ("help-1280", (1280.0, 800.0), View::Session, true, true, true),
+        ("help-800", (800.0, 600.0), View::Session, true, true, true),
+        ("settings-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-blackout", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-freeze", (1280.0, 800.0), View::Session, true, true, false),
+        ("arrangement-1280-scrolled", (1280.0, 800.0), View::Arrangement, true, true, false),
     ];
     for (name, size, view, browser, detail, help) in shots {
         let mut model = demo_project();
@@ -1462,6 +1474,16 @@ fn screenshots() {
             let clip = model.project().session.scenes[0].cells[0];
             model.apply(Command::SelectClip(clip)).expect("the tunnel clip");
             model.apply(Command::SelectScene(0)).expect("its scene");
+        }
+        harness.state.settings_open = name.starts_with("settings-");
+        harness.state.master.blackout = name.ends_with("-blackout");
+        if name.ends_with("-freeze") {
+            harness.state.master.hold = true;
+            harness.state.master.crossfader = 0.8;
+        }
+        if name.ends_with("-scrolled") {
+            harness.state.follow = false;
+            harness.state.scroll_beats = 10.0;
         }
         if name.ends_with("-big-preview") {
             harness.state.preview_expanded = true;
@@ -2797,4 +2819,91 @@ fn settings_gpu_switch_guard_and_cli_fps_power_resolution() {
             .any(|a| matches!(a, UiAction::UpdateSettings(s) if s.gpu_choice == GpuChoice::Discrete)),
         "clicking Apply GPU switch must emit UpdateSettings with Discrete GPU"
     );
+}
+
+/// Teal means playing and amber means waiting, for a scene as for the clips in its row: on a dark
+/// stage the colour is all there is to tell a launched scene from one that is still to come.
+#[test]
+fn a_queued_scene_is_amber_and_a_playing_one_is_teal() {
+    use mosh_app::editor::theme;
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("view");
+    let status = busy_status(&model, 37.5);
+    model.set_status(status);
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.settings.reduced_motion = true;
+    harness.idle(&model);
+    let out = harness.idle(&model);
+    // The launch button of a scene is the lit rectangle just left of its name.
+    let lit = |name: &str| {
+        let label = out.find_text(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let button = Pos2::new(label.left() - 20.0, label.center().y);
+        out.rects
+            .iter()
+            .filter(|(rect, fill)| {
+                rect.contains(button) && rect.width() < 40.0 && fill.a() > 0
+            })
+            .map(|(_, fill)| *fill)
+            .next_back()
+    };
+    assert_eq!(lit("2   verse"), Some(theme::ACCENT), "the playing scene");
+    assert_eq!(lit("3   build"), Some(theme::AMBER), "the queued scene");
+    assert_eq!(lit("4   drop"), None, "a scene at rest");
+}
+
+/// A long clip whose beginning is scrolled away still says its name, at the edge of the view.
+#[test]
+fn a_block_scrolled_past_its_start_keeps_its_name_in_view() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Arrangement)).expect("view");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.follow = false;
+    harness.idle(&model);
+    // "Kaleido" is also a row of the browser: the block's title is the one right of the headers.
+    let title = |out: &FrameOut, edge: f32| {
+        out.texts
+            .iter()
+            .filter(|item| item.text == "Tunnel" && item.rect.left() > edge)
+            .map(|item| item.rect)
+            .next()
+    };
+    let before = harness.idle(&model);
+    let start = title(&before, 380.0).expect("the first block's title").left();
+    harness.state.scroll_beats = 12.0;
+    harness.idle(&model);
+    let after = harness.idle(&model);
+    let kept = title(&after, 380.0).expect("the title is still in view").left();
+    assert!((kept - start).abs() < 2.0, "title at {kept}, was at {start}");
+}
+
+/// The help overlay is one window: nothing in it is wider than its title bar.
+#[test]
+fn the_help_overlay_keeps_its_rows_inside_the_window() {
+    for size in [(800.0, 600.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+        let mut model = demo_project();
+        model.apply(Command::SetHelp(true)).expect("help");
+        let mut harness = Harness::new(size);
+        for _ in 0..3 {
+            harness.idle(&model);
+        }
+        let out = harness.idle(&model);
+        let width = (size.0 - 64.0_f32).min(860.0) + 34.0;
+        let (left, right) = ((size.0 - width) * 0.5, (size.0 + width) * 0.5);
+        let mut rows = 0;
+        for (keys, what) in ui::SHORTCUTS.iter().flat_map(|(_, rows)| rows.iter()) {
+            // Short words ("B", "M") are labels elsewhere in the window too.
+            for text in [keys, what].into_iter().filter(|text| text.len() > 10) {
+                // Rows below the fold are not drawn.
+                for item in out.texts.iter().filter(|item| item.text == **text) {
+                    rows += 1;
+                    assert!(
+                        item.rect.left() >= left && item.rect.right() <= right,
+                        "{size:?}: {text:?} at {:?} leaves {left}..{right}",
+                        item.rect
+                    );
+                }
+            }
+        }
+        assert!(rows > 10, "{size:?}: only {rows} texts of the overlay were drawn");
+    }
 }

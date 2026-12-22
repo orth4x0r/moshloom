@@ -246,14 +246,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         )
     };
     let centre = timeline_left + timeline_width * 0.5;
-    if widgets::flat_button(ui, tool(4.0, 24.0), "rewind_start", "|<", false)
+    if widgets::icon_button(
+        ui,
+        tool(4.0, 24.0),
+        "rewind_start",
+        theme::RAISED,
+        theme::TEXT,
+        widgets::rewind_icon,
+    )
         .on_hover_text("Jump playhead back to Bar 1")
         .clicked()
     {
         state.scroll_beats = 0.0;
         state.actions.push(crate::editor::ui::UiAction::ScrubArrangement(0.0));
     }
-    if widgets::flat_button(ui, tool(31.0, 24.0), "zoom_out", "-", false)
+    if widgets::icon_button(
+        ui,
+        tool(31.0, 24.0),
+        "zoom_out",
+        theme::RAISED,
+        theme::TEXT,
+        widgets::minus_icon,
+    )
         .on_hover_text("Zoom out (Ctrl+wheel)")
         .clicked()
     {
@@ -261,7 +275,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.px_per_beat = next.px_per_beat;
         state.scroll_beats = next.scroll_beats;
     }
-    if widgets::flat_button(ui, tool(58.0, 24.0), "zoom_in", "+", false)
+    if widgets::icon_button(
+        ui,
+        tool(58.0, 24.0),
+        "zoom_in",
+        theme::RAISED,
+        theme::TEXT,
+        widgets::plus_icon,
+    )
         .on_hover_text("Zoom in (Ctrl+wheel)")
         .clicked()
     {
@@ -1005,6 +1026,9 @@ fn paint_block(
     let title = Rect::from_min_size(block.min, Vec2::new(block.width(), TITLE.min(block.height())));
     painter.rect_filled(title, theme::RADIUS, fade(color));
 
+    // A block that starts left of the view keeps its name and picture at the view's edge, so a
+    // long clip still says what it is while its beginning is scrolled away.
+    let view_left = painter.clip_rect().left();
     let body = Rect::from_min_max(Pos2::new(block.left(), title.bottom()), block.max).shrink(2.0);
     if body.height() > 8.0
         && block.width() > 44.0
@@ -1016,10 +1040,11 @@ fn paint_block(
             &thumb_params(clip),
         )
     {
-        let picture = Rect::from_min_size(
-            body.min,
-            Vec2::new((body.height() * 16.0 / 9.0).min(body.width()), body.height()),
-        );
+        let width = (body.height() * 16.0 / 9.0).min(body.width());
+        // Not `clamp`: when the picture fills the body, rounding may put its bounds out of order.
+        let left = (view_left + 2.0).min(body.right() - width).max(body.left());
+        let picture =
+            Rect::from_min_size(Pos2::new(left, body.top()), Vec2::new(width, body.height()));
         painter.with_clip_rect(block.intersect(painter.clip_rect())).image(
             texture,
             picture,
@@ -1031,7 +1056,11 @@ fn paint_block(
         let name = clip.map_or_else(|| format!("clip {}", span.clip), |clip| clip.name.clone());
         clipped_text(
             painter,
-            title.shrink2(Vec2::new(5.0, 0.0)),
+            Rect::from_min_max(
+                Pos2::new(title.left().max(view_left).min(title.right()), title.top()),
+                title.max,
+            )
+            .shrink2(Vec2::new(5.0, 0.0)),
             Align2::LEFT_CENTER,
             &name,
             theme::small(),
