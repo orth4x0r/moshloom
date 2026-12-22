@@ -776,8 +776,19 @@ impl EditorModel {
         self.note_with(NoteSeverity::Info, text);
     }
 
-    /// Put a line in the status strip with explicit severity.
+    /// Put a line in the status strip with explicit severity. A warning or an error is logged too.
     pub fn note_with(&mut self, severity: NoteSeverity, text: impl Into<String>) {
+        let text = text.into();
+        match severity {
+            NoteSeverity::Info => {}
+            NoteSeverity::Warn => crate::log::line(format!("warning: {text}")),
+            NoteSeverity::Error => crate::log::line(format!("error: {text}")),
+        }
+        self.show_note(severity, text);
+    }
+
+    /// [`EditorModel::note_with`] for a message that is in the log already.
+    pub fn show_note(&mut self, severity: NoteSeverity, text: impl Into<String>) {
         self.message = Some(text.into());
         self.message_severity = severity;
     }

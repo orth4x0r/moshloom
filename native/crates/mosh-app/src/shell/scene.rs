@@ -76,10 +76,10 @@ impl Scene {
         let gpu = match Gpu::new(primary) {
             Ok(gpu) => gpu,
             Err(error) => {
-                eprintln!(
-                    "ilanaVisual: {:?} GPU unavailable ({error}); falling back to {:?}",
+                crate::log::line(format!(
+                    "{:?} GPU unavailable ({error}); falling back to {:?}",
                     gpu_choice, fallback
-                );
+                ));
                 Gpu::new(fallback)?
             }
         };
@@ -263,7 +263,7 @@ impl VideoBank {
                     );
                 }
                 Err(error) => {
-                    eprintln!("ilanaVisual: overlay video {} ({path}): {error}", clip.id);
+                    crate::log::line(format!("overlay video {} ({path}): {error}", clip.id));
                     self.failed.insert(clip.id, path.clone());
                     return None;
                 }
