@@ -56,7 +56,7 @@ pub(super) fn write_layouts(layouts: &[(String, SavedLayout)]) {
     if let Some(folder) = path.parent() {
         let _ = std::fs::create_dir_all(folder);
     }
-    let _ = std::fs::write(path, format_layouts(layouts));
+    let _ = mosh_show::io::write_atomic(path, format_layouts(layouts));
 }
 
 pub(super) fn write_recent(recent: &[String]) {
@@ -66,6 +66,6 @@ pub(super) fn write_recent(recent: &[String]) {
     if let Some(folder) = path.parent() {
         let _ = std::fs::create_dir_all(folder);
     }
-    let _ = std::fs::write(path, recent.join("\n"));
+    let _ = mosh_show::io::write_atomic(path, recent.join("\n"));
 }
 

@@ -44,6 +44,156 @@ fn project_roundtrip_ron() {
     assert_eq!(p, q, "the project changed on the way through RON");
 }
 
+/// An empty folder of its own, so a test can list everything a save left behind.
+fn fresh_dir(name: &str) -> std::path::PathBuf {
+    let dir = tmp(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn save_replaces_the_file_and_never_rewrites_it_in_place() {
+    use std::io::Read;
+
+    let dir = fresh_dir("save-replaces");
+    let path = dir.join("show.ron");
+    let old = full_project();
+    mosh_show::io::save(&old, &path).expect("first save");
+    let old_text = std::fs::read_to_string(&path).unwrap();
+
+    // A handle on the old file still reads all of it after the save: its bytes were not touched.
+    let mut held = std::fs::File::open(&path).unwrap();
+    let mut new = full_project();
+    new.presets.clear();
+    mosh_show::io::save(&new, &path).expect("second save");
+    let mut held_text = String::new();
+    held.read_to_string(&mut held_text).unwrap();
+
+    assert!(held_text == old_text, "the save wrote over the old file in place");
+    assert_eq!(mosh_show::io::load(&path).expect("load"), new);
+    assert_eq!(names_in(&dir), ["show.ron"]);
+}
+
+/// Another program holds the file open without allowing it to be replaced, so the save gets as far
+/// as the rename and fails there.
+#[cfg(windows)]
+#[test]
+fn failed_save_keeps_the_old_file_and_leaves_no_temporary() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+
+    let dir = fresh_dir("save-fails");
+    let path = dir.join("show.ron");
+    let old = full_project();
+    mosh_show::io::save(&old, &path).expect("first save");
+
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(&path)
+        .unwrap();
+    let mut new = full_project();
+    new.presets.clear();
+    match mosh_show::io::save(&new, &path) {
+        Err(mosh_show::ShowError::Io(_)) => {}
+        other => panic!("expected an io error, got {other:?}"),
+    }
+    drop(held);
+
+    assert_eq!(mosh_show::io::load(&path).expect("the old show still loads"), old);
+    assert_eq!(names_in(&dir), ["show.ron"]);
+}
+
+#[test]
+fn read_only_file_is_refused_and_kept() {
+    let dir = tmp("save-read-only");
+    let path = dir.join("show.ron");
+    let set_read_only = |on: bool| {
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    };
+    if path.exists() {
+        set_read_only(false);
+    }
+    fresh_dir("save-read-only");
+    std::fs::write(&path, "old").unwrap();
+    set_read_only(true);
+
+    let error = mosh_show::io::write_atomic(&path, "new").expect_err("the file is read-only");
+    let text = std::fs::read_to_string(&path).unwrap();
+    set_read_only(false);
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(text, "old");
+    assert_eq!(names_in(&dir), ["show.ron"]);
+}
+
+#[test]
+fn a_folder_in_the_way_is_an_error_and_leaves_no_temporary() {
+    let dir = fresh_dir("save-onto-folder");
+    let path = dir.join("show.ron");
+    std::fs::create_dir(&path).unwrap();
+    mosh_show::io::write_atomic(&path, "new").expect_err("a folder cannot be replaced");
+    assert!(path.is_dir());
+    assert_eq!(names_in(&dir), ["show.ron"]);
+}
+
+#[test]
+fn simultaneous_saves_do_not_share_a_temporary() {
+    let dir = fresh_dir("save-together");
+    std::thread::scope(|scope| {
+        for index in 0..8 {
+            let path = dir.join(format!("{index}.txt"));
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    mosh_show::io::write_atomic(&path, index.to_string()).expect("save");
+                }
+            });
+        }
+    });
+    assert_eq!(names_in(&dir).len(), 8);
+    for index in 0..8 {
+        let text = std::fs::read_to_string(dir.join(format!("{index}.txt"))).unwrap();
+        assert_eq!(text, index.to_string());
+    }
+}
+
+/// Making a symlink on Windows needs Developer Mode or an administrator, so without the right this
+/// says it skipped.
+#[test]
+fn saving_through_a_symlink_keeps_the_link() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let dir = fresh_dir("save-symlink");
+    std::fs::create_dir(dir.join("real")).unwrap();
+    let target = dir.join("real").join("show.ron");
+    let link = dir.join("link.ron");
+    if let Err(error) = symlink(std::path::Path::new("real").join("show.ron"), &link) {
+        eprintln!("skipped: cannot create a symlink here ({error})");
+        return;
+    }
+    // Once with nothing at the far end yet, once over the file the first save made.
+    for text in ["first", "second"] {
+        mosh_show::io::write_atomic(&link, text).expect("save");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+    }
+    assert_eq!(names_in(&dir.join("real")), ["show.ron"]);
+}
+
 #[test]
 fn wrong_schema_is_rejected() {
     let mut p = full_project();

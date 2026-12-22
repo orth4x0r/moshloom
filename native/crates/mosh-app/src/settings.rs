@@ -483,7 +483,7 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, self.format_text());
+        let _ = mosh_show::io::write_atomic(path, self.format_text());
     }
 }
 
