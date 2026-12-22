@@ -3,6 +3,7 @@
 mod persistence;
 mod render_thread;
 mod scene;
+mod stage_keys;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -13,7 +14,6 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
 use winit::monitor::MonitorHandle;
 use winit::platform::windows::MonitorHandleExtWindows;
 use winit::raw_window_handle::HasWindowHandle;
@@ -40,6 +40,7 @@ use persistence::{read_layouts, read_recent, write_layouts, write_recent};
 use render_thread::{Command, RenderHandle, RenderThread, UserEvent, render_main};
 #[cfg(test)]
 use scene::Scene;
+use stage_keys::{StageKeyAction, StageKeys};
 
 const MONITOR_CHECK: Duration = Duration::from_secs(2);
 const POWER_CHECK: Duration = Duration::from_secs(10);
@@ -63,6 +64,8 @@ struct Shell {
     pending_output_mode: Option<OutputMode>,
     /// Last applied OS stage placement, so unchanged monitor polls do nothing.
     stage_applied: StageWindow,
+    /// Modifiers and the pending `Esc` of the stage window.
+    stage_keys: StageKeys,
     /// Last selected clip forwarded to the render thread (for MonitorSource::SelectedClip).
     last_selected: Option<ClipId>,
     render: Option<RenderHandle>,
@@ -168,6 +171,7 @@ impl Shell {
             output_mode: OutputMode::Off,
             pending_output_mode: None,
             stage_applied: StageWindow::Hidden,
+            stage_keys: StageKeys::default(),
             last_selected: None,
             render: None,
             fps,
@@ -894,10 +898,46 @@ impl Shell {
         self.pending_output_mode = None;
         self.stage_window = None;
         self.stage_applied = StageWindow::Hidden;
+        self.stage_keys.reset();
         self.send(Command::DetachSurface);
         self.log("stage output off (internal monitor only)".to_string());
         if let Some(editor) = self.editor.as_mut() {
             editor.bring_to_front();
+            editor.request_paint(Instant::now());
+        }
+    }
+
+    /// Carry out a key pressed on the stage. Notes go to the control window, never the picture.
+    fn run_stage_key(&mut self, action: StageKeyAction) {
+        match action {
+            StageKeyAction::None => return,
+            StageKeyAction::ToggleFullscreen => {
+                self.pending_output_mode = Some(self.next_toggled_output_mode());
+                return;
+            }
+            StageKeyAction::ToggleBlackout | StageKeyAction::ToggleHold => {
+                let master = &mut self.editor_ui.master;
+                if action == StageKeyAction::ToggleBlackout {
+                    master.blackout = !master.blackout;
+                } else {
+                    master.hold = !master.hold;
+                }
+                // The same revision check as `UiAction::SetMasterMix`: a newer MIDI change wins.
+                self.send(Command::SetMasterMix {
+                    base_rev: self.mix_rev,
+                    mix: self.editor_ui.master,
+                });
+            }
+            StageKeyAction::ConfirmDetach => self.model.note_with(
+                NoteSeverity::Warn,
+                "Esc on the stage: press it twice within 1.5 s to close the output",
+            ),
+            StageKeyAction::Detach => {
+                self.model.note("stage output closed");
+                self.detach_stage_to_off();
+            }
+        }
+        if let Some(editor) = self.editor.as_mut() {
             editor.request_paint(Instant::now());
         }
     }
@@ -916,6 +956,7 @@ impl Shell {
             StageWindow::Hidden => {
                 self.stage_window = None;
                 self.stage_applied = StageWindow::Hidden;
+                self.stage_keys.reset();
                 self.send(Command::DetachSurface);
                 self.log("stage output off (internal monitor only)".to_string());
                 if let Some(editor) = self.editor.as_ref() {
@@ -937,7 +978,7 @@ impl Shell {
                     self.send_replace_surface(Some(monitor));
                 } else {
                     let mut attributes = Window::default_attributes()
-                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_title("ilanaVisual - stage (Esc twice to detach)")
                         .with_visible(true)
                         .with_decorations(false)
                         .with_fullscreen(Some(Fullscreen::Borderless(Some(handle))));
@@ -974,7 +1015,7 @@ impl Shell {
                     self.send_replace_surface(Some(monitor));
                 } else {
                     let mut attributes = Window::default_attributes()
-                        .with_title("ilanaVisual - stage (Esc to detach)")
+                        .with_title("ilanaVisual - stage (Esc twice to detach)")
                         .with_visible(true)
                         .with_decorations(true);
                     if let Some(icon) = crate::icon::window_icon() {
@@ -1373,10 +1414,10 @@ fn stage_label(stage: StageWindow, monitors: &[MonitorInfo]) -> String {
     };
     match stage {
         StageWindow::Fullscreen { monitor } => {
-            format!("stage on {} (fullscreen; Esc detaches output)", name_of(monitor))
+            format!("stage on {} (fullscreen; Esc twice detaches output)", name_of(monitor))
         }
         StageWindow::Windowed { monitor, area } => format!(
-            "stage on {} (window {}x{}; F11 fullscreen, Esc detaches)",
+            "stage on {} (window {}x{}; F11 fullscreen, Esc twice detaches)",
             name_of(monitor),
             area.width,
             area.height
@@ -1481,18 +1522,24 @@ impl ApplicationHandler<UserEvent> for Shell {
                 event:
                     KeyEvent {
                         logical_key,
+                        physical_key,
                         state: ElementState::Pressed,
-                        repeat: false,
+                        repeat,
                         ..
                     },
+                // winit invents presses for keys already held when the stage gets the focus.
+                is_synthetic: false,
                 ..
-            } if is_stage => match logical_key {
-                Key::Named(NamedKey::Escape) => self.detach_stage_to_off(),
-                Key::Named(NamedKey::F11) => {
-                    self.pending_output_mode = Some(self.next_toggled_output_mode());
-                }
-                _ => {}
-            },
+            } if is_stage => {
+                let action =
+                    self.stage_keys
+                        .press(&logical_key, physical_key, repeat, Instant::now());
+                self.run_stage_key(action);
+            }
+            WindowEvent::ModifiersChanged(modifiers) if is_stage => {
+                self.stage_keys.set_modifiers(modifiers.state());
+            }
+            WindowEvent::Focused(false) if is_stage => self.stage_keys.reset(),
             WindowEvent::Moved(_) => {
                 if is_stage || is_control {
                     self.layout_dirty = true;

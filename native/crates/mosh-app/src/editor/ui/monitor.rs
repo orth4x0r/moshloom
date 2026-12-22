@@ -1103,7 +1103,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 OutputMode::Windowed { width, height } => (
                     theme::ACCENT,
                     "Windowed Stage".to_string(),
-                    format!("{width}x{height}  (Esc to detach)"),
+                    format!("{width}x{height}  (Esc twice to detach)"),
                 ),
                 OutputMode::Fullscreen { monitor_index } => {
                     let info = state

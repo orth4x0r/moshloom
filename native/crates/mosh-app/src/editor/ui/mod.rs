@@ -2431,11 +2431,11 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     (
         "Output & Master",
         &[
-            ("Shift+B", "instant master blackout"),
-            ("Shift+H", "freeze / hold current visual frame"),
+            ("Shift+B", "instant master blackout (also on the stage)"),
+            ("Shift+H", "freeze / hold current visual frame (also on the stage)"),
             ("Datamosh FX toggle", "disable Datamosh globally (Monitor dock or Edit menu)"),
             ("F11 / Alt+Enter", "toggle fullscreen stage output"),
-            ("Esc (on stage)", "detach stage back to Internal Monitor Only"),
+            ("Esc twice (on stage)", "detach stage back to Internal Monitor Only"),
             ("close this window", "quit ilanaVisual"),
         ],
     ),
