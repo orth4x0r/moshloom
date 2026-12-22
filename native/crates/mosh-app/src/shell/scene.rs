@@ -272,7 +272,7 @@ impl VideoBank {
         if let Some(entry) = self.sources.get(&clip.id)
             && let Some(error) = entry.player.take_error()
         {
-            eprintln!("ilanaVisual: overlay video {} ({path}): {error}", clip.id);
+            crate::log::line(format!("overlay video {} ({path}): {error}", clip.id));
             if entry.player.failed() {
                 self.sources.remove(&clip.id);
                 self.failed.insert(clip.id, path.clone());
