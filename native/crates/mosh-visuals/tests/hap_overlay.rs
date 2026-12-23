@@ -159,8 +159,19 @@ fn bc4_zones(width: u32, height: u32, zones: &[(std::ops::Range<u32>, u8)]) -> V
     payload
 }
 
-/// What the HAP Q shader should produce for a solid YCoCg block: FFmpeg's `ycocg2rgba(scaled)`
-/// applied to the values a BC1 block actually decodes to.
+/// The light of one sRGB byte, as a byte: what a layer holds for a picture's `value`.
+fn light(value: u8) -> u8 {
+    let encoded = f32::from(value) / 255.0;
+    let light = if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    };
+    (light * 255.0).round() as u8
+}
+
+/// What a layer should hold for a solid YCoCg block: FFmpeg's `ycocg2rgba(scaled)` applied to the
+/// values a BC1 block actually decodes to, as light.
 fn ycocg_expected(rgba: [u8; 4]) -> [u8; 3] {
     let red = f32::from(expand5(rgba[0]));
     let green = f32::from(expand6(rgba[1]));
@@ -169,7 +180,7 @@ fn ycocg_expected(rgba: [u8; 4]) -> [u8; 3] {
     let luma = f32::from(rgba[3]);
     let co = (red - 128.0) / scale;
     let cg = (green - 128.0) / scale;
-    let clamp = |value: f32| value.clamp(0.0, 255.0).round() as u8;
+    let clamp = |value: f32| light(value.clamp(0.0, 255.0).round() as u8);
     [
         clamp(luma + co - cg),
         clamp(luma + cg),
@@ -637,7 +648,7 @@ fn hap_1080p_memory_and_cpu_per_frame() {
     let pixels = gpu.read_back(&dst);
     assert_pixel(
         pixel_at(&pixels, width, 16, 16),
-        [expand5(200), expand6(120), expand5(40), 255],
+        [light(expand5(200)), light(expand6(120)), light(expand5(40)), 255],
         4,
         "1080p HAP1 frame",
     );

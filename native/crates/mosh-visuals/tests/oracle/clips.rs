@@ -143,29 +143,45 @@ pub fn still(clip: Clip) -> Frame {
 
 /// One frame rounded to 8 bits per channel: exactly the picture [`bgra`] carries to the GPU.
 ///
-/// The clip-change cases run through the overlay path, whose upload is `B8G8R8A8_UNORM`. The
-/// reference has to be fed what the GPU is actually given, or a comparison would also be measuring
-/// the quantisation.
+/// The clip-change cases run through the overlay path, which takes 8-bit sRGB and draws its light.
+/// The reference has to be fed what the GPU is actually given, or a comparison would also be
+/// measuring the quantisation.
 pub fn quantized(clip: Clip, t: i32) -> Frame {
     Frame::from_fn(WIDTH, HEIGHT, |x, y| {
         let color = pixel(clip, x, y, t);
-        [to_float(color[0]), to_float(color[1]), to_float(color[2])]
+        color.map(|channel| srgb_to_light(to_float(light_to_srgb(channel))))
     })
 }
 
-/// One frame as the overlay path's upload: `B8G8R8A8_UNORM`, rows tightly packed, top row first.
+/// One frame as the overlay path's upload: sRGB bytes in BGRA order, rows tightly packed, top row first.
 pub fn bgra(clip: Clip, t: i32) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(WIDTH * HEIGHT * 4);
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let color = pixel(clip, x, y, t);
             for channel in [2, 1, 0] {
-                bytes.push(to_byte(color[channel]));
+                bytes.push(to_byte(light_to_srgb(color[channel])));
             }
             bytes.push(255);
         }
     }
     bytes
+}
+
+fn light_to_srgb(light: f32) -> f32 {
+    if light <= 0.003_130_8 {
+        light * 12.92
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_light(encoded: f32) -> f32 {
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// One pixel of one clip, at pixel `(x, y)` on frame `t`, in 0..1 RGB. The fragment shader's
@@ -293,16 +309,17 @@ mod tests {
                         x,
                         y,
                         [
-                            f32::from(bytes[at + 2]) / 255.0,
-                            f32::from(bytes[at + 1]) / 255.0,
-                            f32::from(bytes[at]) / 255.0,
+                            srgb_to_light(f32::from(bytes[at + 2]) / 255.0),
+                            srgb_to_light(f32::from(bytes[at + 1]) / 255.0),
+                            srgb_to_light(f32::from(bytes[at]) / 255.0),
                         ],
                     );
                 }
             }
             assert_eq!(restored, quantized(clip, 3), "BGRA round trip");
-            // And the quantisation is small: the clips are 8-bit-ish already.
-            assert!(super::super::max_abs_diff(&restored, &frame(clip, 3)) <= 0.5 / 255.0 + 1e-6);
+            // And the quantisation is small: half a step of the byte, and near white one step of
+            // sRGB is 2.3 steps of light.
+            assert!(super::super::max_abs_diff(&restored, &frame(clip, 3)) <= 1.2 / 255.0);
         }
     }
 

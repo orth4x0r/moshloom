@@ -44,9 +44,7 @@ impl TestCard {
         let (width, height) = (size.0.max(1), size.1.max(1));
         let mut overlay = OverlayLayer::new(gpu)?;
         let target = LayerTarget::new_single(gpu, width, height);
-        let mut bgra = picture(width, height);
-        to_linear(&mut bgra);
-        overlay.set_frame(gpu, 0, width, height, &bgra)?;
+        overlay.set_frame(gpu, 0, width, height, &picture(width, height))?;
         overlay.draw(recorder, 0, &target)?;
         Ok(TestCard {
             overlay,
@@ -62,25 +60,6 @@ impl TestCard {
 
     pub(super) fn target(&self) -> &LayerTarget {
         &self.target
-    }
-}
-
-/// The compositor takes light and the output encodes it as sRGB, but an overlay's bytes are used as
-/// they are: undo the encoding first, so the card comes out in the colours it was drawn with.
-fn to_linear(bgra: &mut [u8]) {
-    let table: [u8; 256] = std::array::from_fn(|value| {
-        let encoded = value as f32 / 255.0;
-        let light = if encoded <= 0.04045 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / 1.055).powf(2.4)
-        };
-        (light * 255.0).round() as u8
-    });
-    for [b, g, r, _] in bgra.as_chunks_mut().0 {
-        for channel in [b, g, r] {
-            *channel = table[usize::from(*channel)];
-        }
     }
 }
 

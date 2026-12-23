@@ -183,6 +183,17 @@ fn stage_pixel(pixels: &[u8], width: u32, height: u32, x: u32, y: u32) -> [u8; 4
     pixel_at(pixels, width, x, height - 1 - y)
 }
 
+/// The light of one sRGB byte, as a byte: what a layer holds for a picture's `value`.
+fn light(value: u8) -> u8 {
+    let encoded = f32::from(value) / 255.0;
+    let light = if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    };
+    (light * 255.0).round() as u8
+}
+
 fn assert_pixel(pixel: [u8; 4], expected: [u8; 4], tolerance: i32, what: &str) {
     for channel in 0..4 {
         let difference = i32::from(pixel[channel]) - i32::from(expected[channel]);
@@ -494,7 +505,13 @@ fn exposure_contrast_tint_and_posterize_grade_the_picture() {
     )
     .expect("dark");
     let dark = pixel_at(&gpu.read_back(&dst), 16, 8, 4);
-    assert_pixel(dark, [32, 32, 32, 255], 2, "exposure -2 stops on mid grey");
+    let quarter = light(32);
+    assert_pixel(
+        dark,
+        [quarter, quarter, quarter, 255],
+        2,
+        "exposure -2 stops on mid grey",
+    );
 
     // Contrast 2x around mid grey leaves 128 where it is, and flat 0 makes everything that grey.
     let edge = solid(160, 90, [200, 200, 200]);
@@ -524,7 +541,7 @@ fn exposure_contrast_tint_and_posterize_grade_the_picture() {
     .expect("flat contrast");
     assert_pixel(
         pixel_at(&gpu.read_back(&dst), 16, 8, 4),
-        [128, 128, 128, 255],
+        [light(128), light(128), light(128), 255],
         2,
         "contrast 0 is flat mid grey",
     );
@@ -542,7 +559,7 @@ fn exposure_contrast_tint_and_posterize_grade_the_picture() {
     let tinted = pixel_at(&gpu.read_back(&dst), 16, 8, 4);
     assert_pixel(
         tinted,
-        [192, 64, 192, 255],
+        [light(192), light(64), light(192), 255],
         2,
         "tint +1 on mid grey is magenta",
     );
@@ -578,7 +595,7 @@ fn exposure_contrast_tint_and_posterize_grade_the_picture() {
     );
     assert_pixel(
         pixel_at(&posterized, 16, 8, 4),
-        [128, 128, 128, 255],
+        [light(128), light(128), light(128), 255],
         2,
         "posterized mid band",
     );

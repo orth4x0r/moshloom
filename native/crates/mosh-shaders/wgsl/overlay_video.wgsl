@@ -18,6 +18,13 @@ struct Cover {
 @group(0) @binding(1) var video: texture_2d<f32>;
 @group(0) @binding(2) var video_sampler: sampler;
 
+/// A picture file's sRGB values as light, which is what a layer holds: the output encodes it again.
+/// Last, so every control above works on the values people see.
+fn to_light(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3<f32>(0.0));
+    return select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var p = uv - vec2<f32>(0.5, 0.5);
@@ -68,5 +75,5 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     }
 
     // Premultiplied output for compositor's BlendMode::Normal.
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(to_light(rgb) * alpha, alpha);
 }

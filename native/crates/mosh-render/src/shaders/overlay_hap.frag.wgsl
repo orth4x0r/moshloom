@@ -53,6 +53,13 @@ fn ycocg_to_rgb(color: vec4<f32>) -> vec3<f32> {
     return vec3<f32>(luma + co - cg, luma + cg, luma - co - cg);
 }
 
+/// A picture file's sRGB values as light, which is what a layer holds: the output encodes it again.
+/// Last, so every control above works on the values people see.
+fn to_light(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3<f32>(0.0));
+    return select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var p = uv - vec2<f32>(0.5, 0.5);
@@ -116,5 +123,5 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     rgb = rgb * max(cover.extra.y, 0.0);
 
     // Premultiplied: the layer's blend is "over" with premultiplied source.
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(to_light(rgb) * alpha, alpha);
 }

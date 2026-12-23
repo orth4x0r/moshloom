@@ -30,6 +30,13 @@ struct Camera {
 @group(0) @binding(1) var frame_tex: texture_2d<f32>;
 @group(0) @binding(2) var frame_sampler: sampler;
 
+/// A picture file's sRGB values as light, which is what a layer holds: the output encodes it again.
+/// Last, so every control above works on the values people see.
+fn to_light(c: vec3<f32>) -> vec3<f32> {
+    let v = max(c, vec3<f32>(0.0));
+    return select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let source_uv = vec2<f32>(
@@ -49,5 +56,5 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         c = floor(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * top + 0.5) / top;
     }
     // The camera picture is opaque; layer opacity and blending are the compositor's job.
-    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(to_light(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }

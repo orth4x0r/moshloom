@@ -29,7 +29,6 @@ called 1.0 is under "Not verified yet".
 
 - With Windows in light mode, text fields, lists and tooltips were drawn white in the dark window.
   They are now dark whatever Windows is set to.
-
 - Stopping a layer, or Stop all, left its last picture on the stage, also under or over the other
   layers. A stopped layer now leaves the stage, and with everything stopped the stage is black.
   While Freeze is on, the frozen picture stays.
@@ -37,6 +36,10 @@ called 1.0 is under "Not verified yet".
   and stayed that way in silence, with every control at 0%. New ones are left as they are until a
   control, the Pulse or an audio modulation is turned up, and Auto-DJ no longer moves them. **A
   clip already saved keeps its Pulse: set it to 0% under Ranges, or add the file again.**
+- Videos, photos and the camera came out paler than the file: on a test photo, by 44 of 255 on
+  average, now 0.6. **In shows already saved these clips look darker than before**; if you had
+  made up for it with Bright, opacity or an effect, set that back. Luma Key, Contrast and
+  Posterize act at the same values as before.
 
 ### Checked without the real hardware
 
