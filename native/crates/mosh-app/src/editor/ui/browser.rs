@@ -1,11 +1,14 @@
-//! The browser on the left: everything a show is built from, and the show's file.
+//! The library on the left: everything a show is built from, and the show's file.
+//!
+//! A rail of icons ([`draw_rail`]) is always there; the one that is lit has its drawer open beside
+//! it, and pressing it again closes the drawer (`B` does the same), which gives the grid its room.
 //!
 //! * **Visualizers**, grouped as `mosh_visuals::catalog` groups them (the web scenes, the layer
 //!   visualizers, the style packs), so a scene another worker adds appears here with no change.
 //!   Each group is a heading with its count that folds on a click: with eight groups and some
 //!   forty scenes the list is three screens long, and a pack that is not in tonight's show can
 //!   be put away. A filter opens every group that has a match.
-//!   Drag one onto a session slot or an arrangement lane to make a clip; double-click to use it
+//!   Every visual is a tile with its own picture. Drag one onto a session slot or an arrangement lane to make a clip; double-click to use it
 //!   for the selected clip.
 //! * **Songs**: built-in Song Player, Up-Next queue, and Ableton `.asd` warp-grid sync.
 //! * **Presets**: saved looks. Drag one to make a clip of it; double-click to put it on the
@@ -26,37 +29,118 @@ use crate::editor::ui::{
 
 pub const WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
+/// One icon of the rail, with its word.
+const RAIL_ITEM: f32 = 50.0;
+/// The gap between two tiles.
+const TILE_GAP: f32 = 6.0;
+/// A tile is never narrower than this: a wider drawer gets more of them in a row.
+const TILE_MIN: f32 = 90.0;
 /// Thumbnail slots of browser rows live far above any clip id.
 const SLOT_BASE: u64 = 1 << 40;
 
+/// The rail's entries: the tab, its word, its icon, what it holds.
+type RailEntry = (BrowserTab, &'static str, fn(&egui::Painter, Rect, egui::Color32), &'static str);
+
+const RAIL: [RailEntry; 5] = [
+    (
+        BrowserTab::Visuals,
+        "Visuals",
+        widgets::visuals_icon,
+        "Visuals and shader packs: drag one to a slot or a lane",
+    ),
+    (
+        BrowserTab::Fx,
+        "FX",
+        widgets::effects_icon,
+        "Effects: click to add to the selected clip, or drag to a slot",
+    ),
+    (
+        BrowserTab::Songs,
+        "Songs",
+        widgets::songs_icon,
+        "Song player, Up-Next queue, and Ableton .asd warp grids",
+    ),
+    (
+        BrowserTab::Presets,
+        "Presets",
+        widgets::presets_icon,
+        "Looks you saved from a clip",
+    ),
+    (
+        BrowserTab::Show,
+        "Show",
+        widgets::show_icon,
+        "The show's file, recent shows, and panel layout",
+    ),
+];
+
+/// The rail down the window's left edge: the library's drawers, and Setup at the bottom.
+pub fn draw_rail(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    let rect = ui.max_rect();
+    let open = model.panels().browser && !state.perform_mode;
+    let item = |ui: &mut egui::Ui,
+                top: f32,
+                label: &str,
+                paint: fn(&egui::Painter, Rect, egui::Color32),
+                on: bool,
+                tip: String| {
+        let area = Rect::from_min_size(
+            Pos2::new(rect.left() + 3.0, top),
+            Vec2::new(rect.width() - 6.0, RAIL_ITEM - 4.0),
+        );
+        let response = ui
+            .interact(area, ui.scope_id().with(("rail", label)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let painter = ui.painter();
+        let fill = if on {
+            theme::SELECTED
+        } else {
+            widgets::button_fill(&response, egui::Color32::TRANSPARENT)
+        };
+        painter.rect_filled(area, 6.0, fill);
+        let ink = if on || response.hovered() { theme::TEXT } else { theme::FAINT };
+        paint(
+            painter,
+            Rect::from_min_size(area.min, Vec2::new(area.width(), 28.0)),
+            ink,
+        );
+        painter.text(
+            Pos2::new(area.center().x, area.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(10.5),
+            ink,
+        );
+        response.clicked()
+    };
+    for (index, (tab, label, icon, tip)) in RAIL.into_iter().enumerate() {
+        let on = open && state.browser_tab == tab;
+        let top = rect.top() + 6.0 + RAIL_ITEM * index as f32;
+        let tip = if on { format!("{tip}\nClick to close (B)") } else { tip.to_string() };
+        if item(ui, top, label, icon, on, tip) {
+            state.browser_tab = tab;
+            state.perform_mode = false;
+            if on || !model.panels().browser {
+                out.push(Command::SetBrowser(!on));
+            }
+        }
+    }
+    let bottom = (rect.bottom() - RAIL_ITEM - 2.0).max(rect.top() + 6.0 + RAIL_ITEM * 5.0);
+    let tip = "Audio, MIDI, recording, GPU and Ableton Tap (Ctrl+,)".to_string();
+    if item(ui, bottom, "Setup", widgets::setup_icon, state.settings_open, tip) {
+        state.settings_open = true;
+        state.actions.push(UiAction::RefreshDevices);
+    }
+}
+
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    let tabs = [
-        BrowserTab::Visuals,
-        BrowserTab::Fx,
-        BrowserTab::Songs,
-        BrowserTab::Presets,
-        BrowserTab::Show,
-    ];
-    let (tab_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    if let Some(index) = widgets::segmented(
-        ui,
-        tab_rect,
-        "browser_tabs",
-        &["Visual", "FX", "Songs", "Preset", "Show"],
-        tabs.iter().position(|t| *t == state.browser_tab),
-        &[
-            "Visualizers and shader packs (drag to slot or lane)",
-            "Post-processing FX devices (click to add or drag to slot)",
-            "Built-in Song Player, Up-Next Queue, and Ableton .asd warp-grid sync",
-            "Saved clip look presets",
-            "Project file, recent shows, and panel layout",
-        ],
-    ) {
-        state.browser_tab = tabs[index];
-    }
-
     let tab_idx = match state.browser_tab {
         BrowserTab::Visuals => 0,
         BrowserTab::Fx => 1,
@@ -67,9 +151,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     if !matches!(state.browser_tab, BrowserTab::Songs | BrowserTab::Show) {
         let hint_text = match state.browser_tab {
-            BrowserTab::Visuals => "filter visualizers & packs",
-            BrowserTab::Fx => "filter FX devices",
-            BrowserTab::Presets => "filter presets",
+            BrowserTab::Visuals => "search visuals",
+            BrowserTab::Fx => "search effects",
+            BrowserTab::Presets => "search presets",
             BrowserTab::Songs | BrowserTab::Show => "",
         };
         let active_filter = if state.browser_tab == BrowserTab::Visuals {
@@ -247,13 +331,14 @@ fn draw_visuals(
                 }
             }
             if !folded {
+                let mut tiles = Tiles::new(ui);
                 for name in &matching_custom {
                     let vis_id = format!("custom:{name}");
                     let used = model
                         .selected_clip()
                         .is_some_and(|clip| clip.visualizer == vis_id);
                     let (response, plus_clicked) =
-                        row_with_add(ui, &vis_id, name, Some("WGSL"), None, used);
+                        tiles.tile(ui, &vis_id, name, None, used);
                     if response.drag_started() {
                         response.dnd_set_drag_payload(DragPayload::Source(
                             ClipSource::Visualizer(vis_id.clone()),
@@ -281,6 +366,7 @@ fn draw_visuals(
     }
 
     let mut group = "";
+    let mut tiles = Tiles::new(ui);
     for (index, entry) in catalog().iter().enumerate() {
         if !matches(entry.name) && !matches(entry.group) {
             continue;
@@ -288,6 +374,7 @@ fn draw_visuals(
         matched += 1;
         if entry.group != group {
             group = entry.group;
+            tiles = Tiles::new(ui);
             let count = catalog()
                 .iter()
                 .filter(|other| other.group == group)
@@ -315,7 +402,7 @@ fn draw_visuals(
         let used = model
             .selected_clip()
             .is_some_and(|clip| clip.visualizer == entry.id);
-        let (response, plus_clicked) = row_with_add(ui, entry.id, entry.name, None, texture, used);
+        let (response, plus_clicked) = tiles.tile(ui, entry.id, entry.name, texture, used);
         if response.drag_started() {
             response.dnd_set_drag_payload(DragPayload::Source(
                 ClipSource::Visualizer(entry.id.to_string()),
@@ -1099,77 +1186,112 @@ fn group_heading(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> boo
         .clicked()
 }
 
-/// Draggable visualizer row with a 1-click `+` button on the right so users don't have to guess
-/// drag-and-drop or double-click to assign a visual to the selected clip.
-fn row_with_add(
-    ui: &mut egui::Ui,
-    visualizer: &str,
-    name: &str,
-    detail: Option<&str>,
-    texture: Option<egui::TextureId>,
-    marked: bool,
-) -> (egui::Response, bool) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click_and_drag());
-    let add_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 22.0, rect.top() + 2.0),
-        Vec2::new(20.0, ROW - 4.0),
-    );
-    let add_resp = ui
-        .interact(add_rect, ui.scope_id().with(("vis_add", visualizer)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Add clip to next empty slot in Live Deck");
-    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
-    let painter = ui.painter();
-    if response.hovered() || response.dragged() || add_resp.hovered() {
-        painter.rect_filled(rect, theme::RADIUS, theme::HOVER);
-    } else if marked {
-        painter.rect_filled(rect, theme::RADIUS, theme::RAISED);
+/// Lays tiles out in rows as wide as the drawer.
+struct Tiles {
+    columns: usize,
+    size: Vec2,
+    /// The row being filled, and how many tiles are in it.
+    row: Rect,
+    filled: usize,
+}
+
+impl Tiles {
+    fn new(ui: &egui::Ui) -> Tiles {
+        let width = ui.available_width();
+        let columns = (((width + TILE_GAP) / (TILE_MIN + TILE_GAP)).floor() as usize).max(1);
+        let tile = ((width + TILE_GAP) / columns as f32 - TILE_GAP).floor();
+        Tiles {
+            columns,
+            size: Vec2::new(tile, (tile * 9.0 / 16.0).round() + 18.0),
+            row: Rect::NOTHING,
+            filled: columns,
+        }
     }
-    let swatch = Rect::from_min_size(
-        Pos2::new(rect.left() + 2.0, rect.top() + 3.0),
-        Vec2::new(32.0, ROW - 6.0),
-    );
-    painter.rect_filled(swatch, 2.0, theme::clip_color(visualizer));
-    if let Some(texture) = texture {
-        painter.image(
-            texture,
-            swatch,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            egui::Color32::WHITE,
+
+    /// One visual: its picture, its name under it, and a `+` on the picture that puts it in the
+    /// next empty slot. Returns the tile's response and whether the `+` was clicked.
+    fn tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        visualizer: &str,
+        name: &str,
+        texture: Option<egui::TextureId>,
+        marked: bool,
+    ) -> (egui::Response, bool) {
+        if self.filled == self.columns {
+            let size = Vec2::new(ui.available_width(), self.size.y + 4.0);
+            self.row = ui.allocate_exact_size(size, Sense::hover()).0;
+            self.filled = 0;
+        }
+        let rect = Rect::from_min_size(
+            self.row.min + Vec2::new((self.size.x + TILE_GAP) * self.filled as f32, 0.0),
+            self.size,
         );
-    }
-    let text = Rect::from_min_max(
-        Pos2::new(swatch.right() + 8.0, rect.top()),
-        Pos2::new(add_rect.left() - 4.0, rect.bottom()),
-    );
-    clipped_text(
-        painter,
-        text,
-        Align2::LEFT_CENTER,
-        name,
-        theme::body(),
-        if marked { theme::TEXT } else { theme::DIM },
-    );
-    if let Some(detail) = detail {
+        self.filled += 1;
+
+        let response = ui
+            .interact(rect, ui.scope_id().with(("vis", visualizer)), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        let picture = rect.with_max_y(rect.bottom() - 18.0);
+        let add_rect =
+            Rect::from_min_size(picture.right_top() + Vec2::new(-24.0, 2.0), Vec2::splat(22.0));
+        let add = ui
+            .interact(add_rect, ui.scope_id().with(("vis_add", visualizer)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Add a clip of it in the next empty slot of the Deck");
+        if !ui.is_rect_visible(rect) {
+            return (response, add.clicked());
+        }
+        let hot = response.hovered() || response.dragged() || add.hovered();
+        let painter = ui.painter();
+        match texture {
+            Some(texture) => widgets::cover_image(
+                painter,
+                picture,
+                texture,
+                16.0 / 9.0,
+                theme::RADIUS,
+                egui::Color32::WHITE,
+            ),
+            None => {
+                painter.rect_filled(
+                    picture,
+                    theme::RADIUS,
+                    theme::dimmed(theme::clip_color(visualizer), 0.45),
+                );
+                // It has no still picture (it is made live): say so with the visuals' own icon.
+                widgets::visuals_icon(painter, picture, theme::alpha(theme::TEXT, 0.55));
+            }
+        }
+        if hot || marked {
+            painter.rect_stroke(
+                picture,
+                theme::RADIUS,
+                egui::Stroke::new(1.5, if marked { theme::TEXT } else { theme::FAINT }),
+                StrokeKind::Inside,
+            );
+        }
+        // The plus is there before the pointer is, faintly: it is the quickest way to a clip.
+        painter.rect_filled(
+            add_rect.shrink(2.0),
+            theme::RADIUS,
+            if add.hovered() {
+                theme::SELECTED
+            } else {
+                theme::alpha(egui::Color32::BLACK, if hot { 0.72 } else { 0.45 })
+            },
+        );
+        widgets::plus_icon(painter, add_rect, if hot { theme::TEXT } else { theme::DIM });
         clipped_text(
             painter,
-            text,
-            Align2::RIGHT_CENTER,
-            detail,
+            Rect::from_min_max(Pos2::new(rect.left() + 1.0, picture.bottom()), rect.max),
+            Align2::LEFT_CENTER,
+            name,
             theme::small(),
-            theme::FAINT,
+            if marked || hot { theme::TEXT } else { theme::DIM },
         );
+        (response, add.clicked())
     }
-    if add_resp.hovered() {
-        painter.rect_filled(add_rect, theme::RADIUS, theme::SELECTED);
-    }
-    widgets::plus_icon(
-        painter,
-        add_rect,
-        if add_resp.hovered() || response.hovered() { theme::TEXT } else { theme::FAINT },
-    );
-    (response, add_resp.clicked())
 }
 
 /// One draggable row: a swatch or thumbnail, a name, an optional second word.

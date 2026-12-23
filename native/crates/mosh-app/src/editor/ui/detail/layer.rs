@@ -1,4 +1,4 @@
-//! Context tab 2 of the bottom inspector, in the order a layer is set up and then played:
+//! Context tab 2 of the inspector, in the order a layer is set up and then played:
 //! which layer and what kind (with its internal resolution scale, `0.35×` to `1.0×`), how it
 //! lands on the layers below (blend mode by its full name, with what it does, and opacity), the
 //! performance switches (Mute/Solo, Crossfader Bus, Stop), and what it is playing.
@@ -9,7 +9,7 @@ use mosh_core::ControlEvent;
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
 use crate::editor::theme;
 use crate::editor::ui::detail::{
-    LAYER_BLENDS, LAYER_KINDS, column, heading, toggle_button, value_bar,
+    LAYER_BLENDS, LAYER_KINDS, Sections, heading, toggle_button, value_bar,
 };
 use crate::editor::ui::widgets;
 use crate::editor::ui::{DetailTab, EditorUi, UiAction, midi_learn_overlay};
@@ -39,7 +39,13 @@ const BLEND_ABOUT: [&str; 6] = [
     "Luma key: cuts the black out. Dark pixels become transparent, bright ones cover.",
 ];
 
-pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    side: bool,
+    out: &mut Vec<Command>,
+) {
     let project = model.project();
     let layers = &project.session.layers;
     if layers.is_empty() {
@@ -49,16 +55,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let layer = &layers[idx];
     let status = model.status();
 
-    egui::ScrollArea::horizontal()
-        .id_salt("detail_layer_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+    Sections::show(ui, "detail_layer_scroll", side, |ui, sections| {
 
                 // Column 1: Layer switcher + Kind + Blend
-                column(ui, COL_LAYER, height, |ui| {
+                sections.section(ui, COL_LAYER, |ui, width| {
                     heading(ui, "SELECT LAYER");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -130,7 +130,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "LAYER KIND");
                     let (kind_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(COL_LAYER - 8.0, 24.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
                     if let Some(i) = widgets::segmented(
                         ui,
                         kind_rect,
@@ -153,7 +153,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "RENDER RESOLUTION");
                     let (scale_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(COL_LAYER - 8.0, 22.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
                     let scale_labels: Vec<&str> = LAYER_SCALES.iter().map(|(_, l)| *l).collect();
                     let active_scale = LAYER_SCALES
                         .iter()
@@ -185,8 +185,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 2: how this layer lands on the ones below: blend mode and opacity.
-                column(ui, COL_BLEND, height, |ui| {
-                    let inner = COL_BLEND - 8.0;
+                sections.section(ui, COL_BLEND, |ui, width| {
+                    let inner = width;
                     heading(ui, "BLEND MODE");
                     let gap = 4.0;
                     let cell = Vec2::new((inner + gap) / 3.0 - gap, 26.0);
@@ -260,8 +260,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 3: the performance switches: Mute / Solo, Crossfader Bus, Stop.
-                column(ui, COL_MIX, height, |ui| {
-                    let half = (COL_MIX - 8.0 - 6.0) * 0.5;
+                sections.section(ui, COL_MIX, |ui, width| {
+                    let half = (width - 6.0) * 0.5;
                     heading(ui, "PERFORMANCE");
                     let bypassed = state.layer_mix.is_bypassed(idx);
                     let soloed = state.layer_mix.is_soloed(idx);
@@ -322,7 +322,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.add_space(4.0);
                     heading(ui, "CROSSFADER BUS");
                     let (bus_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(COL_MIX - 8.0, 22.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
                     let buses = [CrossfaderBus::Thru, CrossfaderBus::A, CrossfaderBus::B];
                     if let Some(i) = widgets::segmented(
                         ui,
@@ -377,7 +377,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 4: Live Layer Status
-                column(ui, COL_STATUS, height, |ui| {
+                sections.section(ui, COL_STATUS, |ui, width| {
                     heading(ui, "LIVE LAYER STATUS");
                     let playing = status.playing.get(idx).copied().flatten();
                     let queued_scene = status.queued.get(idx).copied().flatten();
@@ -390,7 +390,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         .and_then(|id| model.clip(id))
                         .map_or("—", |c| c.name.as_str());
 
-                    let (card, _) = ui.allocate_exact_size(Vec2::new(COL_STATUS - 8.0, 74.0), Sense::hover());
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(width, 74.0), Sense::hover());
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
                     let row_rect = |top: f32, bottom: f32| {
                         Rect::from_min_max(
@@ -450,6 +450,5 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         }
                     }
                 });
-            });
-        });
+    });
 }

@@ -1,4 +1,4 @@
-//! Top-right attached Output Monitor dock: always-on internal stage preview, master output
+//! The stage, at the top of the right column: always-on internal stage preview, master output
 //! controls (Program/Clip source, Blackout, Hold, Master Opacity), stage routing card, and
 //! live 24-band Mel audio reactivity spectrum.
 //!
@@ -19,7 +19,7 @@ use crate::monitor::{MonitorSource, OutputMode};
 use crate::preview::fit;
 
 /// Width of the docked Output Monitor panel.
-pub const WIDTH: f32 = 268.0;
+pub const WIDTH: f32 = 332.0;
 /// Minimum control-window width before the Output Monitor auto-docks on the right.
 pub const MIN_WINDOW_WIDTH: f32 = 1020.0;
 /// Height of the compact Output Monitor strip shown when the right dock hides on narrow widths.
@@ -289,7 +289,32 @@ pub fn draw_compact_strip(
     }
 }
 
-pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+/// The preview's height in a column `width` wide with `height` to share with the inspector: 16:9
+/// at full width, but never so tall that there is no room left to edit under it.
+fn head_viewport(width: f32, height: f32) -> f32 {
+    let natural = ((width - 20.0) * 9.0 / 16.0).round();
+    natural.min((height * 0.5).max(112.0))
+}
+
+/// Everything in the stage part over the inspector but the preview: title, the emergency row, the
+/// two faders and the gaps.
+const HEAD_FIXED: f32 = 6.0 + 26.0 + 5.0 + 30.0 + 22.0 + 9.0;
+
+/// The height of the stage part when the inspector is under it: title, preview, the emergency
+/// row, and the master and crossfader side by side.
+pub fn head_height(width: f32, height: f32) -> f32 {
+    HEAD_FIXED + head_viewport(width, height)
+}
+
+/// The stage: its preview and what acts on the whole picture. With `head_only` the inspector is
+/// under it, and holds the rest (transition, routing, capture, audio) on its Master tab.
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    head_only: bool,
+    out: &mut Vec<Command>,
+) {
     let outer = ui.max_rect();
     let avail_h = outer.height().max(120.0);
     let avail_w = outer.width().max(100.0);
@@ -303,7 +328,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     } else {
         (avail_h * 0.48).clamp(112.0, 320.0)
     };
-    let vp_h = (inner_w * 9.0 / 16.0).round().min(max_vp_h);
+    let vp_h = if head_only {
+        (avail_h - HEAD_FIXED).max(60.0)
+    } else {
+        (inner_w * 9.0 / 16.0).round().min(max_vp_h)
+    };
 
     // Compute total natural height: when Audio Reactivity is collapsed (default), Stage Output,
     // REC MP4, and OBS Stream fit cleanly inside 1280x800 without scrolling.
@@ -314,7 +343,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     } else {
         0.0
     };
-    let total_h = (fixed_h + audio_body_h).max(avail_h);
+    let total_h = if head_only {
+        avail_h
+    } else {
+        (fixed_h + audio_body_h).max(avail_h)
+    };
 
     egui::ScrollArea::vertical()
         .id_salt("monitor_scroll")
@@ -930,6 +963,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             y += ctrl_h + 4.0;
 
             // 3b. Global Datamosh FX toggle (instant kill-switch across all layers & transitions).
+            // Over the inspector it is on the Master tab.
             let mosh_h = 20.0;
             let mosh_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, mosh_h));
@@ -939,7 +973,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             } else {
                 "Datamosh effects: off everywhere"
             };
-            if pill_toggle(
+            if !head_only
+                && pill_toggle(
                 ui,
                 mosh_rect,
                 "master_mosh_toggle",
@@ -954,12 +989,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
                 master_changed = true;
             }
-            y += mosh_h + 4.0;
+            if !head_only {
+                y += mosh_h + 4.0;
+            }
 
             // 4. Master Brightness / Opacity fader bar.
             let fader_h = 21.0;
+            // Side by side when room is short, one under the other when the column is all theirs.
+            let bar_w = if head_only { (inner_w - 4.0) * 0.5 } else { inner_w };
             let fader_rect =
-                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, fader_h));
+                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(bar_w, fader_h));
             let next_opacity =
                 master_fader(ui, fader_rect, state.master.opacity, state.master.blackout);
             if !midi_learn_overlay(
@@ -975,12 +1014,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.master.opacity = opacity;
                 master_changed = true;
             }
-            y += fader_h + 4.0;
+            if !head_only {
+                y += fader_h + 4.0;
+            }
 
             // 4b. Resolume A/B Crossfader bar.
             let xfade_h = 21.0;
-            let xfade_rect =
-                Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, xfade_h));
+            let xfade_rect = Rect::from_min_size(
+                Pos2::new(inner_left + inner_w - bar_w, y),
+                Vec2::new(bar_w, xfade_h),
+            );
             let next_xfade =
                 crossfader_bar(ui, xfade_rect, "monitor_xfade", state.master.crossfader);
             if !midi_learn_overlay(
@@ -998,6 +1041,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             if master_changed {
                 state.actions.push(UiAction::SetMasterMix(state.master));
+            }
+            if head_only {
+                return;
             }
             y += xfade_h + 5.0;
 

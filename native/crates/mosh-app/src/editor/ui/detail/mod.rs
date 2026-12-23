@@ -1,6 +1,11 @@
-//! The bottom inspector: context-tabbed across `Clip`, `Layer`, and `Master`.
+//! The inspector: context-tabbed across `Clip`, `Layer` and `Master`.
 //!
-//! The Clip tab has two faces, switched in the strip beside the tabs: **Look** (what the clip
+//! On a wide window it is a column under the stage ([`draw_side`]): the tabs, then one page at a
+//! time ([Look | Effects | Motion] for a clip) that scrolls down, so the picture being edited is
+//! right above the controls that change it and the grid keeps the window's full height. On a
+//! narrow window it is a panel along the bottom ([`draw`]) with its sections side by side.
+//!
+//! In the bottom panel //! the Clip tab has two faces, switched in the strip beside the tabs: **Look** (what the clip
 //! draws: controls, device chain, how it comes in) and **Motion** (where it sits on the stage and
 //! how the beat moves it). A window wide enough for both shows both and has no switch.
 //!
@@ -114,7 +119,7 @@ impl DetailPlan {
 /// Divide `width` between the detail panel's columns.
 ///
 /// Wide enough for all four (1052 points): clip, parameters (which take the spare room),
-/// effects, transition. Narrower (the control window beside the stage on a laptop is 605): the
+/// effects, transition. Narrower (the control window beside the stage on a laptop is 557): the
 /// clip column and one page, with every column a little slimmer.
 pub fn detail_plan(width: f32) -> DetailPlan {
     let all = CLIP_COLUMN + PARAMS_MIN + EFFECT_COLUMN + LAST_COLUMN + GAP * 3.0;
@@ -134,14 +139,14 @@ pub fn detail_plan(width: f32) -> DetailPlan {
             motion,
         };
     }
-    let clip = 180.0;
+    let clip = 164.0;
     let right = (width - clip - GAP).max(PARAMS_MIN);
-    let last = 190.0;
+    let last = 180.0;
     DetailPlan {
         paged: true,
         clip,
         params: right,
-        effects: (right - GAP - last).max(176.0),
+        effects: (right - GAP - last).max(150.0),
         last,
         motion: 0.0,
     }
@@ -195,12 +200,230 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     match state.detail_tab {
         DetailTab::Clip => draw_clip_tab(ui, state, model, clip, out),
-        DetailTab::Layer => layer::draw(ui, state, model, out),
-        DetailTab::Master => master::draw(ui, state, model, out),
+        DetailTab::Layer => layer::draw(ui, state, model, false, out),
+        DetailTab::Master => master::draw(ui, state, model, false, true, out),
     }
 }
 
-/// Compact 22px header strip above the inspector body.
+/// Draw the inspector as a column of its own, under the stage: every section as wide as the
+/// column, one under the other. `full_master` adds the master controls to the Master tab, for when
+/// the stage part that normally shows them is closed.
+pub fn draw_side(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    full_master: bool,
+    out: &mut Vec<Command>,
+) {
+    let layer_count = model.project().session.layers.len().max(1);
+    state.selected_layer = state.selected_layer.min(layer_count - 1);
+    let clip = model.selected_clip();
+    let width = ui.available_width();
+
+    let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    context_tabs(ui, tabs_rect, state);
+    ui.add_space(4.0);
+
+    if state.detail_tab == DetailTab::Clip
+        && let Some(clip) = clip
+    {
+        // The page, and beside it whether the controls show their ranges.
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_H), Sense::hover());
+        let ranges_w = 68.0;
+        let pages_rect = row.with_max_x(row.right() - ranges_w - 6.0);
+        page_tabs(ui, pages_rect, state, "Look");
+        let ranges = row.with_min_x(row.right() - ranges_w);
+        if toggle_button(
+            ui,
+            ranges,
+            "detail_reactive_toggle",
+            "Ranges",
+            state.show_reactive_ranges,
+            theme::PURPLE_DIM,
+            theme::TEXT,
+            REACTIVE_TIP,
+        ) {
+            // From another page it goes to where the ranges are, and shows them.
+            let here = state.detail_page == DetailPage::Parameters;
+            state.show_reactive_ranges = !here || !state.show_reactive_ranges;
+            state.detail_page = DetailPage::Parameters;
+        }
+        ui.add_space(6.0);
+        let page = state.detail_page;
+        // One id per page: each keeps its own place when the hand comes back to it.
+        egui::ScrollArea::vertical()
+            .id_salt(("detail_side", page as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let plan = DetailPlan {
+                    paged: true,
+                    clip: width,
+                    params: width,
+                    effects: width,
+                    last: width,
+                    motion: 0.0,
+                };
+                match page {
+                    DetailPage::Parameters => {
+                        clip_column(ui, state, clip, plan, out);
+                        ui.add_space(8.0);
+                        params_column(ui, state, model, clip, true, true, out);
+                    }
+                    DetailPage::Effects => {
+                        effects_column(ui, clip, width, true, out);
+                        ui.add_space(8.0);
+                        last_column(ui, model, clip, width, out);
+                    }
+                    DetailPage::Motion => motion::draw_side(ui, model, clip, width, out),
+                }
+                ui.add_space(8.0);
+            });
+        return;
+    }
+    match state.detail_tab {
+        DetailTab::Clip => no_clip(ui),
+        DetailTab::Layer => layer::draw(ui, state, model, true, out),
+        DetailTab::Master => master::draw(ui, state, model, true, full_master, out),
+    }
+}
+
+/// What the inspector says when there is nothing to inspect.
+fn no_clip(ui: &mut egui::Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let galley = ui.painter().layout(
+        "No clip selected.\nClick a slot or a block to edit it here, or drag a visual from the library."
+            .to_string(),
+        theme::body(),
+        theme::DIM,
+        (rect.width() - 16.0).max(80.0),
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect).min;
+    ui.painter().galley(pos, galley, theme::DIM);
+}
+
+const REACTIVE_TIP: &str = "Show or hide per-intensity [Min..Max] ranges, beat Pulse depth, and per-parameter FFT audio modulation (active even when hidden)";
+
+/// The three things there are to inspect.
+fn context_tabs(ui: &mut egui::Ui, rect: Rect, state: &mut EditorUi) {
+    let layer_label = format!("Layer {}", state.selected_layer + 1);
+    let tabs = [DetailTab::Clip, DetailTab::Layer, DetailTab::Master];
+    if let Some(index) = widgets::segmented(
+        ui,
+        rect,
+        "detail_context_tab",
+        &["Clip", layer_label.as_str(), "Master"],
+        tabs.iter().position(|t| *t == state.detail_tab),
+        &[
+            "Edit the selected clip, its parameters, device chain, and transition",
+            "Edit layer kind, blend mode, opacity, mute, and solo",
+            "The whole stage: datamosh switch, default transition, output routing, recording",
+        ],
+    ) {
+        state.detail_tab = tabs[index];
+    }
+}
+
+/// A clip's three pages. `first` names the first one.
+fn page_tabs(ui: &mut egui::Ui, rect: Rect, state: &mut EditorUi, first: &str) {
+    let pages = [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion];
+    if let Some(index) = widgets::segmented(
+        ui,
+        rect,
+        "detail_page",
+        &[first, "Effects", "Motion"],
+        pages.iter().position(|page| *page == state.detail_page),
+        &[
+            "what the clip draws: its visual, colours, controls and the range each moves in",
+            "effect device chain, transition in, and follow action",
+            "where the clip sits on the stage, and how the beat moves it",
+        ],
+    ) {
+        state.detail_page = pages[index];
+    }
+}
+
+/// How the sections of the Layer and Master tabs are placed: side by side in the bottom panel,
+/// one under the other in the side column.
+#[derive(Clone, Copy)]
+pub(super) struct Sections {
+    side: bool,
+    width: f32,
+    height: f32,
+}
+
+impl Sections {
+    /// Lay the sections `add` draws out for this inspector.
+    pub(super) fn show(
+        ui: &mut egui::Ui,
+        salt: &str,
+        side: bool,
+        add: impl FnOnce(&mut egui::Ui, Sections),
+    ) {
+        let (width, height) = (ui.available_width(), ui.available_height());
+        let sections = Sections { side, width, height };
+        if side {
+            egui::ScrollArea::vertical()
+                .id_salt((salt, "side"))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(width);
+                    add(ui, sections);
+                });
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt(salt)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        add(ui, sections);
+                    });
+                });
+        }
+    }
+
+    /// One section, `width` wide where they stand side by side. `add` is told the width its
+    /// controls have.
+    pub(super) fn section(
+        self,
+        ui: &mut egui::Ui,
+        width: f32,
+        add: impl FnOnce(&mut egui::Ui, f32),
+    ) {
+        if self.side {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                add(ui, self.width);
+            });
+            ui.add_space(12.0);
+        } else {
+            column(ui, width, self.height, |ui| add(ui, width - 8.0));
+        }
+    }
+}
+
+/// A list that scrolls by itself in the bottom panel. In the side column the whole page scrolls,
+/// so there it is simply as long as it is.
+pub(super) fn own_scroll(
+    ui: &mut egui::Ui,
+    salt: &str,
+    side: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    if side {
+        add(ui);
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, false])
+        .show(ui, add);
+}
+
+/// Compact 22px header strip above the bottom inspector's body.
 fn context_strip(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
@@ -219,24 +442,9 @@ fn context_strip(
     );
 
     // Left: context tabs.
-    let layer_label = format!("Layer {}", state.selected_layer + 1);
     let tabs_w = strip_layout(width).tabs_w;
     let tabs_rect = Rect::from_min_size(strip_rect.min, Vec2::new(tabs_w, STRIP_H));
-    let tabs = [DetailTab::Clip, DetailTab::Layer, DetailTab::Master];
-    if let Some(index) = widgets::segmented(
-        ui,
-        tabs_rect,
-        "detail_context_tab",
-        &["Clip", layer_label.as_str(), "Master"],
-        tabs.iter().position(|t| *t == state.detail_tab),
-        &[
-            "Edit the selected clip, its parameters, device chain, and transition",
-            "Edit layer kind, blend mode, opacity, mute, and solo",
-            "Master output opacity, blackout, freeze, datamosh switch, and stage display routing",
-        ],
-    ) {
-        state.detail_tab = tabs[index];
-    }
+    context_tabs(ui, tabs_rect, state);
 
     // Beside the tabs: which face of the clip (Look / Motion), then the Ranges & Mod switch and
     // the level and pulse controls that go with it.
@@ -250,21 +458,7 @@ fn context_strip(
         );
         left = pages_rect.right() + gap;
         if strip.plan.paged {
-            let pages = [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion];
-            if let Some(index) = widgets::segmented(
-                ui,
-                pages_rect,
-                "detail_page",
-                &["Controls", "Effects", "Motion"],
-                pages.iter().position(|page| *page == state.detail_page),
-                &[
-                    "the clip's controls and the range each moves in",
-                    "effect device chain, transition in, and follow action",
-                    "where the clip sits on the stage, and how the beat moves it",
-                ],
-            ) {
-                state.detail_page = pages[index];
-            }
+            page_tabs(ui, pages_rect, state, "Controls");
         } else {
             let on_motion = state.detail_page == DetailPage::Motion;
             if let Some(index) = widgets::segmented(
@@ -310,7 +504,7 @@ fn context_strip(
             state.show_reactive_ranges,
             theme::PURPLE_DIM,
             theme::TEXT,
-            "Show or hide per-intensity [Min..Max] ranges, beat Pulse depth, and per-parameter FFT audio modulation (active even when hidden)",
+            REACTIVE_TIP,
         ) {
             state.show_reactive_ranges = !state.show_reactive_ranges;
         }
@@ -500,14 +694,7 @@ fn draw_clip_tab(
     out: &mut Vec<Command>,
 ) {
     let Some(clip) = clip else {
-        let rect = ui.available_rect_before_wrap();
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "No clip selected. Click a block or a slot to edit it here, or drag a visualizer from the browser.",
-            theme::body(),
-            theme::DIM,
-        );
+        no_clip(ui);
         return;
     };
 
@@ -531,12 +718,12 @@ fn draw_clip_tab(
                 }
                 if !plan.paged || page == DetailPage::Parameters {
                     column_area(ui, plan.params, height, |ui| {
-                        params_column(ui, state, model, clip, !strip_has_ranges, out);
+                        params_column(ui, state, model, clip, !strip_has_ranges, false, out);
                     });
                 }
                 if !plan.paged || page == DetailPage::Effects {
                     column_area(ui, plan.effects, height, |ui| {
-                        effects_column(ui, clip, plan.effects, out);
+                        effects_column(ui, clip, plan.effects, false, out);
                     });
                     column(ui, plan.last, height, |ui| {
                         last_column(ui, model, clip, plan.last, out);
@@ -1066,6 +1253,7 @@ fn params_column(
     model: &EditorModel,
     clip: &Clip,
     inline_level_controls: bool,
+    side: bool,
     out: &mut Vec<Command>,
 ) {
     let id = clip.id;
@@ -1345,15 +1533,11 @@ fn params_column(
             });
         });
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("params_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for index in 0..param_count {
-                    row(ui, index);
-                }
-            });
+        own_scroll(ui, "params_scroll", side, |ui| {
+            for index in 0..param_count {
+                row(ui, index);
+            }
+        });
     }
     if param_count == 4 {
         ui.label(
@@ -1469,7 +1653,13 @@ fn param_track(
 }
 
 /// Ableton-style Effect Device Chain: quick toggle chips for all 15 FX + framed per-device cards.
-fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Command>) {
+fn effects_column(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    width: f32,
+    side: bool,
+    out: &mut Vec<Command>,
+) {
     let id = clip.id;
     heading(ui, "DEVICE CHAIN");
 
@@ -1494,11 +1684,7 @@ fn effects_column(ui: &mut egui::Ui, clip: &Clip, width: f32, out: &mut Vec<Comm
     ui.add_space(2.0);
 
     // Framed Ableton device cards for active effects.
-    egui::ScrollArea::vertical()
-        .id_salt("effects_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    own_scroll(ui, "effects_scroll", side, |ui| {
             if clip.effects.is_empty() {
                 let empty =
                     Rect::from_min_size(ui.cursor().min, Vec2::new(width, 42.0));
@@ -1725,7 +1911,7 @@ fn last_column(
         );
         ui.interact(title, ui.scope_id().with("clip_tr_default_badge"), Sense::hover())
             .on_hover_text(
-                "Inheriting show default transition (set in Output Monitor or Master tab).\nClick any type or drag beats below to override for this clip.",
+                "Inheriting show default transition (set on the Master tab).\nClick any type or drag beats below to override for this clip.",
             );
     } else if session.use_default_transition
         && heading_action(

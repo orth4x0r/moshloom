@@ -1,12 +1,12 @@
-//! The top bar: where the show is and what it is doing, readable from a step back.
+//! The one bar at the top: where the show is and what it is doing, readable from a step back.
 //!
-//! Left to right, in the order the questions come during a rehearsal: which view am I in, what
-//! drives the show, is Live connected, how fast, where, which song, how loud does the analysis
-//! think it is, did it just see a build or a drop, and is the frame inside its budget. The stage
-//! preview and the stage button sit at the right end.
+//! The menu and the show's name, then the three workspaces (Deck, Timeline, Perform), then, in
+//! the order the questions come during a rehearsal: what drives the show, is Live connected, how fast, where, which song, how loud does the analysis
+//! think it is, did it just see a build or a drop, and is the frame inside its budget. The
+//! output sits at the right end.
 //!
 //! What fits is decided by [`top_bar_plan`], a pure function of the width: a narrow window drops
-//! the brand, the song, the frame times and the preview, in that order, and never overlaps.
+//! the frame times, the song, the help button and the long labels, and never overlaps.
 
 use egui::{Align2, Pos2, Rect, Vec2};
 use mosh_core::ShowMode;
@@ -20,7 +20,8 @@ use crate::editor::ui::{EditorUi, UiAction};
 use crate::monitor::OutputMode;
 use crate::preview::fit;
 
-const BRAND: f32 = 104.0;
+const MENU: f32 = 118.0;
+const MENU_COMPACT: f32 = 32.0;
 const POSITION: f32 = 56.0;
 const FRAME: f32 = 62.0;
 const PREVIEW: f32 = 86.0;
@@ -30,7 +31,8 @@ const HELP: f32 = 26.0;
 /// What the top bar shows at a given width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TopBarPlan {
-    pub brand: bool,
+    /// The `?` button (`F1`, `?` and the Help menu open the same list).
+    pub help: bool,
     /// Short labels on the view switch, the mode switch and the lamps.
     pub compact: bool,
     /// The song name's width; 0 hides it.
@@ -42,20 +44,25 @@ pub struct TopBarPlan {
 }
 
 impl TopBarPlan {
+    /// The menu button, with the program's and the show's name where there is room.
+    fn menu(self) -> f32 {
+        if self.compact { MENU_COMPACT } else { MENU }
+    }
+
     fn view(self) -> f32 {
-        if self.compact { 2.0 * 40.0 } else { 2.0 * 78.0 }
+        if self.compact { 3.0 * 38.0 } else { 3.0 * 64.0 }
     }
 
     fn mode(self) -> f32 {
-        if self.compact { 3.0 * 36.0 } else { 3.0 * 60.0 }
+        if self.compact { 3.0 * 34.0 } else { 3.0 * 53.0 }
     }
 
     fn lamps(self) -> f32 {
-        if self.compact { 3.0 * 26.0 } else { 3.0 * 44.0 }
+        if self.compact { 3.0 * 26.0 } else { 3.0 * 42.0 }
     }
 
     fn source(self) -> f32 {
-        if self.compact { 78.0 } else { 94.0 }
+        if self.compact { 74.0 } else { 94.0 }
     }
 
     /// Tempo readout (`{:.1}`) plus `÷2`, `×2`, `Tap`, and source pill above.
@@ -64,21 +71,22 @@ impl TopBarPlan {
     }
 
     fn intensity(self) -> f32 {
-        if self.compact { 84.0 } else { 100.0 }
+        if self.compact { 76.0 } else { 96.0 }
     }
 
     /// The gap between groups.
     fn pad(self) -> f32 {
-        if self.compact { 8.0 } else { 10.0 }
+        if self.compact { 7.0 } else { 11.0 }
     }
 }
 
-/// Decide what fits in `width`: the essentials always (view, mode, source, tempo, position,
-/// intensity, lamps, stage, help), then the preview, full labels, the song, the frame times and
-/// the brand as room allows.
+/// Decide what fits in `width`: the essentials always (menu, workspaces, mode, source, tempo,
+/// position, intensity, lamps, output), then full labels, the song, the preview, the help button
+/// and the frame times as room allows.
 pub fn top_bar_plan(width: f32) -> TopBarPlan {
     let total = |plan: TopBarPlan| {
         let mut items = vec![
+            plan.menu(),
             plan.view(),
             plan.mode(),
             plan.source(),
@@ -87,10 +95,9 @@ pub fn top_bar_plan(width: f32) -> TopBarPlan {
             plan.intensity(),
             plan.lamps(),
             STAGE,
-            HELP,
         ];
-        if plan.brand {
-            items.push(BRAND);
+        if plan.help {
+            items.push(HELP);
         }
         if plan.song > 0.0 {
             items.push(plan.song);
@@ -104,20 +111,20 @@ pub fn top_bar_plan(width: f32) -> TopBarPlan {
         items.iter().sum::<f32>() + plan.pad() * (items.len() as f32 + 1.0)
     };
     let mut plan = TopBarPlan {
-        brand: false,
+        help: false,
         compact: true,
         song: 0.0,
         frame: false,
         preview: false,
         used: 0.0,
     };
-    // Each step is kept only if the bar still fits with it. Song stays visible ahead of frame ms.
+    // Each step is kept only if the bar still fits with it. The song comes before the frame times.
     let steps: [fn(&mut TopBarPlan); 5] = [
-        |plan| plan.preview = true,
         |plan| plan.compact = false,
         |plan| plan.song = 96.0,
+        |plan| plan.help = true,
+        |plan| plan.preview = true,
         |plan| plan.frame = true,
-        |plan| plan.brand = true,
     ];
     for step in steps {
         let mut next = plan;
@@ -149,8 +156,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let painter = ui.painter().clone();
     painter.hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
 
-    let top = rect.top() + 4.0;
-    let control_top = rect.top() + 19.0;
+    let top = rect.top() + 5.0;
+    let control_top = rect.top() + 20.0;
     let control_h = 25.0;
     let pad = plan.pad();
     let mut x = rect.left() + pad;
@@ -170,53 +177,106 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         area
     };
 
-    if plan.brand {
-        let area = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(BRAND, rect.height()));
-        painter.text(
-            Pos2::new(area.left(), rect.top() + 8.0),
-            Align2::LEFT_TOP,
+    // The menu: everything the bar has no button for, under the show's own name.
+    let menu = Rect::from_min_size(
+        Pos2::new(x - 4.0, rect.top() + 6.0),
+        Vec2::new(plan.menu() + 4.0, rect.height() - 12.0),
+    );
+    x += plan.menu() + pad;
+    let response = ui
+        .interact(menu, ui.scope_id().with("app_menu"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    if open || response.hovered() {
+        painter.rect_filled(
+            menu,
+            theme::RADIUS,
+            if open { theme::SELECTED } else { theme::HOVER },
+        );
+    }
+    let modified = model.modified();
+    let icon = Rect::from_min_size(menu.min, Vec2::new(28.0, menu.height()));
+    widgets::menu_icon(&painter, icon, theme::TEXT);
+    let show_name = model
+        .path()
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .unwrap_or("new show")
+        .to_string();
+    if plan.compact {
+        if modified {
+            painter.circle_filled(icon.right_top() + Vec2::new(-4.0, 9.0), 3.0, theme::AMBER);
+        }
+    } else {
+        let line = |top: f32, bottom: f32| {
+            Rect::from_min_max(
+                Pos2::new(icon.right() + 2.0, menu.top() + top),
+                Pos2::new(menu.right() - 4.0, menu.top() + bottom),
+            )
+        };
+        clipped_text(
+            &painter,
+            line(3.0, 21.0),
+            Align2::LEFT_CENTER,
             "ilanaVisual",
-            egui::FontId::proportional(17.5),
+            theme::strong(),
             theme::TEXT,
         );
-        painter.text(
-            Pos2::new(area.left() + 1.0, rect.top() + 29.0),
-            Align2::LEFT_TOP,
-            "ILANA AUDIO",
+        let mut name = line(21.0, 36.0);
+        if modified {
+            painter.circle_filled(Pos2::new(name.left() + 3.0, name.center().y), 2.5, theme::AMBER);
+            name.min.x += 10.0;
+        }
+        clipped_text(
+            &painter,
+            name,
+            Align2::LEFT_CENTER,
+            &show_name,
             theme::tiny(),
-            theme::FAINT,
+            if modified { theme::AMBER } else { theme::FAINT },
         );
-        x += BRAND + pad;
-        divide(x);
     }
-
-    // View: the two main views, Tab toggles.
-    let area = group(&mut x, plan.view(), "VIEW");
-    let labels: [&str; 2] = if plan.compact {
-        ["Arr", "Deck"]
+    egui::Popup::menu(&response).show(|ui| {
+        crate::editor::ui::app_menu(ui, state, model, out);
+    });
+    response.on_hover_text(if modified {
+        format!("Menu · {show_name} has unsaved changes (Ctrl+S)")
     } else {
-        ["Timeline", "Live Deck"]
+        format!("Menu · {show_name}")
+    });
+
+    // The workspaces: two ways to build a show and one to play it.
+    let tabs = Rect::from_min_size(
+        Pos2::new(x, rect.center().y - 16.0),
+        Vec2::new(plan.view(), 32.0),
+    );
+    x += plan.view() + pad;
+    let labels: [&str; 3] = if plan.compact {
+        ["Deck", "Arr", "Perf"]
+    } else {
+        ["Deck", "Timeline", "Perform"]
     };
-    let selected = match model.view() {
-        View::Arrangement => 0,
-        View::Session => 1,
+    let selected = match (state.perform_mode, model.view()) {
+        (true, _) => 2,
+        (false, View::Session) => 0,
+        (false, View::Arrangement) => 1,
     };
     if let Some(index) = widgets::segmented(
         ui,
-        area,
+        tabs,
         "view",
         &labels,
         Some(selected),
         &[
-            "Timeline (Arrangement): lanes, blocks, and song markers (Tab)",
-            "Live Deck (Session): scene launch grid (Tab)",
+            "Deck: the grid of clips and scenes, with the library and the inspector (Tab)",
+            "Timeline: the show laid out in bars, with song markers (Tab)",
+            "Perform: only the scenes and a large stage, for playing live",
         ],
     ) {
-        out.push(Command::SelectView(if index == 0 {
-            View::Arrangement
-        } else {
-            View::Session
-        }));
+        let view = if index == 1 { View::Arrangement } else { View::Session };
+        state.perform_mode = index == 2;
+        if model.view() != view {
+            out.push(Command::SelectView(view));
+        }
     }
 
     // Show mode: what drives the stage.
@@ -887,17 +947,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     // The right end: help, the stage button, the preview.
     let mut right = rect.right() - pad;
-    let help = Rect::from_min_size(
-        Pos2::new(right - HELP, control_top),
-        Vec2::new(HELP, control_h),
-    );
-    if widgets::flat_button(ui, help, "help", "?", model.panels().help)
-        .on_hover_text("shortcuts (?)")
-        .clicked()
-    {
-        out.push(Command::SetHelp(!model.panels().help));
+    if plan.help {
+        let help = Rect::from_min_size(
+            Pos2::new(right - HELP, control_top),
+            Vec2::new(HELP, control_h),
+        );
+        if widgets::flat_button(ui, help, "help", "?", model.panels().help)
+            .on_hover_text("shortcuts (?)")
+            .clicked()
+        {
+            out.push(Command::SetHelp(!model.panels().help));
+        }
+        right = help.left() - pad;
     }
-    right = help.left() - pad;
 
     let stage = Rect::from_min_size(
         Pos2::new(right - STAGE, control_top),
@@ -1119,16 +1181,16 @@ mod tests {
         }
         // 800 wide: the essentials, with short labels.
         let narrow = top_bar_plan(800.0);
-        assert!(narrow.compact && !narrow.brand && narrow.song == 0.0 && !narrow.frame);
-        // 1280: full labels, preview, and song stay visible while GPU/CPU frame ms yields first.
+        assert!(narrow.compact && !narrow.help && narrow.song == 0.0 && !narrow.frame);
+        // 1280: full labels and the song; the frame times yield first.
         let laptop = top_bar_plan(1280.0);
         assert!(
-            !laptop.compact && laptop.preview && laptop.song > 0.0 && !laptop.frame,
+            !laptop.compact && laptop.song > 0.0 && !laptop.frame,
             "{laptop:?}"
         );
         // 1920: everything, and the song name gets the spare room.
         let wide = top_bar_plan(1920.0);
-        assert!(wide.brand && wide.preview && wide.frame && wide.song >= 200.0, "{wide:?}");
+        assert!(wide.help && wide.preview && wide.frame && wide.song >= 200.0, "{wide:?}");
     }
 
     #[test]

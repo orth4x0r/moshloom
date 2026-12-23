@@ -403,6 +403,35 @@ fn synthetic_picture(width: u32, height: u32, key: u64) -> Picture {
     }
 }
 
+/// Where the grid of the Session or the lanes of the Arrangement start: after the icon rail and
+/// the library's drawer.
+const LEFT: f32 = theme::RAIL + 212.0;
+
+/// Where the Session drew a slot in the last frame.
+fn slot_rect(harness: &Harness, layer: usize, scene: usize) -> Rect {
+    harness
+        .state
+        .slot_probe
+        .iter()
+        .find(|(l, s, _)| (*l, *s) == (layer, scene))
+        .map(|(_, _, rect)| *rect)
+        .unwrap_or_else(|| panic!("slot {layer}, {scene} is in view"))
+}
+
+/// Press and release at `at`; the commands of the release.
+fn click(harness: &mut Harness, model: &EditorModel, at: Pos2) -> Vec<Command> {
+    harness.pointer(model, at, None);
+    harness.pointer(model, at, Some(true));
+    harness.pointer(model, at, Some(false)).commands
+}
+
+/// Click the word `text`, wherever this frame drew it.
+fn click_text(harness: &mut Harness, model: &EditorModel, text: &str) -> Vec<Command> {
+    let out = harness.idle(model);
+    let at = out.find_text(text).unwrap_or_else(|| panic!("{text:?} is drawn")).center();
+    click(harness, model, at)
+}
+
 #[test]
 fn both_views_build_at_every_size_with_panels_open_and_closed() {
     let mut model = demo_project();
@@ -538,12 +567,9 @@ fn the_help_menu_opens_the_log_folder() {
     let model = demo_project();
     let mut harness = Harness::new((1280.0, 800.0));
     harness.idle(&model);
-    for label in ["Help", "Open log folder"] {
-        let out = harness.idle(&model);
-        let pos = out.find_text(label).expect(label).center();
-        harness.pointer(&model, pos, None);
-        harness.pointer(&model, pos, Some(true));
-        harness.pointer(&model, pos, Some(false));
+    // The menu is one button at the left of the top bar; Help is a submenu of it.
+    for label in ["ilanaVisual", "Help", "Open log folder"] {
+        click_text(&mut harness, &model, label);
         harness.idle(&model);
     }
     assert_eq!(
@@ -560,19 +586,14 @@ fn a_click_on_a_slot_selects_it_and_its_triangle_launches_it() {
     harness.idle(&model);
     harness.idle(&model);
 
-    // Layout, from the constants the views use: browser 212 wide, Output Monitor dock 268 wide,
-    // menu + top bar (theme::MENU_BAR + theme::TOP_BAR), the grid's header, rows of 46, a 30 px launch button.
-    let top_h = theme::MENU_BAR + theme::TOP_BAR;
-    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
-    let column = ui::column_width(central, 4, true);
-    let header_h = ui::header_height(column - 2.0);
-    let slot = |layer: f32, scene: f32, dx: f32| {
-        Pos2::new(212.0 + column * layer + dx, top_h + header_h + 46.0 * scene + 22.0)
+    // The left 30 points of a slot launch it; the rest of the picture selects it.
+    let slot = |harness: &Harness, layer: usize, scene: usize, dx: f32| {
+        slot_rect(harness, layer, scene).left_center() + Vec2::new(dx, 0.0)
     };
     let clip = model.project().session.scenes[2].cells[0].expect("a clip");
 
     // The name: select, do not launch.
-    let at = slot(0.0, 2.0, 90.0);
+    let at = slot(&harness, 0, 2, 90.0);
     harness.pointer(&model, at, None);
     harness.pointer(&model, at, Some(true));
     let out = harness.pointer(&model, at, Some(false));
@@ -582,7 +603,7 @@ fn a_click_on_a_slot_selects_it_and_its_triangle_launches_it() {
     );
 
     // The triangle: launch.
-    let at = slot(0.0, 2.0, 14.0);
+    let at = slot(&harness, 0, 2, 14.0);
     harness.pointer(&model, at, None);
     harness.pointer(&model, at, Some(true));
     let out = harness.pointer(&model, at, Some(false));
@@ -606,9 +627,9 @@ fn a_block_dragged_one_bar_is_one_move_on_release() {
     harness.idle(&model);
 
     // Lane 0's first block is beats 0..32 at 14 px a beat; the timeline starts after the
-    // browser (212) and the lane headers (178), under the menu+top bars and the ruler rows (44).
-    let left = 212.0 + 178.0;
-    let y = theme::MENU_BAR + theme::TOP_BAR + 44.0 + 35.0;
+    // library and the lane headers (178), under the top bar and the ruler rows (44).
+    let left = LEFT + 178.0;
+    let y = theme::TOP_BAR + 44.0 + harness.state.lane_h * 0.5;
     let grab = Pos2::new(left + 14.0 * 10.0, y);
     let drop = Pos2::new(grab.x + 14.0 * 4.0, y);
 
@@ -654,9 +675,9 @@ fn a_block_dragged_one_bar_is_one_move_on_release() {
 /// on a session slot, or on an arrangement lane.
 #[test]
 fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
-    // The first row of the browser ("Tunnel"), under the menu+top bars, tabs, filter field, and group heading.
-    let top_h = theme::MENU_BAR + theme::TOP_BAR;
-    let tunnel = Pos2::new(100.0, top_h + 95.0);
+    // The first tile of the library ("Tunnel"), under the top bar, the filter field and the
+    // group's heading.
+    let tunnel = Pos2::new(theme::RAIL + 40.0, theme::TOP_BAR + 90.0);
     let drag = |harness: &mut Harness, model: &EditorModel, to: Pos2| -> Vec<Command> {
         let mut commands = Vec::new();
         commands.extend(harness.pointer(model, tunnel, None).commands);
@@ -676,10 +697,7 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     let mut harness = Harness::new((1280.0, 800.0));
     harness.idle(&model);
     harness.idle(&model);
-    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
-    let column = ui::column_width(central, 4, true);
-    let header_h = ui::header_height(column - 2.0);
-    let slot = Pos2::new(212.0 + column * 2.0 + 70.0, top_h + header_h + 22.0);
+    let slot = slot_rect(&harness, 2, 0).center();
     let commands = drag(&mut harness, &model, slot);
     assert_eq!(
         commands,
@@ -695,15 +713,15 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     }
     assert_eq!(model.project().clips.len(), clips + 1);
 
-    // Onto lane 2 of the arrangement, in bar 11: a four-bar block starting on that bar line.
+    // Onto lane 2 of the arrangement, in bar 8: a four-bar block starting on that bar line.
     model.apply(Command::SelectView(View::Arrangement)).expect("arrangement");
     let mut harness = Harness::new((1280.0, 800.0));
     harness.state.follow = false;
     harness.idle(&model);
     harness.idle(&model);
     let lane = Pos2::new(
-        212.0 + 178.0 + 14.0 * (10.0 * 4.0 + 1.5),
-        top_h + 44.0 + 70.0 + 35.0,
+        LEFT + 178.0 + 14.0 * (7.0 * 4.0 + 1.5),
+        theme::TOP_BAR + 44.0 + harness.state.lane_h * 1.5,
     );
     let commands = drag(&mut harness, &model, lane);
     assert_eq!(
@@ -711,7 +729,7 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
         vec![Command::AddSpan {
             lane: 1,
             source: ClipSource::Visualizer("tunnel".to_string()),
-            start_ppq: 40.0,
+            start_ppq: 28.0,
             len_ppq: None,
             snap: false,
         }]
@@ -725,7 +743,7 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
 #[test]
 fn layer_headers_fit_their_columns_from_two_to_eight_layers() {
     use mosh_app::editor::ui::{
-        MIN_COLUMN, TWO_ROW_COLUMN, column_width, header_height, header_layout,
+        MIN_COLUMN, TWO_ROW_COLUMN, column_layout, column_width, header_height, header_layout,
     };
 
     // The layout itself: the narrowest column (three rows), just under and at the width where
@@ -758,6 +776,25 @@ fn layer_headers_fit_their_columns_from_two_to_eight_layers() {
         // Three rows below the threshold, two from it on.
         let rows = if rects.stop.top() > rects.blend.top() { 3 } else { 2 };
         assert_eq!(rows, if width < TWO_ROW_COLUMN - 2.0 { 3 } else { 2 }, "{width}");
+
+        // The Session splits the same controls between a header and a mixer strip.
+        let head = Rect::from_min_size(Pos2::new(40.0, 60.0), Vec2::new(width, 35.0));
+        let mixer = Rect::from_min_size(Pos2::new(40.0, 400.0), Vec2::new(width, 92.0));
+        let rects = column_layout(head, mixer);
+        let all = rects.all();
+        for (index, rect) in all.iter().enumerate() {
+            assert!(
+                head.contains_rect(*rect) || mixer.contains_rect(*rect),
+                "{width}: control {index} {rect:?}"
+            );
+            assert!(rect.width() >= 18.0 && rect.height() >= 20.0, "{width}: {rect:?}");
+            for other in &all[index + 1..] {
+                assert!(!rect.intersects(*other), "{width}: {rect:?} overlaps {other:?}");
+            }
+        }
+        assert!(rects.kind.width() >= 64.0, "{width}: kind {:?}", rects.kind);
+        assert!(rects.blend.width() >= 64.0, "{width}: blend {:?}", rects.blend);
+        assert!(rects.opacity.width() >= 48.0, "{width}: room for \"100%\"");
     }
 
     for layers in 2..=8usize {
@@ -799,14 +836,39 @@ fn layer_headers_fit_their_columns_from_two_to_eight_layers() {
                 harness.idle(&model);
                 harness.idle(&model);
                 let what = format!("{layers} layers, {width} wide, {view:?}");
-                let drawn = harness.state.header_probe.clone();
+                let mut drawn = harness.state.header_probe.clone();
+                if view == View::Session && drawn.len() < layers {
+                    // Only the columns in view are drawn; the others are a sideways scroll away.
+                    let over = Pos2::new(LEFT + 60.0, 300.0);
+                    for _ in 0..12 {
+                        harness.frame(
+                            &model,
+                            vec![
+                                Event::PointerMoved(over),
+                                Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point,
+                                    delta: Vec2::new(-240.0, 0.0),
+                                    phase: egui::TouchPhase::Move,
+                                    source: egui::MouseWheelSource::Unknown,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                            Modifiers::NONE,
+                        );
+                    }
+                    for header in &harness.state.header_probe {
+                        if !drawn.iter().any(|seen| seen.layer == header.layer) {
+                            drawn.push(*header);
+                        }
+                    }
+                }
                 assert_eq!(drawn.len(), layers, "{what}: one header per layer");
                 if view == View::Session {
-                    let central = width - 212.0 - ui::monitor_dock_width(width, true);
+                    let central = width - LEFT - ui::monitor_dock_width(width, true);
                     let column = column_width(central, layers, layers < 8);
                     assert!(column >= MIN_COLUMN, "{what}: column {column}");
                     assert!(
-                        (drawn[0].column.width() - (column - 2.0)).abs() < 0.01,
+                        (drawn[0].column.width() - (column - 3.0)).abs() < 0.01,
                         "{what}: {:?}",
                         drawn[0].column
                     );
@@ -846,7 +908,7 @@ fn layer_headers_fit_their_columns_from_two_to_eight_layers() {
 fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
     use mosh_app::editor::ui::{MIN_COLUMN, column_width, scene_width};
 
-    let view = 833.0 - 212.0;
+    let view = 833.0 - LEFT;
     let scenes = scene_width(view);
     for layers in 1..=4usize {
         let column = column_width(view, layers, true);
@@ -858,7 +920,7 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
         assert!(column >= MIN_COLUMN);
     }
     assert_eq!(scenes, 104.0, "the scene column gives way at this width");
-    assert!((column_width(view, 4, true) - 119.75).abs() < 0.01);
+    assert!((column_width(view, 4, true) - 107.75).abs() < 0.01);
     // A wide view keeps the wide columns and the roomy scene column it had.
     assert_eq!(scene_width(1068.0), 148.0);
     assert_eq!(column_width(1068.0, 4, true), 220.5);
@@ -894,8 +956,8 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
     for header in &drawn {
         let column = header.column;
         assert!(
-            column.left() >= 212.0 && column.right() <= scenes_left,
-            "layer {} is not wholly in view: {column:?} (browser to 212, scenes from {scenes_left})",
+            column.left() >= LEFT && column.right() <= scenes_left,
+            "layer {} is not wholly in view: {column:?} (library to {LEFT}, scenes from {scenes_left})",
             header.layer + 1
         );
         // In its narrow, three-row form every control still has its place and stays in it.
@@ -905,13 +967,8 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
         assert!(header.planned.kind.expand(1.0).contains_rect(header.kind));
         assert!(header.planned.blend.expand(1.0).contains_rect(header.blend));
     }
-    // Launching the fourth layer's slot works where it now is: its triangle is in view.
-    let column = column_width(view, 4, true);
-    let header = mosh_app::editor::ui::header_height(column - 2.0);
-    let at = Pos2::new(
-        212.0 + column * 3.0 + 14.0,
-        theme::MENU_BAR + theme::TOP_BAR + header + 22.0,
-    );
+    // Launching the fourth layer's slot works where it now is: its launch edge is in view.
+    let at = slot_rect(&harness, 3, 0).left_center() + Vec2::new(14.0, 0.0);
     harness.pointer(&model, at, None);
     harness.pointer(&model, at, Some(true));
     let out = harness.pointer(&model, at, Some(false));
@@ -928,14 +985,14 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
 fn the_detail_panel_pages_instead_of_cutting_its_effects_off() {
     use mosh_app::editor::ui::{DetailPage, detail_plan};
 
-    // The panel's inner width in the laptop's control window, browser open: 833 - 212 - 16.
-    let laptop = detail_plan(605.0);
+    // The panel's inner width in the laptop's control window, library open: 833 - 48 - 212 - 16.
+    let laptop = detail_plan(557.0);
     assert!(laptop.paged);
     for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
-        assert!(laptop.used(page) <= 605.0, "{page:?}: {} of 605", laptop.used(page));
+        assert!(laptop.used(page) <= 557.0, "{page:?}: {} of 557", laptop.used(page));
     }
-    // From the smallest window (800 wide, browser open: 572) up, whatever is shown fits.
-    for width in (572..=2000).step_by(4) {
+    // From the smallest window (800 wide, library open: 524) up, whatever is shown fits.
+    for width in (524..=2000).step_by(4) {
         let plan = detail_plan(width as f32);
         for page in [DetailPage::Parameters, DetailPage::Effects, DetailPage::Motion] {
             assert!(
@@ -1000,9 +1057,9 @@ fn browser_groups_fold_away() {
     harness.idle(&model);
     let open = vertices(&harness.idle(&model));
 
-    // A click on the first group's heading ("Classic", under the menu+top bars, tabs, and filter field)
-    // folds it: its rows are gone and the next group moves up.
-    let heading = Pos2::new(100.0, theme::MENU_BAR + theme::TOP_BAR + 72.0);
+    // A click on the first group's heading ("Classic", under the top bar and the filter field)
+    // folds it: its tiles are gone and the next group moves up.
+    let heading = Pos2::new(theme::RAIL + 100.0, theme::TOP_BAR + 48.0);
     harness.pointer(&model, heading, None);
     harness.pointer(&model, heading, Some(true));
     harness.pointer(&model, heading, Some(false));
@@ -1128,42 +1185,26 @@ fn session_mixer_footer_toggles_bypass_and_solo() {
     harness.idle(&model);
     harness.idle(&model);
 
-    // Pinned mixer footer sits at the bottom of the central Session panel (above the 268px detail
-    // panel and 26px status bar).
-    let central_bottom = 800.0 - 26.0 - 268.0;
-    let central_w = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
-    let col = ui::column_width(central_w, 4, true);
-    let footer_y = central_bottom - 18.0;
-    let strip_w = col - 2.0;
-    let btn_w = ((strip_w - 15.0) / 4.0).max(18.0);
-
-    // Click Bypass ("B") on layer 1.
-    let b_pos = Pos2::new(212.0 + 3.0 + btn_w * 0.5, footer_y);
-    harness.pointer(&model, b_pos, None);
-    harness.pointer(&model, b_pos, Some(true));
-    harness.pointer(&model, b_pos, Some(false));
+    // The mixer strip under layer 1's column: mute, solo, A/B, then the stop button the layout
+    // reports, four equal buttons 3 points apart.
+    let stop = harness.state.header_probe[0].planned.stop;
+    let step = stop.width() + 3.0;
+    let button = |index: f32| stop.center() - Vec2::new(step * (3.0 - index), 0.0);
+    click(&mut harness, &model, button(0.0));
     assert!(harness.state.layer_mix.bypass[0], "B button toggles layer 1 bypass");
     assert_eq!(
         std::mem::take(&mut harness.state.actions),
         vec![UiAction::SetLayerMix(harness.state.layer_mix)]
     );
 
-    // Click Solo ("S") on layer 1.
-    let s_pos = Pos2::new(212.0 + 3.0 + btn_w + 3.0 + btn_w * 0.5, footer_y);
-    harness.pointer(&model, s_pos, None);
-    harness.pointer(&model, s_pos, Some(true));
-    harness.pointer(&model, s_pos, Some(false));
+    click(&mut harness, &model, button(1.0));
     assert!(harness.state.layer_mix.solo[0], "S button toggles layer 1 solo");
     assert_eq!(
         std::mem::take(&mut harness.state.actions),
         vec![UiAction::SetLayerMix(harness.state.layer_mix)]
     );
 
-    // Click A/B Bus ("—") on layer 1 -> cycles to Deck A.
-    let bus_pos = Pos2::new(212.0 + 3.0 + (btn_w + 3.0) * 2.0 + btn_w * 0.5, footer_y);
-    harness.pointer(&model, bus_pos, None);
-    harness.pointer(&model, bus_pos, Some(true));
-    harness.pointer(&model, bus_pos, Some(false));
+    click(&mut harness, &model, button(2.0));
     assert_eq!(
         harness.state.layer_mix.bus[0],
         mosh_app::monitor::CrossfaderBus::A,
@@ -1215,8 +1256,8 @@ fn tabbed_browser_fx_and_context_inspector_tabs() {
     harness.state.detail_tab = DetailTab::Clip;
     harness.idle(&model);
     harness.idle(&model);
-    // Menu+top bar + inner margin (8) + tabs (22+4) + filter (~26+4) + hint (~26) + first FX row center (~17)
-    let fx_row = Pos2::new(100.0, theme::MENU_BAR + theme::TOP_BAR + 108.0);
+    // Top bar + inner margin (8) + filter (~26+4) + hint (~26) + first FX row center (~17)
+    let fx_row = Pos2::new(theme::RAIL + 100.0, theme::TOP_BAR + 82.0);
     harness.pointer(&model, fx_row, None);
     harness.pointer(&model, fx_row, Some(true));
     let out = harness.pointer(&model, fx_row, Some(false));
@@ -1390,11 +1431,15 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 24] = [
+    let shots: [Shot; 28] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-effects", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1920", (1920.0, 1080.0), View::Session, true, true, false),
+        ("perform-1474", (1474.0, 872.0), View::Session, true, true, false),
+        ("session-1474-stage", (1474.0, 872.0), View::Session, true, false, false),
         ("session-1280-reactive", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-motion", (1280.0, 800.0), View::Session, true, true, false),
         ("session-833-motion", (833.0, 827.0), View::Session, true, true, false),
@@ -1459,6 +1504,7 @@ fn screenshots() {
                 })
                 .expect("a beat motion");
         }
+        harness.state.perform_mode = name.starts_with("perform-");
         if name.ends_with("-master") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
         }
@@ -1542,7 +1588,6 @@ fn resizable_sections_drag_smoothly_and_settle_idle() {
     }
 
     let browser0 = harness.state.panel_rects[0].expect("browser rect");
-    let detail0 = harness.state.panel_rects[1].expect("detail rect");
     let monitor0 = harness.state.panel_rects[2].expect("monitor rect");
 
     // Drag a panel border from `from` to `to` in smooth pointer steps.
@@ -1594,14 +1639,20 @@ fn resizable_sections_drag_smoothly_and_settle_idle() {
         browser1.width()
     );
 
-    // 2. Grow detail panel taller by dragging its top edge up by 90px.
+    // 2. Grow detail panel taller by dragging its top edge up by 90px. It is a panel of its own
+    // only in a window too narrow for the right column.
+    let mut narrow = Harness::new((833.0, 827.0));
+    for _ in 0..4 {
+        narrow.idle(&model);
+    }
+    let detail0 = narrow.state.panel_rects[1].expect("detail rect");
     drag(
-        &mut harness,
+        &mut narrow,
         &model,
         Pos2::new(detail0.center().x, detail0.top() + 2.0),
         Pos2::new(detail0.center().x, detail0.top() - 88.0),
     );
-    let detail1 = harness.state.panel_rects[1].expect("detail resized");
+    let detail1 = narrow.state.panel_rects[1].expect("detail resized");
     assert!(
         detail1.height() > detail0.height() + 40.0,
         "detail did not grow taller: before={} after={}",
@@ -1648,32 +1699,17 @@ fn default_transition_controls_emit_commands() {
         harness.idle(&model);
     }
 
-    // Find the Master tab's "DEFAULT TRANSITION" segmented "Fade" button by scanning text/pos
-    // inside the detail panel, or click the "4b" quick beat preset chip.
-    let detail = harness.state.panel_rects[1].expect("detail rect");
-    // Column 2 (DEFAULT TRANSITION) starts after Column 1 (266px + GAP 12px + margin 8px ≈ 286px).
-    // Click across the Column 2 segmented kind strip (Fade = 2nd of 5 segments) and verify command.
-    let mut saw_default_tr = false;
-    for y_off in (52..=82).step_by(4) {
-        let p = Pos2::new(detail.left() + 350.0, detail.top() + y_off as f32);
-        harness.pointer(&model, p, Some(true));
-        let out = harness.pointer(&model, p, Some(false));
-        if out
-            .commands
-            .iter()
-            .any(|c| matches!(c, Command::SetDefaultTransition { .. }))
-        {
-            saw_default_tr = true;
-            for cmd in out.commands {
-                model.apply(cmd).expect("apply default transition command");
-            }
-            break;
+    // A kind and a length, each one click in the Master tab's "DEFAULT TRANSITION" section.
+    for label in ["Melt", "4b"] {
+        let commands = click_text(&mut harness, &model, label);
+        assert!(
+            commands.iter().any(|c| matches!(c, Command::SetDefaultTransition { .. })),
+            "clicking {label:?} did not emit Command::SetDefaultTransition: {commands:?}"
+        );
+        for command in commands {
+            model.apply(command).expect("apply default transition command");
         }
     }
-    assert!(
-        saw_default_tr,
-        "clicking the Master tab Default Transition control did not emit Command::SetDefaultTransition"
-    );
 }
 
 #[test]
@@ -1785,19 +1821,16 @@ fn midi_learn_mode_tap_tempo_and_crossfader_ui() {
 }
 
 #[test]
-fn delete_layer_button_next_to_stop_asks_for_confirmation() {
+fn the_delete_layer_button_asks_for_confirmation() {
     let mut model = demo_project();
     model.apply(Command::SelectView(View::Session)).expect("session");
     let mut harness = Harness::new((1280.0, 800.0));
     harness.idle(&model);
     harness.idle(&model);
 
-    // The `×` button sits immediately to the right of Stop in layer 2's header.
+    // The `×` button is on a row above the Stop button a hand reaches for during a show.
     let header = harness.state.header_probe[1];
-    assert!(
-        header.planned.remove.left() > header.planned.stop.right(),
-        "delete button should be directly beside stop"
-    );
+    assert!(header.planned.remove.bottom() < header.planned.stop.top());
     let del_pos = header.planned.remove.center();
     harness.pointer(&model, del_pos, None);
     harness.pointer(&model, del_pos, Some(true));
@@ -1893,20 +1926,11 @@ fn empty_session_slot_selection_and_ctrl_v_paste() {
         .name
         .clone();
 
-    // Compute layout coordinates for empty slot (layer=2, scene=0) and filled slot (layer=0, scene=0).
-    let top_h = theme::MENU_BAR + theme::TOP_BAR;
-    let central = 1280.0 - 212.0 - ui::monitor_dock_width(1280.0, true);
-    let column = ui::column_width(central, 4, true);
-    let header_h = ui::header_height(column - 2.0);
-    let slot_center = |layer: usize, scene: usize| {
-        Pos2::new(
-            212.0 + column * layer as f32 + column * 0.5,
-            top_h + header_h + 46.0 * scene as f32 + 22.0,
-        )
-    };
+    let slot_center =
+        |harness: &Harness, layer, scene| slot_rect(harness, layer, scene).center();
 
     // Single-click empty slot (2, 0): selects empty cell, selects layer 2, and selects scene 0.
-    let empty_pos = slot_center(2, 0);
+    let empty_pos = slot_center(&harness, 2, 0);
     harness.pointer(&model, empty_pos, None);
     harness.pointer(&model, empty_pos, Some(true));
     let click_out = harness.pointer(&model, empty_pos, Some(false));
@@ -1938,13 +1962,13 @@ fn empty_session_slot_selection_and_ctrl_v_paste() {
     );
 
     // Clicking empty slot (2, 1) selects it, and then clicking filled slot (0, 0) clears it.
-    let empty2 = slot_center(2, 1);
+    let empty2 = slot_center(&harness, 2, 1);
     harness.pointer(&model, empty2, None);
     harness.pointer(&model, empty2, Some(true));
     harness.pointer(&model, empty2, Some(false));
     assert_eq!(harness.state.selected_empty_cell, Some((2, 1)));
 
-    let filled = slot_center(0, 0);
+    let filled = slot_center(&harness, 0, 0);
     harness.pointer(&model, filled, None);
     harness.pointer(&model, filled, Some(true));
     harness.pointer(&model, filled, Some(false));
@@ -1967,9 +1991,9 @@ fn timeline_right_click_empty_lane_space_captures_ppq_and_shows_add_menu() {
     harness.idle(&model);
     harness.idle(&model);
 
-    let timeline_left = 212.0 + 178.0;
-    let lanes_top = theme::MENU_BAR + theme::TOP_BAR + 44.0;
-    let lane0_y = lanes_top + 35.0;
+    let timeline_left = LEFT + 178.0;
+    let lanes_top = theme::TOP_BAR + 44.0;
+    let lane0_y = lanes_top + harness.state.lane_h * 0.5;
     let empty_x = timeline_left + 14.0 * (118.0 - 100.0);
     let empty_pos = Pos2::new(empty_x, lane0_y);
 
@@ -2051,7 +2075,7 @@ fn timeline_right_click_empty_lane_space_captures_ppq_and_shows_add_menu() {
     harness.state.scroll_beats = 0.0;
     harness.state.selected_layer = 0;
     harness.idle(&model);
-    let lane1_block = Pos2::new(timeline_left + 14.0 * 24.0, lanes_top + 70.0 + 35.0);
+    let lane1_block = Pos2::new(timeline_left + 14.0 * 24.0, lanes_top + harness.state.lane_h * 1.5);
     harness.pointer(&model, lane1_block, None);
     harness.pointer(&model, lane1_block, Some(true));
     let out = harness.pointer(&model, lane1_block, Some(false));
@@ -2336,7 +2360,7 @@ fn panels_never_resize_themselves() {
             harness.idle(&model);
             harness.idle(&model);
             let strip = if quickstart { theme::QUICKSTART } else { 0.0 };
-            let top = theme::MENU_BAR + theme::TOP_BAR + strip;
+            let top = theme::TOP_BAR + strip;
             let detail = harness.state.panel_rects[1].expect("detail");
             let left = detail.top() - top;
             assert!(left >= 180.0, "{height}: {left} px left for the Session");
@@ -2353,48 +2377,53 @@ fn panels_never_resize_themselves() {
 /// a source chip, a shape, a depth fader and a position fader each land as one command.
 #[test]
 fn the_motion_page_edits_stage_position_and_beat_motion() {
-    use mosh_app::editor::ui::{DetailPage, detail_plan};
+    use mosh_app::editor::ui::DetailPage;
     use mosh_core::{AudioModSource, TransformMotionMode};
 
     let mut model = demo_project();
     let clip_id = model.selected().expect("selected clip");
-    let mut harness = Harness::new((1280.0, 800.0));
+    let mut harness = Harness::new((1280.0, 1100.0));
     harness.state.detail_page = DetailPage::Motion;
     harness.idle(&model);
     harness.idle(&model);
 
-    // Three equal columns beside the clip column: position, drive, depth.
-    let detail = harness.state.panel_rects[1].expect("detail rect");
-    let inner = detail.shrink(8.0);
-    let plan = detail_plan(inner.width());
-    assert!(!plan.paged && !plan.motion_inline(), "1280 wide: Motion is a page");
-    let region = plan.motion_page();
-    let side = ((region - 24.0) / 3.0).floor();
-    let left = inner.left() + plan.clip + 12.0;
-    let columns = [left, left + side + 12.0, left + (side + 12.0) * 2.0];
+    // Three sections one under the other in the right column: position, drive, depth.
+    let inner = harness.state.panel_rects[1].expect("detail rect").shrink(8.0);
+    let out = harness.idle(&model);
+    let top = |text: &str| out.find_text(text).unwrap_or_else(|| panic!("{text:?}")).bottom();
+    let (position, drive, depth) =
+        (top("STAGE POSITION"), top("BEAT MOTION"), top("MOTION DEPTH"));
+    let sections = [
+        position + 4.0..drive - 16.0,
+        drive + 4.0..depth - 16.0,
+        depth + 4.0..inner.bottom(),
+    ];
 
-    // Click a grid of points in `column`, applying what each click emits.
-    let sweep = |model: &mut EditorModel, harness: &mut Harness, column: f32, fx: &[f32]| {
-        for y_off in (48..=200).step_by(6) {
-            for share in fx {
-                let p = Pos2::new(column + side * share, detail.top() + y_off as f32);
-                let down = harness.pointer(model, p, Some(true));
-                model.apply_all(down.commands);
-                let up = harness.pointer(model, p, Some(false));
-                model.apply_all(up.commands);
-            }
+    // Click down one section, applying what each click emits.
+    let sweep = |model: &mut EditorModel,
+                 harness: &mut Harness,
+                 section: &std::ops::Range<f32>,
+                 share: f32| {
+        let mut y = section.start;
+        while y < section.end {
+            let p = Pos2::new(inner.left() + inner.width() * share, y);
+            let down = harness.pointer(model, p, Some(true));
+            model.apply_all(down.commands);
+            let up = harness.pointer(model, p, Some(false));
+            model.apply_all(up.commands);
+            y += 6.0;
         }
     };
 
-    // Drive column, right-hand side: the "Mid" and "Onset" chips, then "Wiggle".
-    sweep(&mut model, &mut harness, columns[1], &[0.85]);
+    // Drive section, right-hand side: the "Mid" and "Onset" chips, then "Wiggle".
+    sweep(&mut model, &mut harness, &sections[1], 0.85);
     let motion = model.clip(clip_id).expect("clip").transform_react;
     assert_eq!(motion.mode, TransformMotionMode::Wiggle, "{motion:?}");
     assert_eq!(motion.source, AudioModSource::Onset, "{motion:?}");
 
-    // Depth column: every fader clicked three quarters of the way along is a positive depth,
+    // Depth section: every fader clicked three quarters of the way along is a positive depth,
     // and Variability and Smooth follow the hand.
-    sweep(&mut model, &mut harness, columns[2], &[0.75]);
+    sweep(&mut model, &mut harness, &sections[2], 0.75);
     let motion = model.clip(clip_id).expect("clip").transform_react;
     for depth in [motion.move_x, motion.move_y, motion.scale, motion.rotation] {
         assert!((depth - 0.5).abs() < 0.08, "{motion:?}");
@@ -2403,9 +2432,9 @@ fn the_motion_page_edits_stage_position_and_beat_motion() {
     assert!((motion.smooth - 0.75).abs() < 0.05, "{motion:?}");
     assert!(!motion.is_inactive());
 
-    // Position column: a click left of centre on each fader moves the clip up and left, shrinks
+    // Position section: a click left of centre on each fader moves the clip up and left, shrinks
     // it and turns it anticlockwise.
-    sweep(&mut model, &mut harness, columns[0], &[0.2]);
+    sweep(&mut model, &mut harness, &sections[0], 0.2);
     let xf = model.clip(clip_id).expect("clip").transform;
     assert!(xf.x < -0.1 && xf.y < -0.1 && xf.scale < 0.9 && xf.rotation < -10.0, "{xf:?}");
 }
@@ -2708,13 +2737,13 @@ fn status_bar_severity_recording_coexistence_midi_warn_and_narrow_setup_power() 
         "clicking 'No MIDI device — Setup' must emit RefreshDevices"
     );
 
-    // (c) At 833 px width, Setup ("Set") and Power ("ECO") buttons render and are clickable.
+    // (c) At 833 px width, the rail's Setup and the Power ("ECO") buttons render and are clickable.
     let mut narrow = Harness::new((833.0, 827.0));
     narrow.idle(&model);
     let out = narrow.idle(&model);
     let set_rect = out
-        .find_text("Set")
-        .expect("compact Setup ('Set') button must render at 833 px");
+        .find_text("Setup")
+        .expect("the rail's Setup button must render at 833 px");
     let pwr_rect = out
         .find_text("ECO")
         .expect("Power ('ECO') button must render at 833 px");
@@ -2722,10 +2751,10 @@ fn status_bar_severity_recording_coexistence_midi_warn_and_narrow_setup_power() 
     narrow.pointer(&model, set_rect.center(), None);
     narrow.pointer(&model, set_rect.center(), Some(true));
     narrow.pointer(&model, set_rect.center(), Some(false));
-    assert!(narrow.state.settings_open, "clicking 'Set' at 833 px must open Settings");
+    assert!(narrow.state.settings_open, "clicking Setup at 833 px must open Settings");
     assert!(
         std::mem::take(&mut narrow.state.actions).contains(&UiAction::RefreshDevices),
-        "clicking 'Set' must emit RefreshDevices"
+        "clicking Setup must emit RefreshDevices"
     );
 
     narrow.state.settings_open = false;

@@ -443,6 +443,130 @@ fn ghost_body(
     ink
 }
 
+/// Three lines, "menu", centred in `rect`.
+pub fn menu_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    for dy in [-4.5, 0.0, 4.5] {
+        painter.rect_filled(
+            Rect::from_center_size(rect.center() + Vec2::new(0.0, dy), Vec2::new(14.0, 1.6)),
+            0.8,
+            color,
+        );
+    }
+}
+
+/// The library's icons, drawn in an 18 point box centred in `rect`.
+///
+/// A picture: a frame with a wave in it.
+pub fn visuals_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let (c, stroke) = (rect.center(), Stroke::new(1.5, color));
+    let frame = Rect::from_center_size(c, Vec2::new(18.0, 14.0));
+    painter.rect_stroke(frame, 3.0, stroke, StrokeKind::Inside);
+    let wave = [(-6.0, 3.0), (-2.5, -1.5), (0.5, 1.5), (3.0, -2.5), (6.0, 2.0)];
+    painter.add(Shape::line(
+        wave.iter().map(|(x, y)| c + Vec2::new(*x, *y)).collect(),
+        stroke,
+    ));
+}
+
+/// Effects: three sliders.
+pub fn effects_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let (c, stroke) = (rect.center(), Stroke::new(1.5, color));
+    for (dx, knob) in [(-6.0, 2.5), (0.0, -3.0), (6.0, 1.0)] {
+        painter.line_segment([c + Vec2::new(dx, -7.0), c + Vec2::new(dx, 7.0)], stroke);
+        painter.circle_filled(c + Vec2::new(dx, knob), 2.8, color);
+    }
+}
+
+/// Songs: a note.
+pub fn songs_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let (c, stroke) = (rect.center(), Stroke::new(1.6, color));
+    let (left, right) = (c.x - 3.0, c.x + 6.0);
+    painter.line_segment([Pos2::new(left, c.y - 6.0), Pos2::new(left, c.y + 5.0)], stroke);
+    painter.line_segment([Pos2::new(right, c.y - 8.0), Pos2::new(right, c.y + 3.0)], stroke);
+    painter.line_segment(
+        [Pos2::new(left, c.y - 6.0), Pos2::new(right, c.y - 8.0)],
+        Stroke::new(3.0, color),
+    );
+    painter.circle_filled(Pos2::new(left - 2.4, c.y + 5.0), 3.0, color);
+    painter.circle_filled(Pos2::new(right - 2.4, c.y + 3.0), 3.0, color);
+}
+
+/// Presets: a bookmark.
+pub fn presets_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let points = [(-5.0, -7.5), (5.0, -7.5), (5.0, 7.5), (0.0, 3.0), (-5.0, 7.5)];
+    painter.add(Shape::closed_line(
+        points.iter().map(|(x, y)| c + Vec2::new(*x, *y)).collect(),
+        Stroke::new(1.5, color),
+    ));
+}
+
+/// The show's file: a folder.
+pub fn show_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let points = [
+        (-8.0, -6.0),
+        (-2.5, -6.0),
+        (-0.5, -3.5),
+        (8.0, -3.5),
+        (8.0, 6.5),
+        (-8.0, 6.5),
+    ];
+    painter.add(Shape::closed_line(
+        points.iter().map(|(x, y)| c + Vec2::new(*x, *y)).collect(),
+        Stroke::new(1.5, color),
+    ));
+}
+
+/// Setup: a gear.
+pub fn setup_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    for tooth in 0..8 {
+        let dir = Vec2::angled(tooth as f32 * std::f32::consts::FRAC_PI_4);
+        painter.line_segment([c + dir * 5.5, c + dir * 8.0], Stroke::new(2.6, color));
+    }
+    painter.circle_stroke(c, 5.2, Stroke::new(1.6, color));
+    painter.circle_filled(c, 1.8, color);
+}
+
+/// `texture` filling `rect`: scaled until nothing is left bare, cropped evenly at the sides that
+/// stick out, with the tile's round corners. `aspect` is the picture's width over its height.
+pub fn cover_image(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture: egui::TextureId,
+    aspect: f32,
+    corners: impl Into<egui::CornerRadius>,
+    tint: Color32,
+) {
+    let want = rect.width() / rect.height().max(1.0);
+    let (u, v) = if want < aspect {
+        ((1.0 - want / aspect) * 0.5, 0.0)
+    } else {
+        (0.0, (1.0 - aspect / want) * 0.5)
+    };
+    let uv = Rect::from_min_max(Pos2::new(u, v), Pos2::new(1.0 - u, 1.0 - v));
+    painter.add(egui::epaint::RectShape::filled(rect, corners, tint).with_texture(texture, uv));
+}
+
+/// A shade from nothing at the top of `rect` to `alpha` of black at its bottom, so that a name
+/// can be read on any picture.
+pub fn shade_up(painter: &egui::Painter, rect: Rect, alpha: f32) {
+    let mut mesh = egui::Mesh::default();
+    let dark = theme::alpha(Color32::BLACK, alpha);
+    for (pos, color) in [
+        (rect.left_top(), Color32::TRANSPARENT),
+        (rect.right_top(), Color32::TRANSPARENT),
+        (rect.right_bottom(), dark),
+        (rect.left_bottom(), dark),
+    ] {
+        mesh.colored_vertex(pos, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Two bars, "pause", centred in `rect`.
 pub fn pause_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     for dx in [-2.5, 2.5] {

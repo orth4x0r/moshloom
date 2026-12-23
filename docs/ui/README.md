@@ -8,73 +8,73 @@ The pictures here are not photographs of a window. `tests/ui.rs` builds the real
 and rasterises egui's triangles on the CPU (`cargo test -p mosh-app --test ui screenshots`), with
 a made-up show and made-up thumbnails. Nothing on this page has been seen in a real window yet.
 
-![Session view](session-1280.png)
+![Deck](session-1280.png)
 
-![Arrangement view](arrangement-1280.png)
+![Timeline](arrangement-1280.png)
 
 ## Layout
 
-    +----------------------------------------------------------------------------------+
-    | top bar: view | show mode | source | BPM | bar.beat | song | intensity | events  |
-    |                                                    frame ms | preview | stage | ? |
-    +-----------+----------------------------------------------------------------------+
-    | browser   |  ARRANGEMENT (timeline)  or  SESSION (clip grid)        Tab toggles  |
-    |  (B)      |                                                                      |
-    |           +----------------------------------------------------------------------+
-    |           |  detail: the selected clip                              Shift+Tab    |
-    +-----------+----------------------------------------------------------------------+
-    | Browser | last message / hint                  APC | launch on: now beat bar phrase | Detail |
-    +----------------------------------------------------------------------------------+
+    +---------------------------------------------------------------------------------------+
+    | menu + show | Deck / Timeline / Perform | stage follows | source | BPM | bar | song    |
+    |                                                    | energy | events | output | ?       |
+    +------+------------+------------------------------------------------+------------------+
+    | rail | library    |  DECK (clip grid)  or  TIMELINE    Tab toggles  |  stage preview   |
+    |      | drawer     |                                                |  blackout freeze |
+    |      | (B)        |  layer headers stay on top                     |  master, A - B   |
+    |      |            |  slots, filled with a picture of the clip      +------------------+
+    |      |            |                                                |  inspector:      |
+    |      |            |                                                |  Clip | Layer |  |
+    | set- |            |  mixer stays at the bottom                     |  Master          |
+    | up   |            |                                                |  (Shift+Tab)     |
+    +------+------------+------------------------------------------------+------------------+
+    | undo redo save power | last message          | MIDI  APC | launch on ... | Stage Inspector |
+    +---------------------------------------------------------------------------------------+
+
+Under 1020 points wide (the control window beside the stage on a laptop is 833) the right column
+gives way: the inspector is a panel under the grid and the stage's controls are one strip.
+
+**One bar on top.** There is no menu bar. The menu button at the left carries the show's name
+(with an amber dot while it has unsaved changes) and opens File, Edit, View, Output and Help. To
+its right, the questions of a rehearsal: which view, what drives the show, is Live connected, how
+fast, where, which song, how loud does the analysis think it is, did it just see a build, a drop
+or a breakdown. A narrow window drops the frame times, the preview switch, the `?` button and the
+song, in that order (`top_bar_plan`), and shortens labels; it never overlaps.
+
+**The library** (left) is a rail of icons and a drawer. The rail is always there: Visuals, FX,
+Songs, Presets, Show, and Setup at the bottom. A click opens that drawer, a click on the lit one
+closes it (`B` does too), and the grid takes the room. Visuals are pictures, grouped as
+`mosh_visuals::catalog` groups them, so a scene another lane adds appears with no UI change. Drag
+one onto a slot or a lane to make a clip.
 
 **Two main views, `Tab` toggles**, as in Live.
 
-- **Arrangement** is the timeline that follows Live's playhead: a ruler in bars, song markers,
-  one lane per layer, clips as coloured blocks with a picture of what they show. It keeps what
-  made the web version easy: click a block and it is in the detail panel. Blocks are dragged to
-  move and dragged by an edge to resize, snapping to bar lines through the time-signature map
-  (Alt places freely). A block dropped on another trims, splits or replaces it, as in Live.
-  Nothing is edited while the mouse is down: the drag is a ghost, the edit is one command on
-  release, and one undo step.
-- **Session** is the clip grid: columns are layers, rows are scenes. The triangle at the left of
-  a slot launches it, the rest of the slot selects it. The scene column launches a row (keys
-  `1`-`9`), the square in a layer's header stops it, `0` stops everything.
+- **Deck** is the clip grid: columns are layers, rows are scenes. The triangle at the left of a
+  slot launches it, the rest of the slot selects it. A layer's number, kind and delete button are
+  its header; blend, opacity, mute, solo, A/B and stop are its mixer strip. Header and mixer stay
+  put while the scenes scroll between them, and the rows grow to fill a tall window.
+- **Timeline** follows Live's playhead: a ruler in bars, song markers, one lane per layer, clips
+  as strips of film of what they show. The lanes share the height. Blocks are dragged to move and
+  dragged by an edge to resize, snapping to bar lines through the time-signature map (Alt places
+  freely). A block dropped on another trims, splits or replaces it, as in Live. Nothing is edited
+  while the mouse is down: the drag is a ghost, the edit is one command on release, and one undo
+  step.
 
-**The top bar** answers, left to right, the questions of a rehearsal: which view, what drives
-the show, is Live connected, how fast, where, which song, how loud does the analysis think it
-is (the meter is the continuous intensity, the four pips the level 1-4), did it just see a build,
-a drop or a breakdown (the lamps light on the event and fade over 1.5 s), is the frame inside
-its budget (the numbers turn yellow over 6 ms GPU or 2 ms CPU). A narrow window drops the brand,
-the song, the frame times and the preview, in that order (`top_bar_plan`), and shortens labels;
-it never overlaps.
-
-**The browser** (left, `B`) holds what a show is built from, grouped as
-`mosh_visuals::catalog` groups it, so a scene another lane adds appears with no UI change. Drag
-a visualizer or a preset onto a session slot or an arrangement lane to make a clip; double-click
-to use it for the selected clip. Below: the show's file (new, open, save, recent) and the
-Live-set import.
-
-**The detail panel** (bottom, `Shift+Tab`) is the selected clip, left to right in the order a
-look is built: picture, name, visualizer, seed (the die rolls one), palette, the media source
-for the visualizers that have one (a video path, a camera, words); the eight parameters by name
-with the range each moves in at the chosen intensity level and that level's beat pulse; effect
-chips with amount and parameter; transition in and follow action.
-
-**A layer's header** is the same in both views: number (lit while the layer plays), kind
-(Visualizer / Video / Adjustment / Mask), blend, opacity, stop. An adjustment layer is hatched
-(it lies over what is below), a mask layer has a dashed outline (a stencil), in the header, the
-slots and the lane.
+**The right column** is what is on stage and what is selected, one above the other, so the effect
+of a slider is seen beside the slider. The preview, blackout, freeze, master and crossfader never
+scroll away. Under them the inspector: *Clip* (its pages are Look, Effects and Motion), *Layer*,
+and *Master* (datamosh, default transition, output routing, recording, audio).
 
 ## Decisions, and why
 
 - **View and show mode are two controls with different words.** The view is what you look at
-  (Arrangement / Session). The mode is what drives the stage, and it is labelled by what it does:
-  *Follow* (the timeline follows Live), *Manual* (clips launched by hand), *Autopilot*. Two
-  switches both saying "Arrangement / Session" next to each other is the mistake this avoids;
-  the hover text names the mode in the project's terms.
+  (Deck / Timeline). The mode is what drives the stage, under the caption *Stage follows*:
+  *Timeline*, *Manual* (clips launched by hand) or *Auto-DJ*.
+- **The interface is grey, the show is in colour.** Surfaces are neutral greys, so the only
+  colours on screen are the clips' pictures and the few that mean something.
 - **One accent colour means "live".** Playing slots, the playhead, lit lamps, the level meter,
   the current song marker. A queued launch, of a clip or of a whole scene, blinks amber until its
   bar line, so what is on stage and what comes next are never the same colour; a queued stop
-  blinks red. Clip colours are data: a hue per visualizer, the same in the browser, the grid and the
+  blinks red. Clip colours are data: a hue per visualizer, the same in the library, the grid and the
   timeline. Text is at least 7:1 on every surface, dim text and the accent at least 4.5:1
   (tested).
 - **A slider of a clip that is on stage moves the stage at once.** The project still lands on
@@ -101,21 +101,19 @@ slots and the lane.
   off. Thumbnails are drawn one per stage frame, none in the renderer's first 30 frames, and add
   about 0.06 ms to the frame that carries one. Neither runs while the control window is
   minimised.
-- **A layer header's controls have their own rectangles** and stay in them: number, kind and
-  stop on one row, blend and opacity on the next. The opacity is a thin bar with the percentage
-  in it (drag sideways, double-click for 100%). In a narrow column the pickers show short names
-  ("Adjust", "Luma") with the full ones in the list and the hover text; a clip name that does
-  not fit ends in an ellipsis and is one hover away.
+- **A layer's controls have their own rectangles** and stay in them (`column_layout` in the Deck,
+  `header_layout` in the Timeline). The opacity is a bar with the percentage in it (drag sideways,
+  double-click for 100%). In a narrow column the pickers show short names ("Adjust", "Luma") with
+  the full ones in the list, and the delete button moves from the header to the opacity's row; a
+  clip name that does not fit ends in an ellipsis and is one hover away.
 - **Every layer is in view.** The layer columns share what the scene column leaves. On the
-  reference laptop (the control window is 833 points wide, the browser open) four layers get
-  120 points each: the scene column slims to 104 and a header narrower than 150 stacks its
-  controls on three rows (number and kind, blend, opacity and stop). Only below 104 points a
-  column do the layers scroll sideways, under a scene column that stays put.
-- **The detail panel never cuts a column off.** With 1052 points or more it shows its four
-  columns side by side. Narrower, it shows the clip column and one page beside it, chosen by a
-  switch at the bottom of the clip column: *Parameters*, or *Effects* (effects, transition,
-  follow action). Both pages fit from the smallest window up; nothing scrolls sideways.
-- **The browser's groups fold.** Each catalog group (Classic, Layers, each style pack) is a
+  reference laptop (the control window is 833 points wide, the library open) four layers get
+  about 108 points each: the scene column slims to 104 and the mixer stacks on three rows. Only
+  below 104 points a column do the layers scroll sideways, beside a scene column that stays put.
+- **The inspector never cuts a column off.** In the right column its sections are stacked and the
+  panel scrolls. Under the grid, in a narrow window, it shows the clip column and one page beside
+  it (Controls, Effects or Motion), and every page fits from the smallest window up.
+- **The library's groups fold.** Each catalog group (Classic, Layers, each style pack) is a
   heading with its count; a click folds it away, and a filter looks inside folded groups too.
 - **The budget lines are about a running show.** The 120 frames after the renderer is built
   are reported once, as a warm-up line with their mean and worst frame, and the budget's
@@ -125,14 +123,14 @@ slots and the lane.
 
 | key | does |
 | --- | --- |
-| `Tab` | Arrangement / Session |
-| `Shift+Tab` | detail panel |
-| `B` | browser |
+| `Tab` | Timeline / Deck |
+| `Shift+Tab` | inspector |
+| `B` | library drawer |
 | `P` | stage preview |
 | `?` or `F1` | shortcuts overlay |
 | `1`-`9`, `0` | launch a scene, stop every layer |
 | `Enter` | launch the selected slot |
-| `M` | show mode: Follow, Manual, Autopilot |
+| `M` | show mode: Timeline, Manual, Auto-DJ |
 | `L` | lock automation |
 | `F` | timeline follows the playhead |
 | `Ctrl+D`, `Delete` | duplicate / remove the selected block (or empty the slot) |
@@ -148,15 +146,19 @@ is 833 points), four layers:
 
 ![833 points wide](session-833.png)
 
-The same window with the detail panel on its Effects page:
+The same window with the inspector on its Effects page:
 
 ![Effects page](session-833-effects.png)
 
-The browser with every group open, in a tall window:
+The library with every group open, in a tall window:
 
-![Browser groups](browser-packs.png)
+![Library groups](browser-packs.png)
 
-![Arrangement at 1920x1080](arrangement-1920.png)
+Maximised on the laptop, with the inspector closed: the stage's controls get the whole column.
+
+![Deck, maximised on the laptop](session-1474-stage.png)
+
+![Timeline at 1920x1080](arrangement-1920.png)
 
 ![800x600, the smallest window](arrangement-800.png)
 

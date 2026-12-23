@@ -1,18 +1,20 @@
 //! The Session view: the clip grid. Columns are layers, rows are scenes.
 //!
 //! ```text
-//! | layer 1      | layer 2      | + |  SCENES        |
-//! | kind  blend  | kind  blend  |   |                |
+//! | 1 Visual   x | 2 Visual   x | + |  SCENES        |   the layers: pinned
 //! |--------------|--------------|---|----------------|
-//! | > tunnel     | > fluid      |   | > 1  intro     |   click the triangle: launch
-//! | > loom       |   (empty)    |   | > 2  verse     |   click the name: select and edit
+//! | >  .  .  .   | >  .  .  .   |   | > 1  intro     |   click the left edge: launch
+//! |    picture   |    picture   |   |                |   click the picture: select and edit
+//! |    tunnel    |    fluid     |   | > 2  verse     |
 //! |--------------|--------------|---|----------------|
-//! |   stop       |   stop       |   |   stop all     |
+//! | Normal  100% | Add      80% |   |  stop all      |   the mixer: pinned
+//! | M  S  A/B  o | M  S  A/B  o |   |  + scene       |
 //! ```
 //!
-//! A slot shows what it is doing in the one accent colour: a playing slot has a lit launch
-//! button and an accent frame, a queued one blinks until its bar line, a stopping one blinks
-//! red. The same states light the APC mini's pads (`crate::leds`).
+//! A slot is the picture of its clip, as large as the window allows: the rows share the height
+//! there is. What a slot is doing is said in one colour: a playing slot has a lit launch edge and
+//! an accent frame, a queued one blinks until its bar line, a stopping one blinks red. The same
+//! states light the APC mini's pads (`crate::leds`).
 
 use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
 use mosh_core::{BlendMode, ControlEvent, LaunchQuantize, Layer, LayerKind};
@@ -25,8 +27,15 @@ use crate::editor::ui::{
 };
 use crate::monitor::CrossfaderBus;
 
-const CELL: f32 = 46.0;
-const MIXER_H: f32 = 30.0;
+/// A row of the grid is at least this tall, and never taller than [`MAX_CELL`]: between the two
+/// the scenes share the height of the window.
+const MIN_CELL: f32 = 56.0;
+const MAX_CELL: f32 = 104.0;
+/// The pinned layer header: number, kind, delete.
+const HEAD_H: f32 = 36.0;
+/// One row of the mixer under the grid, and the gap between two.
+const MIXER_ROW: f32 = 24.0;
+const MIXER_GAP: f32 = 4.0;
 const ADD: f32 = 30.0;
 const LAUNCH: f32 = 30.0;
 /// A launch button is the left end of its card: rounded there, square where the card goes on.
@@ -44,7 +53,7 @@ const MAX_COLUMN: f32 = 240.0;
 /// A column at least this wide has its header on two rows; a narrower one stacks it on three.
 pub const TWO_ROW_COLUMN: f32 = 150.0;
 /// A view narrower than this gets the narrow scene column.
-const NARROW_VIEW: f32 = 760.0;
+const NARROW_VIEW: f32 = 680.0;
 
 /// The scene column's width in a view `width` wide: room for a scene's name where there is
 /// room, the launch button and a short name where the layers need the space.
@@ -61,7 +70,19 @@ pub fn column_width(width: f32, layers: usize, can_add: bool) -> f32 {
         .clamp(MIN_COLUMN, MAX_COLUMN)
 }
 
-/// The height of a layer header in a column `column` wide.
+/// The height of a row of clips when `scenes` of them have `height` to share.
+pub fn cell_height(height: f32, scenes: usize) -> f32 {
+    (height / scenes.max(1) as f32).floor().clamp(MIN_CELL, MAX_CELL)
+}
+
+/// The height of the mixer under columns `column` wide: a narrow one gives the blend picker and
+/// the opacity a row each.
+fn mixer_height(column: f32) -> f32 {
+    let rows = if column >= TWO_ROW_COLUMN { 2.0 } else { 3.0 };
+    MIXER_ROW * rows + MIXER_GAP * (rows + 1.0)
+}
+
+/// The height of a layer header in a Timeline lane `column` wide.
 pub fn header_height(column: f32) -> f32 {
     if column >= TWO_ROW_COLUMN { 66.0 } else { 96.0 }
 }
@@ -158,6 +179,63 @@ pub fn header_layout(rect: Rect) -> HeaderRects {
         blend,
         opacity,
     }
+}
+
+/// A Session column's controls: number, kind and delete in its header at the top, blend, opacity
+/// and stop in its mixer strip at the bottom (which also gets the mute, solo and A/B buttons, see
+/// [`mix_buttons`]).
+pub fn column_layout(head: Rect, mixer: Rect) -> HeaderRects {
+    let inner = head.shrink2(Vec2::new(4.0, 5.0));
+    let badge = inner.with_max_x(inner.left() + 22.0);
+    let strip = mixer.shrink2(Vec2::new(4.0, MIXER_GAP));
+    let row = |index: f32| {
+        Rect::from_min_size(
+            strip.min + Vec2::new(0.0, (MIXER_ROW + MIXER_GAP) * index),
+            Vec2::new(strip.width(), MIXER_ROW),
+        )
+    };
+    let (blend, mut opacity, last) = if head.width() >= TWO_ROW_COLUMN - 2.0 {
+        let half = ((strip.width() - 3.0) * 0.5).floor();
+        (
+            row(0.0).with_max_x(strip.left() + half),
+            row(0.0).with_min_x(strip.left() + half + 3.0),
+            row(1.0),
+        )
+    } else {
+        (row(0.0), row(1.0), row(2.0))
+    };
+    // Under this a header has no room for "Visual" and a delete button both: delete then sits at
+    // the end of the opacity's row.
+    let mut kind = inner.with_min_x(badge.right() + 3.0);
+    let remove = if head.width() >= 130.0 {
+        let remove = inner.with_min_x(inner.right() - 22.0);
+        kind.max.x = remove.left() - 1.0;
+        remove
+    } else {
+        let remove = opacity.with_min_x(opacity.right() - 20.0);
+        opacity.max.x = remove.left() - 3.0;
+        remove
+    };
+    HeaderRects {
+        badge,
+        kind,
+        stop: mix_buttons(last)[3],
+        remove,
+        blend,
+        opacity,
+    }
+}
+
+/// Mute, solo, A/B and stop: four equal buttons across a mixer row.
+fn mix_buttons(row: Rect) -> [Rect; 4] {
+    const GAP: f32 = 3.0;
+    let width = (row.width() - GAP * 3.0) / 4.0;
+    std::array::from_fn(|i| {
+        Rect::from_min_size(
+            row.min + Vec2::new((width + GAP) * i as f32, 0.0),
+            Vec2::new(width, row.height()),
+        )
+    })
 }
 
 /// What a layer header actually drew, for the layout tests: the column and the rectangle each
@@ -319,10 +397,10 @@ fn blink(ui: &egui::Ui, reduced_motion: bool) -> bool {
 
 /// A layer's controls: its number, kind, blend, opacity, stop and delete (`×`) button, in `rect`.
 ///
-/// Shared by the Session column headers and the Arrangement lane headers, so a layer is edited
-/// the same way in both views. Every control is given its rectangle by [`header_layout`] and
-/// stays in it: a picker's label is shortened, then truncated, never allowed to push the
-/// control beside it out of the column.
+/// Shared by the Session columns and the Arrangement lane headers, so a layer is edited the same
+/// way in both views. Every control is given its rectangle by [`header_layout`] (a lane) or
+/// [`column_layout`] (a column) and stays in it: a picker's label is shortened, then truncated,
+/// never allowed to push the control beside it out of the column.
 pub(super) fn layer_header(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -332,6 +410,31 @@ pub(super) fn layer_header(
     state: &mut EditorUi,
     out: &mut Vec<Command>,
 ) {
+    let rects = header_layout(rect);
+    let kind = layer_identity(ui, rect, rects, index, layer, model, state, out);
+    let blend = layer_mix(ui, rects, index, layer, model, state, out);
+    state.header_probe.push(HeaderDrawn {
+        layer: index,
+        column: rect,
+        planned: rects,
+        kind,
+        blend,
+    });
+}
+
+/// Which layer this is: its number, kind and delete button, on its own coloured strip. Returns
+/// where the kind picker was drawn.
+#[allow(clippy::too_many_arguments)]
+fn layer_identity(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    rects: HeaderRects,
+    index: usize,
+    layer: &Layer,
+    model: &EditorModel,
+    state: &mut EditorUi,
+    out: &mut Vec<Command>,
+) -> Rect {
     let status = model.status();
     let playing = status.playing.get(index).copied().flatten().is_some();
     let can_delete = model.project().session.layers.len() > 1;
@@ -347,7 +450,6 @@ pub(super) fn layer_header(
         0.0,
         theme::alpha(theme::kind_color(layer.kind), if playing { 1.0 } else { 0.4 }),
     );
-    let rects = header_layout(rect);
 
     let badge_resp = ui
         .interact(rects.badge, ui.scope_id().with(("layer_badge", index)), Sense::click())
@@ -379,32 +481,6 @@ pub(super) fn layer_header(
         if playing { theme::ON_ACCENT } else { theme::TEXT },
     );
 
-    // A picker in exactly its rectangle: the button is that wide, and its label is cut to fit.
-    let picker = |ui: &mut egui::Ui,
-                  area: Rect,
-                  salt: &'static str,
-                  label: &str,
-                  tip: String,
-                  list: &mut dyn FnMut(&mut egui::Ui)|
-     -> Rect {
-        ui.scope_builder(
-            UiBuilder::new().max_rect(area).id_salt((salt, index)),
-            |ui| {
-                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
-                ui.spacing_mut().interact_size.y = area.height();
-                egui::ComboBox::from_id_salt(salt)
-                    .width(area.width())
-                    .truncate()
-                    .selected_text(label.to_string())
-                    .show_ui(ui, |ui| list(ui))
-                    .response
-                    .on_hover_text(tip)
-                    .rect
-            },
-        )
-        .inner
-    };
-
     let kind_label = if rects.kind.width() >= 104.0 {
         widgets::kind_label(layer.kind)
     } else {
@@ -413,7 +489,7 @@ pub(super) fn layer_header(
     let kind_rect = picker(
         ui,
         rects.kind,
-        "kind",
+        ("kind", index),
         kind_label,
         format!(
             "{}: {}",
@@ -433,6 +509,76 @@ pub(super) fn layer_header(
         },
     );
 
+    // Delete: quiet until the pointer is on it, and it asks first.
+    let del_resp = ui
+        .interact(
+            rects.remove,
+            ui.scope_id().with(("layer_delete", index)),
+            Sense::click(),
+        )
+        .on_hover_cursor(if can_delete {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        })
+        .on_hover_text(if can_delete {
+            format!("Delete Layer {}… (asks for confirmation)", index + 1)
+        } else {
+            "Cannot delete the last remaining layer".to_string()
+        });
+    let hot = can_delete && del_resp.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(rects.remove, theme::RADIUS, theme::DANGER_DIM);
+    }
+    widgets::close_icon(
+        ui.painter(),
+        rects.remove,
+        match (can_delete, hot) {
+            (false, _) => theme::SELECTED,
+            (true, true) => theme::DANGER,
+            (true, false) => theme::FAINT,
+        },
+    );
+    if can_delete && del_resp.clicked() {
+        state.confirm_delete_layer = Some(index);
+    }
+
+    header.context_menu(|ui| {
+        if ui.button(format!("Inspect Layer {}", index + 1)).clicked() {
+            state.selected_layer = index;
+            state.detail_tab = DetailTab::Layer;
+            ui.close();
+        }
+        if ui.button("Stop Layer").clicked() {
+            out.push(Command::StopLayer(index));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(can_delete, egui::Button::new(format!("Delete Layer {}…", index + 1)))
+            .clicked()
+        {
+            state.confirm_delete_layer = Some(index);
+            ui.close();
+        }
+    });
+    kind_rect
+}
+
+/// How a layer lands on the ones below, and its stop button. Returns where the blend picker was
+/// drawn.
+fn layer_mix(
+    ui: &mut egui::Ui,
+    rects: HeaderRects,
+    index: usize,
+    layer: &Layer,
+    model: &EditorModel,
+    state: &mut EditorUi,
+    out: &mut Vec<Command>,
+) -> Rect {
+    let status = model.status();
+    let playing = status.playing.get(index).copied().flatten().is_some();
     let (_, blend_name, blend_short) = BLENDS
         .iter()
         .find(|(mode, _, _)| *mode == layer.blend)
@@ -451,7 +597,7 @@ pub(super) fn layer_header(
     let blend_rect = picker(
         ui,
         rects.blend,
-        "blend",
+        ("blend", index),
         if rects.blend.width() >= 96.0 {
             blend_name
         } else {
@@ -506,7 +652,7 @@ pub(super) fn layer_header(
         ui,
         rects.stop,
         ("layer_stop", index),
-        theme::PANEL,
+        theme::RAISED,
         ink,
         widgets::stop_icon,
     )
@@ -516,68 +662,31 @@ pub(super) fn layer_header(
         state.selected_layer = index;
         out.push(Command::StopLayer(index));
     }
+    blend_rect
+}
 
-    // Delete, right next to Stop: quiet until the pointer is on it, and it asks first.
-    let del_resp = ui
-        .interact(
-            rects.remove,
-            ui.scope_id().with(("layer_delete", index)),
-            Sense::click(),
-        )
-        .on_hover_cursor(if can_delete {
-            egui::CursorIcon::PointingHand
-        } else {
-            egui::CursorIcon::Default
-        })
-        .on_hover_text(if can_delete {
-            format!("Delete Layer {}… (asks for confirmation)", index + 1)
-        } else {
-            "Cannot delete the last remaining layer".to_string()
-        });
-    let hot = can_delete && del_resp.hovered();
-    if hot {
-        ui.painter()
-            .rect_filled(rects.remove, theme::RADIUS, theme::DANGER_DIM);
-    }
-    widgets::close_icon(
-        ui.painter(),
-        rects.remove,
-        match (can_delete, hot) {
-            (false, _) => theme::SELECTED,
-            (true, true) => theme::DANGER,
-            (true, false) => theme::FAINT,
-        },
-    );
-    if can_delete && del_resp.clicked() {
-        state.confirm_delete_layer = Some(index);
-    }
-
-    header.context_menu(|ui| {
-        if ui.button(format!("Inspect Layer {}", index + 1)).clicked() {
-            state.selected_layer = index;
-            state.detail_tab = DetailTab::Layer;
-            ui.close();
-        }
-        if ui.button("Stop Layer").clicked() {
-            out.push(Command::StopLayer(index));
-            ui.close();
-        }
-        ui.separator();
-        if ui
-            .add_enabled(can_delete, egui::Button::new(format!("Delete Layer {}…", index + 1)))
-            .clicked()
-        {
-            state.confirm_delete_layer = Some(index);
-            ui.close();
-        }
-    });
-    state.header_probe.push(HeaderDrawn {
-        layer: index,
-        column: rect,
-        planned: rects,
-        kind: kind_rect,
-        blend: blend_rect,
-    });
+/// A picker in exactly its rectangle: the button is that wide, and its label is cut to fit.
+fn picker(
+    ui: &mut egui::Ui,
+    area: Rect,
+    salt: (&'static str, usize),
+    label: &str,
+    tip: String,
+    list: &mut dyn FnMut(&mut egui::Ui),
+) -> Rect {
+    ui.scope_builder(UiBuilder::new().max_rect(area).id_salt(salt), |ui| {
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+        ui.spacing_mut().interact_size.y = area.height();
+        egui::ComboBox::from_id_salt(salt)
+            .width(area.width())
+            .truncate()
+            .selected_text(label.to_string())
+            .show_ui(ui, |ui| list(ui))
+            .response
+            .on_hover_text(tip)
+            .rect
+    })
+    .inner
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
@@ -590,31 +699,36 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let add = if can_add { ADD } else { 0.0 };
     let column = column_width(area.width(), layers, can_add);
     let columns_width = column * layers as f32 + add;
-    let header_h = header_height(column - 2.0);
     let scenes_w = scene_width(area.width());
     let narrow = scenes_w < 130.0;
 
-    let footer_h = MIXER_H + 6.0;
-    let scroll_h = (area.height() - footer_h).max(0.0);
+    let mixer_h = mixer_height(column);
+    let grid_rect = Rect::from_min_max(
+        Pos2::new(area.left(), area.top() + HEAD_H),
+        Pos2::new(area.right(), (area.bottom() - mixer_h).max(area.top() + HEAD_H)),
+    );
+    let scroll_h = grid_rect.height();
+    let cell_h = cell_height(scroll_h - 4.0, grid.scenes.len());
     let scenes_x = (area.left() + columns_width).min(area.right() - scenes_w);
     let mut horiz_offset = 0.0_f32;
 
     // The rows scroll up and down as one. The layer columns scroll sideways on their own when
     // there are more of them than fit, so the scene column (the launch buttons) stays in view.
-    let grid_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), scroll_h));
     ui.scope_builder(UiBuilder::new().max_rect(grid_rect).id_salt("session_grid"), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("session_scroll")
             .max_height(scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let slots_bottom = header_h + CELL * grid.scenes.len() as f32;
-                let height = slots_bottom + 12.0;
+                let slots_bottom = cell_h * grid.scenes.len() as f32;
+                // A few points only where there is more to scroll to, or an empty grid's hint.
+                let hint = grid.scenes.is_empty() || project.clips.is_empty();
+                let height = slots_bottom + if hint { 32.0 } else { 2.0 };
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
                 let columns = Rect::from_min_max(
                     rect.min,
-                    Pos2::new(scenes_x - 4.0, rect.top() + slots_bottom + 8.0),
+                    Pos2::new(scenes_x - 4.0, rect.top() + slots_bottom.max(scroll_h)),
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(columns).id_salt("columns"), |ui| {
                     let h_out = egui::ScrollArea::horizontal()
@@ -622,82 +736,36 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(columns_width, columns.height() - 4.0),
+                                Vec2::new(columns_width, columns.height()),
                                 Sense::hover(),
                             );
                             let column_x = |layer: usize| rect.left() + column * layer as f32;
-                            // Column headers.
-                            for (index, layer) in grid.layers.iter().enumerate() {
-                                let header = Rect::from_min_size(
-                                    Pos2::new(column_x(index), rect.top()),
-                                    Vec2::new(column - 2.0, header_h - 2.0),
-                                );
-                                layer_header(
-                                    ui,
-                                    header,
-                                    index,
-                                    layer,
-                                    model,
-                                    state,
-                                    out,
-                                );
-                            }
-                            if can_add {
-                                let plus = Rect::from_min_size(
-                                    Pos2::new(column_x(layers) + 2.0, rect.top() + 6.0),
-                                    Vec2::splat(ADD - 6.0),
-                                );
-                                if widgets::icon_button(
-                                    ui,
-                                    plus,
-                                    "add_layer",
-                                    theme::RAISED,
-                                    theme::DIM,
-                                    widgets::plus_icon,
-                                )
-                                .on_hover_text("add a layer on top")
-                                .clicked()
-                                {
-                                    out.push(Command::AddLayer);
-                                }
-                            }
                             // The slots.
                             for (scene, row) in grid.scenes.iter().enumerate() {
-                                let y = rect.top() + header_h + CELL * scene as f32;
+                                let y = rect.top() + 2.0 + cell_h * scene as f32;
                                 for layer in 0..layers {
                                     let cell = Rect::from_min_size(
                                         Pos2::new(column_x(layer), y),
-                                        Vec2::new(column - 2.0, CELL - 2.0),
+                                        Vec2::new(column - 3.0, cell_h - 3.0),
                                     );
                                     if !ui.is_rect_visible(cell) {
                                         continue;
                                     }
                                     let clip = row.cells.get(layer).copied().flatten();
+                                    state.slot_probe.push((layer, scene, cell));
                                     slot(ui, state, model, cell, layer, scene, clip, out);
                                 }
                             }
                         });
                     horiz_offset = h_out.state.clamped_offset().x;
                 });
-                ui.painter().text(
-                    Pos2::new(scenes_x + 8.0, rect.top() + header_h - 12.0),
-                    Align2::LEFT_BOTTOM,
-                    if narrow {
-                        "SCENES 1–9"
-                    } else {
-                        "SCENES · KEYS 1–9"
-                    },
-                    theme::tiny(),
-                    theme::FAINT,
-                );
-
                 // The scene column.
                 for (scene, row) in grid.scenes.iter().enumerate() {
-                    let y = rect.top() + header_h + CELL * scene as f32;
+                    let y = rect.top() + 2.0 + cell_h * scene as f32;
                     // The scene's launch button.
                     let button = Rect::from_min_size(
                         Pos2::new(scenes_x, y),
-                        Vec2::new(scenes_w - 2.0, CELL - 2.0),
+                        Vec2::new(scenes_w - 2.0, cell_h - 3.0),
                     );
                     if !ui.is_rect_visible(button) {
                         continue;
@@ -813,12 +881,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         });
                 }
 
-                if grid.scenes.is_empty() || project.clips.is_empty() {
-                    let y = rect.top() + header_h + CELL * grid.scenes.len() as f32 + 4.0;
+                if hint {
+                    let y = rect.top() + slots_bottom;
                     ui.painter().text(
                         Pos2::new(rect.left() + 8.0, y + 6.0),
                         Align2::LEFT_TOP,
-                        "Drag a visualizer from the browser onto a slot to make a clip.",
+                        "Drag a visual from the library onto a slot to make a clip.",
                         theme::body(),
                         theme::DIM,
                     );
@@ -826,36 +894,67 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             });
     });
 
-    // Pinned Ableton-style mixer footer: per-layer Bypass (B), Solo (S), Stop + Stop all / + Scene.
-    let footer_rect = Rect::from_min_max(
-        Pos2::new(area.left(), area.bottom() - footer_h),
-        area.max,
-    );
-    ui.painter().rect_filled(footer_rect, 0.0, theme::PANEL);
+    // Pinned above and below the grid: who each layer is, and its mixer strip. Both move
+    // sideways with the columns.
+    let head_bar = area.with_max_y(grid_rect.top());
+    let mixer_bar = area.with_min_y(grid_rect.bottom());
+    for bar in [head_bar, mixer_bar] {
+        ui.painter().rect_filled(bar, 0.0, theme::PANEL);
+    }
     ui.painter()
-        .hline(footer_rect.x_range(), footer_rect.top(), theme::line());
-
-    let mixer_clip = Rect::from_min_max(
-        Pos2::new(footer_rect.left(), footer_rect.top() + 1.0),
-        Pos2::new((scenes_x - 4.0).max(footer_rect.left()), footer_rect.bottom()),
+        .hline(area.x_range(), mixer_bar.top(), theme::line());
+    ui.painter()
+        .hline(area.x_range(), head_bar.bottom() - 0.5, theme::line());
+    ui.painter().text(
+        Pos2::new(scenes_x + 8.0, head_bar.center().y),
+        Align2::LEFT_CENTER,
+        if narrow { "SCENES 1–9" } else { "SCENES · KEYS 1–9" },
+        theme::tiny(),
+        theme::FAINT,
     );
+
+    let columns_clip = area.with_max_x((scenes_x - 4.0).max(area.left()));
     let mut mix_changed = false;
-    ui.scope_builder(UiBuilder::new().max_rect(mixer_clip).id_salt("session_mixer_footer"), |ui| {
-        ui.set_clip_rect(mixer_clip.intersect(ui.clip_rect()));
-        for layer in 0..layers {
-            let x = footer_rect.left() + column * layer as f32 - horiz_offset;
-            let strip = Rect::from_min_size(
-                Pos2::new(x, footer_rect.top() + 4.0),
-                Vec2::new(column - 2.0, MIXER_H - 2.0),
+    ui.scope_builder(UiBuilder::new().max_rect(columns_clip).id_salt("session_strips"), |ui| {
+        ui.set_clip_rect(columns_clip.intersect(ui.clip_rect()));
+        let column_x = |layer: usize| area.left() + column * layer as f32 - horiz_offset;
+        if can_add {
+            let plus = Rect::from_min_size(
+                Pos2::new(column_x(layers) + 2.0, head_bar.top() + 6.0),
+                Vec2::splat(ADD - 6.0),
             );
-            if strip.right() <= mixer_clip.left() || strip.left() >= mixer_clip.right() {
+            if widgets::icon_button(
+                ui,
+                plus,
+                "add_layer",
+                theme::RAISED,
+                theme::DIM,
+                widgets::plus_icon,
+            )
+            .on_hover_text("add a layer on top")
+            .clicked()
+            {
+                out.push(Command::AddLayer);
+            }
+        }
+        for (layer, info) in grid.layers.iter().enumerate() {
+            let across = egui::Rangef::new(column_x(layer), column_x(layer) + column - 3.0);
+            let head = Rect::from_x_y_ranges(across, head_bar.y_range()).with_max_y(head_bar.bottom() - 1.0);
+            let strip = Rect::from_x_y_ranges(across, mixer_bar.y_range());
+            if strip.right() <= columns_clip.left() || strip.left() >= columns_clip.right() {
                 continue;
             }
+            let rects = column_layout(head, strip);
+
+            // The strip goes down before any control: in a narrow column delete sits on it too.
             let strip_resp = ui.interact(
                 strip,
                 ui.scope_id().with(("mixer_strip_bg", layer)),
                 Sense::click(),
             );
+            if strip_resp.clicked() {
+                state.selected_layer = layer;
+            }
             strip_resp.context_menu(|ui| {
                 if ui.button(format!("Inspect Layer {}", layer + 1)).clicked() {
                     state.selected_layer = layer;
@@ -879,32 +978,22 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 }
             });
             if state.selected_layer == layer {
-                ui.painter().rect_filled(strip, theme::RADIUS, theme::SLOT);
+                ui.painter()
+                    .rect_filled(strip.shrink2(Vec2::new(0.0, 1.0)), theme::RADIUS, theme::SLOT);
             }
+            let kind = layer_identity(ui, head, rects, layer, info, model, state, out);
+            let blend = layer_mix(ui, rects, layer, info, model, state, out);
+            state.header_probe.push(HeaderDrawn {
+                layer,
+                column: head.union(strip),
+                planned: rects,
+                kind,
+                blend,
+            });
+
             let idx = layer.min(7);
-            let pad = 3.0;
-            let gap = 3.0;
-            let btn_h = strip.height() - pad * 2.0;
-            let btn_w = ((strip.width() - pad * 2.0 - gap * 3.0) / 4.0).max(18.0);
-            let b_rect = Rect::from_min_size(
-                Pos2::new(strip.left() + pad, strip.top() + pad),
-                Vec2::new(btn_w, btn_h),
-            );
-            let s_rect = Rect::from_min_size(
-                Pos2::new(b_rect.right() + gap, strip.top() + pad),
-                Vec2::new(btn_w, btn_h),
-            );
-            let bus_rect = Rect::from_min_size(
-                Pos2::new(s_rect.right() + gap, strip.top() + pad),
-                Vec2::new(btn_w, btn_h),
-            );
-            let x_rect = Rect::from_min_size(
-                Pos2::new(bus_rect.right() + gap, strip.top() + pad),
-                Vec2::new(
-                    (strip.right() - pad - (bus_rect.right() + gap)).max(16.0),
-                    btn_h,
-                ),
-            );
+            let last = Rect::from_x_y_ranges(rects.blend.left()..=rects.stop.right(), rects.stop.y_range());
+            let [b_rect, s_rect, bus_rect, _] = mix_buttons(last);
             let bypassed = state.layer_mix.bypass[idx];
             let b_clicked = mix_pill(
                 ui,
@@ -972,40 +1061,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 state.selected_layer = layer;
                 mix_changed = true;
             }
-            if widgets::icon_button(
-                ui,
-                x_rect,
-                ("footer_stop", layer),
-                theme::RAISED,
-                theme::FAINT,
-                widgets::stop_icon,
-            )
-            .on_hover_text("stop clip on this layer")
-            .clicked()
-            {
-                state.selected_layer = layer;
-                out.push(Command::StopLayer(layer));
-            }
         }
     });
     if mix_changed {
         state.actions.push(UiAction::SetLayerMix(state.layer_mix));
     }
 
-    // Scene footer buttons: Stop all & + Scene pinned on the right.
-    let btn_y = footer_rect.top() + 4.0;
-    let btn_h = MIXER_H - 2.0;
-    let half_w = ((scenes_w - 6.0) * 0.5).max(40.0);
-    let stop_all = Rect::from_min_size(Pos2::new(scenes_x, btn_y), Vec2::new(half_w, btn_h));
-    let add_scene = Rect::from_min_size(
-        Pos2::new(stop_all.right() + 4.0, btn_y),
-        Vec2::new((scenes_x + scenes_w - 2.0 - (stop_all.right() + 4.0)).max(36.0), btn_h),
-    );
+    // Under the scenes: stop everything, add a row.
+    let button = |index: f32| {
+        Rect::from_min_size(
+            Pos2::new(
+                scenes_x,
+                mixer_bar.top() + MIXER_GAP + (MIXER_ROW + MIXER_GAP) * index,
+            ),
+            Vec2::new(scenes_w - 2.0, MIXER_ROW),
+        )
+    };
+    let (stop_all, add_scene) = (button(0.0), button(1.0));
     if widgets::flat_button(
         ui,
         stop_all,
         "stop_all",
-        if narrow { "Stop" } else { "Stop all" },
+        "Stop all",
         false,
     )
     .on_hover_text("stop every layer (0)")
@@ -1019,7 +1096,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         ui,
         add_scene,
         "add_scene",
-        if narrow { "+ Scn" } else { "+ Scene" },
+        "+ Scene",
         false,
     )
     .on_hover_text("add a scene row")
@@ -1123,7 +1200,7 @@ fn slot(
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(
-                "Empty slot — click to select for Browser + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
+                "Empty slot — click to select it for the library's + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
             );
         if response.double_clicked() {
             let is_overlay = model
@@ -1209,63 +1286,75 @@ fn slot(
     let selected = model.selected() == Some(clip.id) && model.selected_scene() == Some(scene);
     let flash = (queued || stopping) && blink(ui, state.settings.reduced_motion);
 
-    let color = theme::clip_color(&clip.visualizer);
     let painter = ui.painter().clone();
-    painter.rect_filled(
-        rect,
-        theme::RADIUS,
-        widgets::button_fill(&response, theme::RAISED),
+    let live = playing || queued;
+    let hot = response.hovered() || response.dragged();
+
+    // The clip's picture fills its slot. At rest it is held back a little, so that what plays is
+    // the brightest thing in the grid.
+    let texture = state.thumbs.get(
+        ui.ctx(),
+        clip_slot(clip.id),
+        &clip.visualizer,
+        &thumb_params(clip),
     );
+    match texture {
+        Some(texture) => {
+            let tint = if live || hot || selected { 255 } else { 176 };
+            widgets::cover_image(
+                &painter,
+                rect,
+                texture,
+                16.0 / 9.0,
+                theme::RADIUS,
+                egui::Color32::from_gray(tint),
+            );
+        }
+        None => {
+            // No still picture of this one (a simulation, a camera, words): its own colour.
+            let keep = if live || hot || selected { 0.62 } else { 0.42 };
+            painter.rect_filled(
+                rect,
+                theme::RADIUS,
+                theme::dimmed(theme::clip_color(&clip.visualizer), keep),
+            );
+        }
+    }
     widgets::kind_texture(&painter, rect, kind);
 
-    // The launch button: emerald = playing, amber = queued, red = stopping.
+    // The launch edge: teal is playing, amber is queued, red is stopping.
     let launch = Rect::from_min_size(rect.min, Vec2::new(LAUNCH, rect.height()));
     let (fill, ink) = if stopping {
         (if flash { theme::DANGER } else { theme::ACCENT }, theme::ON_ACCENT)
     } else if playing {
         (theme::ACCENT, theme::ON_ACCENT)
     } else if queued {
-        (if flash { theme::AMBER } else { theme::AMBER_DIM }, if flash { theme::ON_ACCENT } else { theme::AMBER })
+        (
+            if flash { theme::AMBER } else { theme::AMBER_DIM },
+            if flash { theme::ON_ACCENT } else { theme::AMBER },
+        )
     } else {
-        (egui::Color32::TRANSPARENT, if response.hovered() { theme::TEXT } else { theme::DIM })
+        (
+            theme::alpha(egui::Color32::BLACK, if hot { 0.66 } else { 0.5 }),
+            theme::TEXT,
+        )
     };
     painter.rect_filled(launch, LAUNCH_CORNERS, fill);
-    widgets::play_icon(&painter, launch, ink);
-
-    // The picture: a thumbnail of the clip's look, or its colour. A narrow column keeps the
-    // name readable and shows the colour as a strip instead.
-    let roomy = rect.width() >= 170.0;
-    let picture = Rect::from_min_size(
-        Pos2::new(launch.right() + 4.0, rect.top() + 4.0),
-        Vec2::new(
-            if roomy {
-                (rect.height() - 8.0) * 16.0 / 9.0
-            } else {
-                3.0
-            },
-            rect.height() - 8.0,
-        ),
+    widgets::play_icon(
+        &painter,
+        Rect::from_center_size(launch.center(), Vec2::splat(LAUNCH)),
+        ink,
     );
-    painter.rect_filled(picture, 2.0, color);
-    if roomy
-        && let Some(texture) = state.thumbs.get(
-            ui.ctx(),
-            clip_slot(clip.id),
-            &clip.visualizer,
-            &thumb_params(clip),
-        )
-    {
-        painter.image(
-            texture,
-            picture,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-    }
 
+    // The name, on a shade that makes it readable over any picture.
+    let below = Rect::from_min_max(
+        Pos2::new(launch.right(), rect.bottom() - (rect.height() * 0.75).min(56.0)),
+        rect.max,
+    );
+    widgets::shade_up(&painter, below, 0.86);
     let text = Rect::from_min_max(
-        Pos2::new(picture.right() + 8.0, rect.top() + 5.0),
-        Pos2::new(rect.right() - 4.0, rect.bottom() - 6.0),
+        Pos2::new(launch.right() + 7.0, rect.bottom() - 37.0),
+        Pos2::new(rect.right() - 5.0, rect.bottom() - 6.0),
     );
     clipped_text(
         &painter,
@@ -1311,7 +1400,7 @@ fn slot(
         } else if queued {
             theme::AMBER
         } else {
-            theme::FAINT
+            theme::DIM
         },
     );
 
@@ -1320,7 +1409,7 @@ fn slot(
             rect,
             theme::RADIUS,
             Stroke::new(
-                if dropping || selected { 1.5 } else { 1.0 },
+                2.0,
                 if dropping {
                     theme::ACCENT
                 } else if selected {
@@ -1347,12 +1436,12 @@ fn slot(
             countdown.map_or(0.5, |(_, p)| p.clamp(0.0, 1.0))
         };
         let prog_bg = Rect::from_min_size(
-            Pos2::new(launch.right() + 1.0, rect.bottom() - 3.0),
-            Vec2::new(bar_w, 2.0),
+            Pos2::new(launch.right() + 1.0, rect.bottom() - 4.0),
+            Vec2::new(bar_w, 3.0),
         );
         painter.rect_filled(prog_bg, 0.0, theme::SLOT);
         painter.rect_filled(
-            Rect::from_min_size(prog_bg.min, Vec2::new(bar_w * phase, 2.0)),
+            Rect::from_min_size(prog_bg.min, Vec2::new(bar_w * phase, 3.0)),
             0.0,
             if playing && state.layer_mix.is_active(column) {
                 theme::ACCENT

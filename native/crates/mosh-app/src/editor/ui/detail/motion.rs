@@ -98,6 +98,21 @@ pub(super) fn draw(
     }
 }
 
+/// The Motion page of the side column: the same three sections, one under the other.
+pub(super) fn draw_side(
+    ui: &mut egui::Ui,
+    model: &EditorModel,
+    clip: &Clip,
+    width: f32,
+    out: &mut Vec<Command>,
+) {
+    position_section(ui, clip, width, true, out);
+    ui.add_space(8.0);
+    drive_section(ui, model, clip, width, true, out);
+    ui.add_space(8.0);
+    depth_section(ui, clip, width, ROOMY_ROW, out);
+}
+
 /// One line in the clip column that says where the clip sits and whether it moves; a click opens
 /// (or leaves) the Motion face. Returns whether it was clicked.
 pub(super) fn summary_button(ui: &mut egui::Ui, rect: Rect, clip: &Clip, on: bool) -> bool {

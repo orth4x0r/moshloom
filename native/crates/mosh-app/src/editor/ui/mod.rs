@@ -45,7 +45,8 @@ pub use arrangement::{SpanDrag, SpanZone, TimeAxis, drag_result, hit_span};
 pub use detail::{DetailPage, DetailPlan, detail_plan};
 pub use monitor::dock_width as monitor_dock_width;
 pub use session::{
-    HeaderDrawn, HeaderRects, MIN_COLUMN, TWO_ROW_COLUMN, column_width, header_height,
+    HeaderDrawn, HeaderRects, MIN_COLUMN, TWO_ROW_COLUMN, cell_height, column_layout,
+    column_width, header_height,
     header_layout, scene_width,
 };
 pub use topbar::{TopBarPlan, top_bar_plan};
@@ -61,7 +62,7 @@ pub enum BrowserTab {
     Show,
 }
 
-/// Active context tab of the bottom inspector.
+/// Active context tab of the inspector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DetailTab {
     #[default]
@@ -78,7 +79,7 @@ pub enum PendingDestructive {
     OpenRecent(String),
 }
 
-/// How many thumbnails the cache keeps (96 x 54 RGBA each: 21 KB, so about 5 MB when full).
+/// How many thumbnails the cache keeps (256 x 144 RGBA each: 147 KB, so about 35 MB when full).
 const THUMB_CACHE: usize = 240;
 /// A look must hold still this long before its thumbnail is drawn, so dragging a slider does
 /// not queue a picture per frame.
@@ -297,7 +298,7 @@ pub struct EditorUi {
     pub filter: String,
     /// Active tab of the left browser.
     pub browser_tab: BrowserTab,
-    /// Active context tab of the bottom inspector.
+    /// Active context tab of the inspector.
     pub detail_tab: DetailTab,
     /// Which browser sections are open: visualizers, presets, project.
     pub sections: [bool; 3],
@@ -336,7 +337,13 @@ pub struct EditorUi {
     pub actions: Vec<UiAction>,
     /// What each layer header drew this frame (see [`HeaderDrawn`]): the layout tests read it.
     pub header_probe: Vec<HeaderDrawn>,
-    /// Live rectangles of the three resizable panels `[browser, detail, monitor]` for this frame.
+    /// Where the Session drew each slot this frame, `(layer, scene, rect)`: the tests read it.
+    pub slot_probe: Vec<(usize, usize, Rect)>,
+    /// How tall the Arrangement drew its lanes this frame.
+    pub lane_h: f32,
+    /// The inspector is under the stage in the right column (a wide window), not along the bottom.
+    pub inspector_side: bool,
+    /// Live rectangles of `[library, inspector, right column]` for this frame.
     pub panel_rects: [Option<Rect>; 3],
     /// Restored resizable panel dimensions `[browser_w, detail_h, monitor_w]` from `windows.txt`.
     pub saved_panels: Option<[u32; 3]>,
@@ -488,6 +495,9 @@ impl Default for EditorUi {
             stage: StageInfo::default(),
             actions: Vec::new(),
             header_probe: Vec::new(),
+            slot_probe: Vec::new(),
+            lane_h: 0.0,
+            inspector_side: false,
             panel_rects: [None; 3],
             saved_panels: None,
             preview_expanded: false,
@@ -606,7 +616,7 @@ pub fn push_recent(recent: &mut Vec<String>, path: &str) {
 /// them reads better any larger. `Wide` and Perform give the preview more room than its ceiling.
 pub const PANEL_MAX: [f32; 3] = [360.0, 440.0, 560.0];
 /// The smallest browser width, detail height and monitor width.
-pub const PANEL_MIN: [f32; 3] = [160.0, 160.0, 220.0];
+pub const PANEL_MIN: [f32; 3] = [160.0, 160.0, 300.0];
 
 /// The default panel sizes `[browser_w, detail_h, monitor_w]`.
 pub fn default_panels() -> [u32; 3] {
@@ -638,7 +648,10 @@ pub fn panels_to_remember(state: &EditorUi) -> Option<[u32; 3]> {
     if let Some(rect) = browser {
         next[0] = rect.width().round() as u32;
     }
-    if let Some(rect) = detail {
+    // Under the stage the inspector takes what is left: only the bottom panel has a height.
+    if let Some(rect) = detail
+        && !state.inspector_side
+    {
         next[1] = rect.height().round() as u32;
     }
     if let Some(rect) = monitor
@@ -674,7 +687,7 @@ fn quantize_label(quantize: LaunchQuantize) -> &'static str {
 }
 
 /// The least height left for the Session grid or the Arrangement when the detail panel is open.
-const CENTRAL_MIN: f32 = 190.0;
+const CENTRAL_MIN: f32 = 196.0;
 
 /// The inside of a panel: exactly the panel's rectangle, whatever `add` draws.
 ///
@@ -703,6 +716,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     let mut out = Vec::new();
     state.preview_shown = false;
     state.header_probe.clear();
+    state.slot_probe.clear();
     state.panel_rects = [None; 3];
 
     let target_zoom = state.settings.ui_scale.clamp(1.0, 1.5);
@@ -715,19 +729,10 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     let screen = root.ctx().content_rect();
     let window_w = screen.width();
 
-    egui::Panel::top("menu_bar")
-        .exact_size(theme::MENU_BAR)
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(theme::PANEL)
-                .inner_margin(egui::Margin::symmetric(8, 1)),
-        )
-        .show(root, |ui| menu_bar(ui, state, model, &mut out));
     egui::Panel::top("top_bar")
         .exact_size(theme::TOP_BAR)
         .resizable(false)
-        .frame(egui::Frame::new().fill(theme::BG))
+        .frame(egui::Frame::new().fill(theme::PANEL))
         .show(root, |ui| topbar::draw(ui, state, model, &mut out));
     if state.show_quickstart {
         egui::Panel::top("quickstart_bar")
@@ -745,19 +750,47 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         .resizable(false)
         .frame(egui::Frame::new().fill(theme::BG))
         .show(root, |ui| status_bar(ui, state, model, &mut out));
-    let dock_w = monitor::dock_width(window_w, model.panels().monitor);
-    if dock_w == 0.0 && window_w < monitor::MIN_WINDOW_WIDTH && model.panels().monitor {
+    let panels = model.panels();
+    let inspector = panels.detail && !state.perform_mode;
+    state.inspector_side = window_w >= monitor::MIN_WINDOW_WIDTH;
+    if !state.inspector_side && panels.monitor {
         egui::Panel::bottom("compact_monitor")
             .exact_size(monitor::COMPACT_STRIP_HEIGHT)
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::PANEL))
             .show(root, |ui| monitor::draw_compact_strip(ui, state, model, &mut out));
     }
-    let [def_browser, def_detail, def_monitor] = match state.saved_panels {
+    let [def_browser, def_detail, def_column] = match state.saved_panels {
         Some([b, d, m]) => [b as f32, d as f32, m as f32],
         None => [browser::WIDTH, detail::HEIGHT, monitor::WIDTH],
     };
-    if model.panels().browser && !state.perform_mode {
+    // The right column: the stage on top, the inspector under it.
+    if state.inspector_side && (panels.monitor || inspector) {
+        let wide_max = (window_w * 0.62).clamp(PANEL_MIN[2], 820.0);
+        let (panel_id, panel_def, column_max) = if state.preview_expanded || state.perform_mode {
+            ("stage_column_wide", (window_w * 0.44).clamp(320.0, wide_max), wide_max)
+        } else {
+            let max = wide_max.min(PANEL_MAX[2]);
+            ("stage_column", def_column.clamp(PANEL_MIN[2], max), max)
+        };
+        let resp = egui::Panel::right(panel_id)
+            .default_size(panel_def)
+            .size_range(PANEL_MIN[2]..=column_max)
+            .resizable(true)
+            .frame(egui::Frame::new().fill(theme::PANEL))
+            .show(root, |ui| {
+                panel_body(ui, |ui| {
+                    stage_column(ui, state, model, panels.monitor, inspector, &mut out);
+                });
+            });
+        state.panel_rects[2] = Some(resp.response.rect);
+    }
+    egui::Panel::left("library_rail")
+        .exact_size(theme::RAIL)
+        .resizable(false)
+        .frame(egui::Frame::new().fill(theme::PANEL))
+        .show(root, |ui| browser::draw_rail(ui, state, model, &mut out));
+    if panels.browser && !state.perform_mode {
         let browser_max = (window_w * 0.40).clamp(PANEL_MIN[0], PANEL_MAX[0]);
         let resp = egui::Panel::left("browser")
             .default_size(def_browser.clamp(PANEL_MIN[0], browser_max))
@@ -767,8 +800,8 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             .show(root, |ui| panel_body(ui, |ui| browser::draw(ui, state, model, &mut out)));
         state.panel_rects[0] = Some(resp.response.rect);
     }
-    if model.panels().detail && !state.perform_mode {
-        // What is left above it always holds a layer header, a row of clips and the mixer footer.
+    if inspector && !state.inspector_side {
+        // What is left above it always holds a layer header, a row of clips and the mixer.
         let spare = root.available_rect_before_wrap().height() - CENTRAL_MIN;
         let detail_max = spare.clamp(PANEL_MIN[1], PANEL_MAX[1]);
         let resp = egui::Panel::bottom("detail")
@@ -778,22 +811,6 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(theme::GAP * 2.0))
             .show(root, |ui| panel_body(ui, |ui| detail::draw(ui, state, model, &mut out)));
         state.panel_rects[1] = Some(resp.response.rect);
-    }
-    if dock_w > 0.0 {
-        let wide_max = (window_w * 0.62).clamp(240.0, 820.0);
-        let (panel_id, panel_def, monitor_max) = if state.preview_expanded || state.perform_mode {
-            ("monitor_expanded", (window_w * 0.40).clamp(320.0, wide_max), wide_max)
-        } else {
-            let max = wide_max.min(PANEL_MAX[2]);
-            ("monitor", def_monitor.clamp(PANEL_MIN[2], max), max)
-        };
-        let resp = egui::Panel::right(panel_id)
-            .default_size(panel_def)
-            .size_range(PANEL_MIN[2]..=monitor_max)
-            .resizable(true)
-            .frame(egui::Frame::new().fill(theme::PANEL))
-            .show(root, |ui| panel_body(ui, |ui| monitor::draw(ui, state, model, &mut out)));
-        state.panel_rects[2] = Some(resp.response.rect);
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
@@ -806,7 +823,10 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
 
     let any_modal = any_modal_open(state, model);
     if !any_modal {
-        draw_resize_grips(root, state.panel_rects);
+        let [library, inspector, column] = state.panel_rects;
+        // The inspector has a border to drag only along the bottom.
+        let bottom = inspector.filter(|_| !state.inspector_side);
+        draw_resize_grips(root, [library, bottom, column]);
     }
     drag_label(root);
     if let Some(file_name) = state.hovered_file.as_deref() {
@@ -841,388 +861,405 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     out
 }
 
-/// Standard Windows desktop menu bar (`File | Edit | View | Output | Help`) plus the right-aligned
-/// calm **Perform / Edit** workspace toggle.
-fn menu_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+/// The right column of a wide window: what the stage shows, always in the same place, and under
+/// it whatever is being edited. With one of the two closed the other has the whole column.
+fn stage_column(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    stage: bool,
+    inspector: bool,
+    out: &mut Vec<Command>,
+) {
     let rect = ui.max_rect();
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom() - 0.5, theme::line());
+    let place = |ui: &mut egui::Ui, salt: &str, area: Rect| {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(salt)
+                .max_rect(area)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.shrink_clip_rect(area);
+        child
+    };
+    if !inspector {
+        monitor::draw(&mut place(ui, "stage_part", rect), state, model, false, out);
+        return;
+    }
+    let mut top = rect.top();
+    if stage {
+        let height = monitor::head_height(rect.width(), rect.height());
+        let area = Rect::from_min_size(rect.min, egui::vec2(rect.width(), height));
+        monitor::draw(&mut place(ui, "stage_part", area), state, model, true, out);
+        top = area.bottom();
+        ui.painter().hline(rect.x_range(), top + 0.5, theme::line());
+        top += 1.0;
+    }
+    let area = Rect::from_min_max(egui::pos2(rect.left(), top), rect.max);
+    let inner = area.shrink2(egui::vec2(10.0, 8.0));
+    detail::draw_side(&mut place(ui, "inspector_part", inner), state, model, !stage, out);
+    state.panel_rects[1] = Some(area);
+}
 
-    ui.horizontal_centered(|ui| {
-        // Menu titles are words, not buttons, until the pointer is on one.
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.fg_stroke.color = theme::DIM;
-        ui.menu_button("File", |ui| {
-            ui.set_min_width(220.0);
-            if ui.button("New Show                  Ctrl+N").clicked() {
-                request_destructive(state, model, PendingDestructive::NewShow, out);
-                ui.close();
-            }
-            if ui.button("Open Show…               Ctrl+O").clicked() {
-                request_destructive(state, model, PendingDestructive::OpenShow, out);
-                ui.close();
-            }
-            if !state.recent.is_empty() {
-                ui.menu_button("Open Recent", |ui| {
-                    let mut pick = None;
-                    for path in &state.recent {
-                        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                        if ui.button(name).on_hover_text(path.as_str()).clicked() {
-                            pick = Some(path.clone());
-                            ui.close();
-                        }
-                    }
-                    if let Some(path) = pick {
-                        request_destructive(state, model, PendingDestructive::OpenRecent(path), out);
-                    }
-                });
-            }
-            ui.separator();
-            if ui.button("Save                         Ctrl+S").clicked() {
-                if model.path().is_some() {
-                    out.push(Command::Save);
-                } else {
-                    state.actions.push(UiAction::PickSaveProject);
-                }
-                ui.close();
-            }
-            if ui.button("Save As…          Ctrl+Shift+S").clicked() {
-                state.actions.push(UiAction::PickSaveProject);
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Add Song (.mp3 / .wav / .flac)…").clicked() {
-                state.actions.push(UiAction::PickSongFiles);
-                ui.close();
-            }
-            if ui.button("Load Ableton Warp Grid (.asd)…").clicked() {
-                state.actions.push(UiAction::PickAsdFile);
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Settings…                 Ctrl+,").clicked() {
-                state.settings_open = true;
-                state.actions.push(UiAction::RefreshDevices);
-                ui.close();
-            }
-        });
-
-        ui.menu_button("Edit", |ui| {
-            ui.set_min_width(230.0);
-            if ui
-                .add_enabled(model.can_undo(), egui::Button::new("Undo                  Ctrl+Z"))
-                .clicked()
-            {
-                out.push(Command::Undo);
-                ui.close();
-            }
-            if ui
-                .add_enabled(model.can_redo(), egui::Button::new("Redo                  Ctrl+Y"))
-                .clicked()
-            {
-                out.push(Command::Redo);
-                ui.close();
-            }
-            ui.separator();
-            let has_clip = model.selected_clip().is_some();
-            if ui
-                .add_enabled(has_clip, egui::Button::new("Copy Clip             Ctrl+C"))
-                .clicked()
-            {
-                if let Some(clip) = model.selected_clip() {
-                    let now = ui.input(|i| i.time);
-                    state.ui_toast = Some((
-                        format!("Copied '{}' — Ctrl+V in Live Deck to paste", clip.name),
-                        now,
-                    ));
-                    state.clipboard_clip = Some(clip.clone());
-                }
-                ui.close();
-            }
-            let can_paste = model.view() == View::Session
-                && state.clipboard_clip.is_some()
-                && !model.project().session.layers.is_empty()
-                && !model.project().session.scenes.is_empty();
-            if ui
-                .add_enabled(can_paste, egui::Button::new("Paste Clip            Ctrl+V"))
-                .clicked()
-            {
-                paste_clip_in_session(state, model, out);
-                ui.close();
-            }
-            ui.separator();
-            let layer_count = model.project().session.layers.len();
-            let sel_layer = state.selected_layer.min(layer_count.saturating_sub(1));
-            if ui
-                .add_enabled(
-                    layer_count < crate::editor::model::MAX_LAYERS,
-                    egui::Button::new("Add Layer"),
-                )
-                .clicked()
-            {
-                out.push(Command::AddLayer);
-                ui.close();
-            }
-            if ui
-                .add_enabled(
-                    layer_count > 1,
-                    egui::Button::new(format!("Delete Layer {}", sel_layer + 1)),
-                )
-                .clicked()
-            {
-                state.confirm_delete_layer = Some(sel_layer);
-                ui.close();
-            }
-            let scene_count = model.project().session.scenes.len();
-            let sel_scene = model
-                .selected_scene()
-                .unwrap_or(0)
-                .min(scene_count.saturating_sub(1));
-            if ui
-                .add_enabled(
-                    scene_count > 0,
-                    egui::Button::new(format!("Duplicate Scene {}", sel_scene + 1)),
-                )
-                .clicked()
-            {
-                out.push(Command::DuplicateScene(sel_scene));
-                ui.close();
-            }
-            if ui
-                .add_enabled(
-                    scene_count > 1,
-                    egui::Button::new(format!("Delete Scene {}", sel_scene + 1)),
-                )
-                .clicked()
-            {
-                out.push(Command::RemoveScene(sel_scene));
-                ui.close();
-            }
-            ui.separator();
-            let mut mosh_off = state.master.mosh_disabled;
-            if ui
-                .checkbox(&mut mosh_off, "Disable Datamosh FX Globally")
-                .clicked()
-            {
-                state.master.mosh_disabled = mosh_off;
-                state.settings.mosh_disabled = mosh_off;
-                state.actions.push(UiAction::SetMasterMix(state.master));
-                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
-                ui.close();
-            }
-            let midi_txt = if state.midi_learn_mode {
-                "Exit MIDI Learn Mode   Ctrl+M"
-            } else {
-                "MIDI Learn Mode        Ctrl+M"
-            };
-            if ui.button(midi_txt).clicked() {
-                state.midi_learn_mode = !state.midi_learn_mode;
-                if !state.midi_learn_mode {
-                    state.midi_armed = None;
-                    state.actions.push(UiAction::ArmMidiLearn(None));
-                }
-                ui.close();
-            }
-        });
-
-        ui.menu_button("View", |ui| {
-            ui.set_min_width(220.0);
-            if ui
-                .selectable_label(model.view() == View::Session, "Live Deck (Session)     Tab")
-                .clicked()
-            {
-                out.push(Command::SelectView(View::Session));
-                ui.close();
-            }
-            if ui
-                .selectable_label(model.view() == View::Arrangement, "Timeline (Arrangement) Tab")
-                .clicked()
-            {
-                out.push(Command::SelectView(View::Arrangement));
-                ui.close();
-            }
-            if ui
-                .button("Back to Timeline")
-                .on_hover_text("Return layers overridden by Live Deck clips back to the Timeline")
-                .clicked()
-            {
-                out.push(Command::BackToArrangement);
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .checkbox(&mut state.perform_mode, "Perform Mode (Calm / Clutter-Free)")
-                .clicked()
-            {
-                ui.close();
-            }
-            let panels = model.panels();
-            if ui
-                .selectable_label(panels.browser && !state.perform_mode, "Browser Panel (B)")
-                .clicked()
-            {
-                if state.perform_mode {
-                    state.perform_mode = false;
-                    out.push(Command::SetBrowser(true));
-                } else {
-                    out.push(Command::SetBrowser(!panels.browser));
-                }
-                ui.close();
-            }
-            if ui
-                .selectable_label(panels.detail && !state.perform_mode, "Inspector Panel (Shift+Tab)")
-                .clicked()
-            {
-                if state.perform_mode {
-                    state.perform_mode = false;
-                    out.push(Command::SetDetail(true));
-                } else {
-                    out.push(Command::SetDetail(!panels.detail));
-                }
-                ui.close();
-            }
-            if ui
-                .selectable_label(panels.monitor, "Stage Preview Dock")
-                .clicked()
-            {
-                out.push(Command::SetMonitor(!panels.monitor));
-                ui.close();
-            }
-            ui.separator();
-            ui.menu_button("UI Scale", |ui| {
-                for (scale, label) in [
-                    (1.0f32, "100% (Default)"),
-                    (1.15, "115% (Comfortable)"),
-                    (1.30, "130% (Large)"),
-                    (1.45, "145% (Extra Large)"),
-                ] {
-                    let sel = (state.settings.ui_scale - scale).abs() < 0.03;
-                    if ui.selectable_label(sel, label).clicked() {
-                        state.settings.ui_scale = scale;
-                        state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+/// The application menu: `File`, `Edit`, `View`, `Output`, `Help`, each a submenu of the button
+/// at the left end of the top bar.
+pub(crate) fn app_menu(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    ui.set_min_width(130.0);
+    ui.menu_button("File", |ui| {
+        ui.set_min_width(220.0);
+        if ui.button("New Show                  Ctrl+N").clicked() {
+            request_destructive(state, model, PendingDestructive::NewShow, out);
+            ui.close();
+        }
+        if ui.button("Open Show…               Ctrl+O").clicked() {
+            request_destructive(state, model, PendingDestructive::OpenShow, out);
+            ui.close();
+        }
+        if !state.recent.is_empty() {
+            ui.menu_button("Open Recent", |ui| {
+                let mut pick = None;
+                for path in &state.recent {
+                    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    if ui.button(name).on_hover_text(path.as_str()).clicked() {
+                        pick = Some(path.clone());
                         ui.close();
                     }
                 }
+                if let Some(path) = pick {
+                    request_destructive(state, model, PendingDestructive::OpenRecent(path), out);
+                }
             });
-            let mut calm = state.settings.reduced_motion;
-            if ui
-                .checkbox(&mut calm, "Calm / Reduced Motion")
-                .clicked()
-            {
-                state.settings.reduced_motion = calm;
-                state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
-                ui.close();
+        }
+        ui.separator();
+        if ui.button("Save                         Ctrl+S").clicked() {
+            if model.path().is_some() {
+                out.push(Command::Save);
+            } else {
+                state.actions.push(UiAction::PickSaveProject);
             }
-            ui.separator();
-            if ui.button("Reset Panel Layout").clicked() {
-                state.saved_panels = None;
-                state.preview_expanded = false;
-                state.perform_mode = false;
-                state.actions.push(UiAction::ResetPanelLayout);
-                ui.ctx().memory_mut(|m| {
-                    m.data.remove_by_type::<egui::containers::panel::PanelState>();
-                });
-                ui.close();
-            }
-        });
+            ui.close();
+        }
+        if ui.button("Save As…          Ctrl+Shift+S").clicked() {
+            state.actions.push(UiAction::PickSaveProject);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Add Song (.mp3 / .wav / .flac)…").clicked() {
+            state.actions.push(UiAction::PickSongFiles);
+            ui.close();
+        }
+        if ui.button("Load Ableton Warp Grid (.asd)…").clicked() {
+            state.actions.push(UiAction::PickAsdFile);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Settings…                 Ctrl+,").clicked() {
+            state.settings_open = true;
+            state.actions.push(UiAction::RefreshDevices);
+            ui.close();
+        }
+    });
 
-        ui.menu_button("Output", |ui| {
-            ui.set_min_width(230.0);
-            let mode = state.stage.output_mode;
-            if ui
-                .selectable_label(mode == OutputMode::Off, "Internal Preview Only")
-                .clicked()
-            {
-                state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
-                ui.close();
+    ui.menu_button("Edit", |ui| {
+        ui.set_min_width(230.0);
+        if ui
+            .add_enabled(model.can_undo(), egui::Button::new("Undo                  Ctrl+Z"))
+            .clicked()
+        {
+            out.push(Command::Undo);
+            ui.close();
+        }
+        if ui
+            .add_enabled(model.can_redo(), egui::Button::new("Redo                  Ctrl+Y"))
+            .clicked()
+        {
+            out.push(Command::Redo);
+            ui.close();
+        }
+        ui.separator();
+        let has_clip = model.selected_clip().is_some();
+        if ui
+            .add_enabled(has_clip, egui::Button::new("Copy Clip             Ctrl+C"))
+            .clicked()
+        {
+            if let Some(clip) = model.selected_clip() {
+                let now = ui.input(|i| i.time);
+                state.ui_toast = Some((
+                    format!("Copied '{}' — Ctrl+V in Live Deck to paste", clip.name),
+                    now,
+                ));
+                state.clipboard_clip = Some(clip.clone());
             }
-            if ui
-                .selectable_label(
-                    matches!(mode, OutputMode::Windowed { .. }),
-                    "Windowed Stage (1280×720)",
-                )
-                .clicked()
-            {
-                state.actions.push(UiAction::SetOutputMode(OutputMode::Windowed {
-                    width: 1280,
-                    height: 720,
-                }));
-                ui.close();
+            ui.close();
+        }
+        let can_paste = model.view() == View::Session
+            && state.clipboard_clip.is_some()
+            && !model.project().session.layers.is_empty()
+            && !model.project().session.scenes.is_empty();
+        if ui
+            .add_enabled(can_paste, egui::Button::new("Paste Clip            Ctrl+V"))
+            .clicked()
+        {
+            paste_clip_in_session(state, model, out);
+            ui.close();
+        }
+        ui.separator();
+        let layer_count = model.project().session.layers.len();
+        let sel_layer = state.selected_layer.min(layer_count.saturating_sub(1));
+        if ui
+            .add_enabled(
+                layer_count < crate::editor::model::MAX_LAYERS,
+                egui::Button::new("Add Layer"),
+            )
+            .clicked()
+        {
+            out.push(Command::AddLayer);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                layer_count > 1,
+                egui::Button::new(format!("Delete Layer {}", sel_layer + 1)),
+            )
+            .clicked()
+        {
+            state.confirm_delete_layer = Some(sel_layer);
+            ui.close();
+        }
+        let scene_count = model.project().session.scenes.len();
+        let sel_scene = model
+            .selected_scene()
+            .unwrap_or(0)
+            .min(scene_count.saturating_sub(1));
+        if ui
+            .add_enabled(
+                scene_count > 0,
+                egui::Button::new(format!("Duplicate Scene {}", sel_scene + 1)),
+            )
+            .clicked()
+        {
+            out.push(Command::DuplicateScene(sel_scene));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                scene_count > 1,
+                egui::Button::new(format!("Delete Scene {}", sel_scene + 1)),
+            )
+            .clicked()
+        {
+            out.push(Command::RemoveScene(sel_scene));
+            ui.close();
+        }
+        ui.separator();
+        let mut mosh_off = state.master.mosh_disabled;
+        if ui
+            .checkbox(&mut mosh_off, "Disable Datamosh FX Globally")
+            .clicked()
+        {
+            state.master.mosh_disabled = mosh_off;
+            state.settings.mosh_disabled = mosh_off;
+            state.actions.push(UiAction::SetMasterMix(state.master));
+            state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+            ui.close();
+        }
+        let midi_txt = if state.midi_learn_mode {
+            "Exit MIDI Learn Mode   Ctrl+M"
+        } else {
+            "MIDI Learn Mode        Ctrl+M"
+        };
+        if ui.button(midi_txt).clicked() {
+            state.midi_learn_mode = !state.midi_learn_mode;
+            if !state.midi_learn_mode {
+                state.midi_armed = None;
+                state.actions.push(UiAction::ArmMidiLearn(None));
             }
-            for display in &state.stage.displays {
-                let target = OutputMode::Fullscreen {
-                    monitor_index: display.index,
-                };
-                let label = format!(
-                    "Fullscreen Display {} ({}×{}){}",
-                    display.index + 1,
-                    display.width,
-                    display.height,
-                    if display.primary { " · Primary" } else { "" }
-                );
-                if ui.selectable_label(mode == target, label).clicked() {
-                    state.actions.push(UiAction::SetOutputMode(target));
+            ui.close();
+        }
+    });
+
+    ui.menu_button("View", |ui| {
+        ui.set_min_width(220.0);
+        if ui
+            .selectable_label(model.view() == View::Session, "Live Deck (Session)     Tab")
+            .clicked()
+        {
+            out.push(Command::SelectView(View::Session));
+            ui.close();
+        }
+        if ui
+            .selectable_label(model.view() == View::Arrangement, "Timeline (Arrangement) Tab")
+            .clicked()
+        {
+            out.push(Command::SelectView(View::Arrangement));
+            ui.close();
+        }
+        if ui
+            .button("Back to Timeline")
+            .on_hover_text("Return layers overridden by Live Deck clips back to the Timeline")
+            .clicked()
+        {
+            out.push(Command::BackToArrangement);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut state.perform_mode, "Perform Mode (Calm / Clutter-Free)")
+            .clicked()
+        {
+            ui.close();
+        }
+        let panels = model.panels();
+        if ui
+            .selectable_label(panels.browser && !state.perform_mode, "Library (B)")
+            .clicked()
+        {
+            if state.perform_mode {
+                state.perform_mode = false;
+                out.push(Command::SetBrowser(true));
+            } else {
+                out.push(Command::SetBrowser(!panels.browser));
+            }
+            ui.close();
+        }
+        if ui
+            .selectable_label(panels.detail && !state.perform_mode, "Inspector (Shift+Tab)")
+            .clicked()
+        {
+            if state.perform_mode {
+                state.perform_mode = false;
+                out.push(Command::SetDetail(true));
+            } else {
+                out.push(Command::SetDetail(!panels.detail));
+            }
+            ui.close();
+        }
+        if ui
+            .selectable_label(panels.monitor, "Stage Preview")
+            .clicked()
+        {
+            out.push(Command::SetMonitor(!panels.monitor));
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("UI Scale", |ui| {
+            for (scale, label) in [
+                (1.0f32, "100% (Default)"),
+                (1.15, "115% (Comfortable)"),
+                (1.30, "130% (Large)"),
+                (1.45, "145% (Extra Large)"),
+            ] {
+                let sel = (state.settings.ui_scale - scale).abs() < 0.03;
+                if ui.selectable_label(sel, label).clicked() {
+                    state.settings.ui_scale = scale;
+                    state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
                     ui.close();
                 }
             }
-            ui.separator();
-            let rec_txt = if state.recording {
-                format!("Stop MP4 Recording ({:.0}s)", state.record_elapsed_s)
-            } else {
-                "Record MP4 Video".to_string()
-            };
-            if ui.selectable_label(state.recording, rec_txt).clicked() {
-                state.actions.push(UiAction::ToggleRecording);
-                ui.close();
-            }
-            let obs_txt = if state.virtual_out {
-                "OBS / Spout2 Stream: LIVE"
-            } else {
-                "Start OBS / Spout2 Stream"
-            };
-            if ui.selectable_label(state.virtual_out, obs_txt).clicked() {
-                state.actions.push(UiAction::ToggleVirtualOut);
-                ui.close();
-            }
         });
+        let mut calm = state.settings.reduced_motion;
+        if ui
+            .checkbox(&mut calm, "Calm / Reduced Motion")
+            .clicked()
+        {
+            state.settings.reduced_motion = calm;
+            state.actions.push(UiAction::UpdateSettings(state.settings.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Reset Panel Layout").clicked() {
+            state.saved_panels = None;
+            state.preview_expanded = false;
+            state.perform_mode = false;
+            state.actions.push(UiAction::ResetPanelLayout);
+            ui.ctx().memory_mut(|m| {
+                m.data.remove_by_type::<egui::containers::panel::PanelState>();
+            });
+            ui.close();
+        }
+    });
 
-        ui.menu_button("Help", |ui| {
-            ui.set_min_width(210.0);
-            if ui
-                .checkbox(&mut state.show_quickstart, "Show Quick Start Guide")
-                .clicked()
-            {
+    ui.menu_button("Output", |ui| {
+        ui.set_min_width(230.0);
+        let mode = state.stage.output_mode;
+        if ui
+            .selectable_label(mode == OutputMode::Off, "Internal Preview Only")
+            .clicked()
+        {
+            state.actions.push(UiAction::SetOutputMode(OutputMode::Off));
+            ui.close();
+        }
+        if ui
+            .selectable_label(
+                matches!(mode, OutputMode::Windowed { .. }),
+                "Windowed Stage (1280×720)",
+            )
+            .clicked()
+        {
+            state.actions.push(UiAction::SetOutputMode(OutputMode::Windowed {
+                width: 1280,
+                height: 720,
+            }));
+            ui.close();
+        }
+        for display in &state.stage.displays {
+            let target = OutputMode::Fullscreen {
+                monitor_index: display.index,
+            };
+            let label = format!(
+                "Fullscreen Display {} ({}×{}){}",
+                display.index + 1,
+                display.width,
+                display.height,
+                if display.primary { " · Primary" } else { "" }
+            );
+            if ui.selectable_label(mode == target, label).clicked() {
+                state.actions.push(UiAction::SetOutputMode(target));
                 ui.close();
             }
-            if ui.button("Keyboard Shortcuts…     F1 / ?").clicked() {
-                out.push(Command::SetHelp(true));
-                ui.close();
-            }
-            if ui.button("Open log folder").clicked() {
-                state.actions.push(UiAction::OpenLogFolder);
-                ui.close();
-            }
-        });
+        }
+        ui.separator();
+        let rec_txt = if state.recording {
+            format!("Stop MP4 Recording ({:.0}s)", state.record_elapsed_s)
+        } else {
+            "Record MP4 Video".to_string()
+        };
+        if ui.selectable_label(state.recording, rec_txt).clicked() {
+            state.actions.push(UiAction::ToggleRecording);
+            ui.close();
+        }
+        let obs_txt = if state.virtual_out {
+            "OBS / Spout2 Stream: LIVE"
+        } else {
+            "Start OBS / Spout2 Stream"
+        };
+        if ui.selectable_label(state.virtual_out, obs_txt).clicked() {
+            state.actions.push(UiAction::ToggleVirtualOut);
+            ui.close();
+        }
+    });
 
-        // Right side of Menu Bar: Calm Perform / Edit workspace toggle.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (ws_rect, _) =
-                ui.allocate_exact_size(egui::vec2(132.0, 20.0), Sense::hover());
-            if let Some(idx) = widgets::segmented(
-                ui,
-                ws_rect,
-                "workspace_mode",
-                &["Perform", "Edit"],
-                Some(if state.perform_mode { 0 } else { 1 }),
-                &[
-                    "Calm Perform Mode: hides Browser & Inspector so you can focus on scenes and stage preview",
-                    "Full Edit Mode: shows Browser, Scene Grid / Timeline, and Clip Inspector",
-                ],
-            ) {
-                state.perform_mode = idx == 0;
-            }
-        });
+    ui.menu_button("Help", |ui| {
+        ui.set_min_width(210.0);
+        if ui
+            .checkbox(&mut state.show_quickstart, "Show Quick Start Guide")
+            .clicked()
+        {
+            ui.close();
+        }
+        if ui.button("Keyboard Shortcuts…     F1 / ?").clicked() {
+            out.push(Command::SetHelp(true));
+            ui.close();
+        }
+        if ui.button("Open log folder").clicked() {
+            state.actions.push(UiAction::OpenLogFolder);
+            ui.close();
+        }
     });
 }
 
@@ -1731,7 +1768,8 @@ fn file_drop_overlay(ui: &mut egui::Ui, file_name: &str) {
     );
 }
 
-/// The strip at the bottom: panel toggles at the ends, the last message in the middle.
+/// The strip at the bottom: history on the left, the last message in the middle, launch
+/// quantize and the right column's switches on the right.
 fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
     let rect = ui.max_rect();
     ui.painter()
@@ -1753,23 +1791,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         );
     };
 
-    let browser = button(rect.left() + pad, 60.0);
-    if panel_toggle(ui, browser, "toggle_browser", "Browser", panels.browser && !state.perform_mode)
-        .on_hover_text("toggle left Browser panel (B)")
-        .clicked()
-    {
-        if state.perform_mode {
-            state.perform_mode = false;
-            out.push(Command::SetBrowser(true));
-        } else {
-            out.push(Command::SetBrowser(!panels.browser));
-        }
-    }
-    let mut left_edge = browser.right() + pad;
+    let mut left_edge = rect.left() + pad;
     let wide_left = rect.width() >= 960.0;
     let left_pad = if wide_left { pad } else { 6.0 };
-    divider(ui, left_edge);
-    left_edge += left_pad;
     // One-click Undo / Redo / Save controls in the status strip on wider windows.
     if wide_left {
         for (label, id, width, enabled, tip, command) in [
@@ -1834,26 +1858,7 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
         }
         left_edge = save.right();
     }
-    // Keep Setup and Power accessible even on narrow windows (< 960 px, e.g. 833 px).
-    let (setup_w, setup_label, pwr_w) = if wide_left {
-        (46.0, "Setup", 40.0)
-    } else {
-        (34.0, "Set", 36.0)
-    };
-    let setup = button(left_edge, setup_w);
-    if widgets::ghost_button(ui, setup, "status_setup", setup_label, theme::DIM, false)
-        .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
-        .clicked()
-    {
-        state.settings_open = !state.settings_open;
-        if state.settings_open {
-            state.actions.push(UiAction::RefreshDevices);
-        } else {
-            state.record_dir_draft = None;
-            state.pending_gpu_choice = None;
-        }
-    }
-    let pwr = button(setup.right() + 2.0, pwr_w);
+    let pwr = button(left_edge, if wide_left { 40.0 } else { 36.0 });
     let (pwr_label, pwr_color) = match state.active_power_label {
         "Battery" => ("BAT", theme::AMBER),
         "Balanced" => ("ECO", theme::ACCENT),
@@ -1881,15 +1886,15 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     left_edge = pwr.right() + left_pad;
     divider(ui, left_edge);
     left_edge += left_pad;
-    let detail = button(rect.right() - pad - 52.0, 52.0);
+    let detail = button(rect.right() - pad - 64.0, 64.0);
     if panel_toggle(
         ui,
         detail,
         "toggle_detail",
-        "Detail",
+        "Inspector",
         panels.detail && !state.perform_mode,
     )
-    .on_hover_text("the selected clip / layer / master inspector (Shift+Tab)")
+    .on_hover_text("Show or hide the inspector: the selected clip, its layer, the stage (Shift+Tab)")
     .clicked()
     {
         if state.perform_mode {
@@ -1902,9 +1907,9 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     let mut right_edge = detail.left() - 2.0;
 
     if rect.width() >= monitor::MIN_WINDOW_WIDTH {
-        let monitor_btn = button(right_edge - 60.0, 60.0);
-        if panel_toggle(ui, monitor_btn, "toggle_monitor", "Monitor", panels.monitor)
-            .on_hover_text("attached Output Monitor dock")
+        let monitor_btn = button(right_edge - 46.0, 46.0);
+        if panel_toggle(ui, monitor_btn, "toggle_monitor", "Stage", panels.monitor)
+            .on_hover_text("Show or hide the stage preview and its controls")
             .clicked()
         {
             out.push(Command::SetMonitor(!panels.monitor));
@@ -2391,7 +2396,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         &[
             ("Tab", "Timeline / Live Deck"),
             ("Shift+Tab", "inspector panel"),
-            ("B", "browser"),
+            ("B", "library"),
             ("P", "pause / resume internal output monitor"),
             ("Ctrl+,", "open Settings (Audio, MIDI, Recording, GPU)"),
             ("? or F1", "this overlay"),
@@ -2400,7 +2405,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     (
         "Building",
         &[
-            ("drag from browser", "make a clip in a slot or on a lane"),
+            ("drag from library", "make a clip in a slot or on a lane"),
             ("click", "select a clip, edit it in the inspector"),
             ("drag a block", "move it (snaps to bars, Alt: free)"),
             ("drag a block's edge", "make it longer or shorter"),
@@ -2410,7 +2415,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("Ctrl+D", "duplicate the block"),
             ("Delete", "remove the block / clear the slot"),
             ("Ctrl+Z / Ctrl+Y", "undo / redo"),
-            ("Ctrl+F", "search browser visuals & FX"),
+            ("Ctrl+F", "search the library's visuals & FX"),
             ("Ctrl+S / Ctrl+Shift+S", "save / Save As show"),
             ("Ctrl+N / Ctrl+O", "new / open show"),
             ("Ctrl++ / Ctrl+- / Ctrl+0", "zoom UI text scale"),

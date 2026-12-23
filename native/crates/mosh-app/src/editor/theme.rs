@@ -6,6 +6,8 @@
 //! * **Surfaces, not outlines.** Depth is tone: a well (`SLOT`) is cut into the window (`BG`),
 //!   panels (`PANEL`) lie on it, controls (`RAISED`) lie on panels, and the chosen one of several
 //!   (`SELECTED`) is the lightest. Lines are hairlines between regions; controls have none.
+//! * **Neutral greys.** The surfaces carry no hue, so the pictures on them (the tiles, the stage)
+//!   are seen in their own colours.
 //! * **One accent** ([`ACCENT`]) means "live": what is playing, the playhead, the lit lamps, the
 //!   level meter. A choice that is merely set is `SELECTED`, so a teal thing is always running.
 //! * **Clip colours are data, not decoration**: a clip's hue comes from its visualizer
@@ -16,22 +18,22 @@
 
 use egui::{Color32, FontId, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x10);
-pub const SLOT: Color32 = Color32::from_rgb(0x0f, 0x11, 0x15);
-pub const PANEL: Color32 = Color32::from_rgb(0x16, 0x18, 0x1e);
-pub const RAISED: Color32 = Color32::from_rgb(0x20, 0x23, 0x2b);
-pub const HOVER: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x38);
+pub const BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0c);
+pub const SLOT: Color32 = Color32::from_rgb(0x10, 0x10, 0x13);
+pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x17, 0x1a);
+pub const RAISED: Color32 = Color32::from_rgb(0x23, 0x23, 0x28);
+pub const HOVER: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x34);
 /// The chosen one of several: a tab, a segment, a panel toggle that is on.
-pub const SELECTED: Color32 = Color32::from_rgb(0x38, 0x3e, 0x4b);
+pub const SELECTED: Color32 = Color32::from_rgb(0x3e, 0x3e, 0x46);
 /// A [`SELECTED`]-toned box under the pointer.
-pub const SELECTED_HOVER: Color32 = Color32::from_rgb(0x48, 0x4f, 0x5f);
+pub const SELECTED_HOVER: Color32 = Color32::from_rgb(0x4f, 0x4f, 0x59);
 /// How far a fader is up.
-pub const FADER: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
-pub const LINE: Color32 = Color32::from_rgb(0x24, 0x27, 0x30);
+pub const FADER: Color32 = Color32::from_rgb(0x39, 0x39, 0x41);
+pub const LINE: Color32 = Color32::from_rgb(0x27, 0x27, 0x2b);
 
-pub const TEXT: Color32 = Color32::from_rgb(0xea, 0xed, 0xf3);
-pub const DIM: Color32 = Color32::from_rgb(0xb0, 0xb8, 0xc6);
-pub const FAINT: Color32 = Color32::from_rgb(0x92, 0x9b, 0xab);
+pub const TEXT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf2);
+pub const DIM: Color32 = Color32::from_rgb(0xba, 0xba, 0xc2);
+pub const FAINT: Color32 = Color32::from_rgb(0x9c, 0x9c, 0xa6);
 
 /// Visual 3-stop preview swatches matching `palT` in `mosh-visuals/src/scenes/palette.wgsl`
 /// (row 0 picks each scene's `DEFPAL` default; rows 1..=7 match `KEYS[1..=7]`).
@@ -119,10 +121,10 @@ pub fn kind_color(kind: mosh_core::LayerKind) -> Color32 {
 pub const GAP: f32 = 4.0;
 /// A row of controls.
 pub const ROW: f32 = 28.0;
-/// Standard Windows menu bar height (`File | Edit | View | Output | Help`).
-pub const MENU_BAR: f32 = 26.0;
-/// The top bar.
-pub const TOP_BAR: f32 = 50.0;
+/// The one bar at the top: menu, workspaces, transport, output.
+pub const TOP_BAR: f32 = 52.0;
+/// The strip of library icons down the left edge.
+pub const RAIL: f32 = 48.0;
 /// The Quick Start strip.
 pub const QUICKSTART: f32 = 24.0;
 /// Corner radius of blocks, cells and buttons.

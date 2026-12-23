@@ -1,4 +1,5 @@
-//! Context tab 3 of the bottom inspector: Master Output Mix, Default Transition,
+//! Context tab 3 of the inspector, the whole stage: Master Output Mix (when the stage part of the
+//! right column does not show it already), the datamosh switch, Default Transition,
 //! Resolume Stage Routing, MP4 Recording, Spout2 Virtual Output, and Settings shortcut.
 
 use egui::{Align2, Pos2, Rect, Sense, Vec2};
@@ -6,29 +7,32 @@ use mosh_core::{ControlEvent, TransitionKind};
 
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
-use crate::editor::ui::detail::{TRANSITIONS, column, heading, toggle_button, value_bar};
+use crate::editor::ui::detail::{
+    Sections, TRANSITIONS, heading, own_scroll, toggle_button, value_bar};
 use crate::editor::ui::widgets;
 use crate::editor::ui::{EditorUi, UiAction, midi_learn_overlay};
 use crate::monitor::{MonitorSource, OutputMode};
 
-pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &mut Vec<Command>) {
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    side: bool,
+    mix: bool,
+    out: &mut Vec<Command>,
+) {
     let status = model.status();
     let project = model.project();
 
-    egui::ScrollArea::horizontal()
-        .id_salt("detail_master_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+    Sections::show(ui, "detail_master_scroll", side, |ui, sections| {
 
                 // Column 1: Master Mix controls
-                column(ui, 268.0, height, |ui| {
-                    heading(ui, "MASTER OUTPUT MIX");
+                sections.section(ui, 268.0, |ui, width| {
+                    heading(ui, if mix { "MASTER OUTPUT MIX" } else { "DATAMOSH" });
                     let mut changed = false;
+                    if mix {
                     let (op_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
                     let next_opacity = value_bar(
                         ui,
                         op_rect,
@@ -55,7 +59,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
                     ui.add_space(2.0);
                     let (xf_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 21.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 21.0), Sense::hover());
                     let next_xfade = crate::editor::ui::monitor::crossfader_bar(
                         ui,
                         xf_rect,
@@ -80,7 +84,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (bo_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 23.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 23.0), Sense::hover());
                         let bo_clicked = toggle_button(
                             ui,
                             bo_rect,
@@ -105,7 +109,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             changed = true;
                         }
                         let (h_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(126.0, 23.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 23.0), Sense::hover());
                         let freeze_clicked = toggle_button(
                             ui,
                             h_rect,
@@ -132,8 +136,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     });
 
                     ui.add_space(2.0);
+                    }
                     let (mosh_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 21.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 21.0), Sense::hover());
                     let mosh_on = !state.master.mosh_disabled;
                     let mosh_label = if mosh_on {
                         "Datamosh effects: on"
@@ -156,9 +161,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         changed = true;
                     }
 
+                    if mix {
                     ui.add_space(2.0);
                     let (src_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(258.0, 22.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
                     let sources = [MonitorSource::Program, MonitorSource::SelectedClip];
                     if let Some(i) = widgets::segmented(
                         ui,
@@ -176,6 +182,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         state.master.monitor_source = sources[i];
                         changed = true;
                     }
+                    }
 
                     if changed {
                         state.actions.push(UiAction::SetMasterMix(state.master));
@@ -183,10 +190,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 2: Resolume-style Default Transition (scene/clip auto-transition)
-                column(ui, 248.0, height, |ui| {
+                sections.section(ui, 248.0, |ui, width| {
                     heading(ui, "DEFAULT TRANSITION");
                     let def = project.session.default_transition;
-                    let tr_w = 240.0;
+                    let tr_w = width;
                     let (kind_rect, _) =
                         ui.allocate_exact_size(Vec2::new(tr_w, 24.0), Sense::hover());
                     let labels: Vec<&str> = TRANSITIONS.iter().map(|(_, name)| *name).collect();
@@ -299,10 +306,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 3: Stage Output Routing (Resolume targets)
-                column(ui, 268.0, height, |ui| {
+                sections.section(ui, 268.0, |ui, width| {
                     heading(ui, "STAGE OUTPUT ROUTING");
                     let mode = state.stage.output_mode;
-                    let btn_w = 260.0;
+                    let btn_w = width;
 
                     let (off_rect, _) =
                         ui.allocate_exact_size(Vec2::new(btn_w, 24.0), Sense::hover());
@@ -336,10 +343,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         state.actions.push(UiAction::SetOutputMode(win_mode));
                     }
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("master_displays_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                    own_scroll(ui, "master_displays_scroll", side, |ui| {
                             for display in &state.stage.displays {
                                 let target = OutputMode::Fullscreen {
                                     monitor_index: display.index,
@@ -352,7 +356,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                                     display.height
                                 );
                                 let (r, _) = ui.allocate_exact_size(
-                                    Vec2::new(btn_w - 6.0, 24.0),
+                                    Vec2::new(btn_w - if side { 0.0 } else { 6.0 }, 24.0),
                                     Sense::hover(),
                                 );
                                 if widgets::flat_button(
@@ -371,9 +375,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 });
 
                 // Column 4: Engine, Capture, Spout2 & Settings
-                column(ui, 218.0, height, |ui| {
+                sections.section(ui, 218.0, |ui, width| {
                     heading(ui, "ENGINE & CAPTURE");
-                    let (card, _) = ui.allocate_exact_size(Vec2::new(210.0, 72.0), Sense::hover());
+                    let (card, _) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::hover());
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
                     let mode_label = match project.mode {
                         mosh_core::ShowMode::Arrangement => "Timeline",
@@ -429,8 +433,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let (rec_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 22.0), Sense::hover());
                         let rec_lbl = if state.recording {
                             format!("Stop REC {:.0}s", state.record_elapsed_s)
                         } else {
@@ -449,7 +454,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             state.actions.push(UiAction::ToggleRecording);
                         }
                         let (shm_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 22.0), Sense::hover());
                         let out_lbl = if state.virtual_out && state.spout_active {
                             "OBS: LIVE"
                         } else if state.virtual_out {
@@ -473,8 +478,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let (midi_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(100.0, 22.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 22.0), Sense::hover());
                         let count = project.midi_learn.len();
                         let midi_lbl = if state.midi_learn_mode {
                             "MIDI: ON".to_string()
@@ -500,7 +506,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             }
                         }
                         let (set_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(102.0, 22.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new((width - 6.0) * 0.5, 22.0), Sense::hover());
                         if widgets::flat_button(
                             ui,
                             set_rect,
@@ -516,8 +522,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         }
                     });
                 });
-            });
-        });
+    });
 }
 
 /// Default transition duration slider (`0..=16` beats, 0.25-beat steps) with a clean bottom

@@ -37,7 +37,7 @@ pub const PREVIEW_WIDTH_COMPACT: u32 = 384;
 /// The preview's refresh rate: matches a standard 60 Hz control window without blocking stage present.
 pub const PREVIEW_FPS: u32 = 60;
 /// A thumbnail's size: 16:9, as large as the detail panel draws it on a high-DPI display.
-pub const THUMB_SIZE: (u32, u32) = (128, 72);
+pub const THUMB_SIZE: (u32, u32) = (256, 144);
 /// Stage frames after the renderer is built in which no thumbnail is drawn: the first frames
 /// are the ones that compile pipelines and fill caches, and they are late enough already.
 pub const THUMB_WARMUP_FRAMES: u32 = 30;

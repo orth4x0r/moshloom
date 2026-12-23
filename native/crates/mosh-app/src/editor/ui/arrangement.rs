@@ -32,7 +32,11 @@ use crate::editor::ui::{DragPayload, EditorUi, clip_slot, thumb_params};
 const HEADER: f32 = 178.0;
 const RULER: f32 = 22.0;
 const MARKERS: f32 = 22.0;
-const LANE: f32 = 70.0;
+/// A lane is at least this tall; the lanes share the height there is, up to [`MAX_LANE`].
+const MIN_LANE: f32 = 70.0;
+const MAX_LANE: f32 = 160.0;
+/// The row under the lanes with `+ Layer` and `+ Marker`.
+const BELOW: f32 = 40.0;
 const TITLE: f32 = 20.0;
 /// How close to a block's end the pointer grabs the edge instead of the block, in pixels.
 const EDGE_PX: f32 = 7.0;
@@ -189,8 +193,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     });
     let snap = !alt;
     let lanes = model.lane_count();
-    let lanes_content_h = LANE * lanes as f32 + 40.0;
     let lanes_viewport_h = (area.height() - (RULER + MARKERS)).max(0.0);
+    let lane_h = ((lanes_viewport_h - BELOW) / lanes.max(1) as f32)
+        .floor()
+        .clamp(MIN_LANE, MAX_LANE);
+    state.lane_h = lane_h;
+    let lanes_content_h = lane_h * lanes as f32 + BELOW;
     let lanes_overflow_y = lanes_content_h > lanes_viewport_h + 1.0;
     let over_ruler = pointer.is_some_and(|pos| {
         pos.x >= timeline_left
@@ -493,7 +501,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .id_salt("lanes_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let height = LANE * lanes as f32 + 40.0;
+            let height = lane_h * lanes as f32 + BELOW;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(area.width(), height), Sense::hover());
             let clip_rect = ui.clip_rect();
             let timeline = Rect::from_min_max(
@@ -502,20 +510,20 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             );
             let painter = ui.painter().with_clip_rect(timeline);
             let lane_at = |y: f32| -> Option<usize> {
-                let index = ((y - rect.top()) / LANE).floor();
+                let index = ((y - rect.top()) / lane_h).floor();
                 (index >= 0.0 && (index as usize) < lanes).then_some(index as usize)
             };
-            lanes_bottom = rect.top() + LANE * lanes as f32;
+            lanes_bottom = rect.top() + lane_h * lanes as f32;
 
             for lane in 0..lanes {
-                let y = rect.top() + LANE * lane as f32;
+                let y = rect.top() + lane_h * lane as f32;
                 let header = Rect::from_min_size(
                     Pos2::new(area.left(), y),
-                    Vec2::new(HEADER - 1.0, LANE - 1.0),
+                    Vec2::new(HEADER - 1.0, lane_h - 1.0),
                 );
                 let body = Rect::from_min_size(
                     Pos2::new(timeline_left, y),
-                    Vec2::new(timeline_width, LANE - 1.0),
+                    Vec2::new(timeline_width, lane_h - 1.0),
                 );
                 let kind = layers.get(lane).map_or(LayerKind::Visualizer, |layer| layer.kind);
                 match layers.get(lane) {
@@ -887,10 +895,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
             // The ghost of the block being dragged, on the lane it would land on.
             if let Some(drag) = state.drag {
-                let y = rect.top() + LANE * drag.lane as f32;
+                let y = rect.top() + lane_h * drag.lane as f32;
                 let ghost = Rect::from_min_max(
                     Pos2::new(axis.x(drag.start_ppq), y + 3.0),
-                    Pos2::new(axis.x(drag.end_ppq) - 1.0, y + LANE - 4.0),
+                    Pos2::new(axis.x(drag.end_ppq) - 1.0, y + lane_h - 4.0),
                 );
                 paint_block(
                     ui,
@@ -922,7 +930,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
 
             // Under the lanes: + Layer, + Song Marker, and a clear Snap/Stack hint.
-            let below = rect.top() + LANE * lanes as f32 + 6.0;
+            let below = rect.top() + lane_h * lanes as f32 + 6.0;
             let mut bx = area.left() + 6.0;
             if layers.len() < MAX_LAYERS {
                 let add = Rect::from_min_size(Pos2::new(bx, below), Vec2::new(82.0, 26.0));
@@ -953,7 +961,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui.painter().text(
                     Pos2::new(timeline_left + 12.0, below + 5.0),
                     Align2::LEFT_TOP,
-                    "Right-click or double-click any lane to add a visual block, or drag from the Browser.",
+                    "Right-click or double-click any lane to add a visual block, or drag from the library.",
                     theme::body(),
                     theme::DIM,
                 );
@@ -1005,7 +1013,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     }
 }
 
-/// One block: a title strip in the clip's colour, a body with a picture of its look.
+/// One block: a title strip in the clip's colour over a film strip of its look.
 #[allow(clippy::too_many_arguments)]
 fn paint_block(
     ui: &egui::Ui,
@@ -1026,7 +1034,7 @@ fn paint_block(
     let title = Rect::from_min_size(block.min, Vec2::new(block.width(), TITLE.min(block.height())));
     painter.rect_filled(title, theme::RADIUS, fade(color));
 
-    // A block that starts left of the view keeps its name and picture at the view's edge, so a
+    // A block that starts left of the view keeps its name at the view's edge, so a
     // long clip still says what it is while its beginning is scrolled away.
     let view_left = painter.clip_rect().left();
     let body = Rect::from_min_max(Pos2::new(block.left(), title.bottom()), block.max).shrink(2.0);
@@ -1040,17 +1048,28 @@ fn paint_block(
             &thumb_params(clip),
         )
     {
-        let width = (body.height() * 16.0 / 9.0).min(body.width());
-        // Not `clamp`: when the picture fills the body, rounding may put its bounds out of order.
-        let left = (view_left + 2.0).min(body.right() - width).max(body.left());
-        let picture =
-            Rect::from_min_size(Pos2::new(left, body.top()), Vec2::new(width, body.height()));
-        painter.with_clip_rect(block.intersect(painter.clip_rect())).image(
-            texture,
-            picture,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            fade(egui::Color32::WHITE),
-        );
+        // The picture repeats along the block, so a long clip is as easy to tell from its
+        // neighbours in the middle as at its start. Only the frames in view are painted.
+        let width = (body.height() * 16.0 / 9.0).max(1.0);
+        let film = painter.with_clip_rect(body.intersect(painter.clip_rect()));
+        let view = film.clip_rect();
+        if view.is_positive() {
+            let first = ((view.left() - body.left()) / width).floor().max(0.0);
+            let mut left = body.left() + first * width;
+            while left < view.right() {
+                let frame = Rect::from_min_size(
+                    Pos2::new(left, body.top()),
+                    Vec2::new(width - 1.0, body.height()),
+                );
+                film.image(
+                    texture,
+                    frame,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    fade(egui::Color32::from_gray(if live || selected { 235 } else { 170 })),
+                );
+                left += width;
+            }
+        }
     }
     if block.width() > 18.0 {
         let name = clip.map_or_else(|| format!("clip {}", span.clip), |clip| clip.name.clone());
