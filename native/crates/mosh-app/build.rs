@@ -1,4 +1,4 @@
-//! Embed the ilanaVisual Windows application icon (`native/assets/icon.ico`) into the
+//! Embed the ilanaVisual Windows application icon (`native/assets/icon.ico`) and the version into the
 //! `ilanaVisual.exe` PE resources when building on Windows with the Windows SDK `rc.exe`.
 
 fn main() {
@@ -25,7 +25,7 @@ fn embed_windows_icon() {
     let rc_path = out_dir.join("ilanaVisual.rc");
     let res_path = out_dir.join("ilanaVisual.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
-    let rc_content = format!("1 ICON \"{ico_escaped}\"\n");
+    let rc_content = format!("1 ICON \"{ico_escaped}\"\n{}", version_info());
     if std::fs::write(&rc_path, rc_content).is_err() {
         return;
     }
@@ -42,6 +42,45 @@ fn embed_windows_icon() {
             res_path.display()
         );
     }
+}
+
+/// What Explorer shows under Properties > Details.
+#[cfg(target_os = "windows")]
+fn version_info() -> String {
+    let var = |name: &str| std::env::var(name).unwrap();
+    let version = var("CARGO_PKG_VERSION");
+    let numbers = format!(
+        "{},{},{},0",
+        var("CARGO_PKG_VERSION_MAJOR"),
+        var("CARGO_PKG_VERSION_MINOR"),
+        var("CARGO_PKG_VERSION_PATCH")
+    );
+    format!(
+        r#"1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Ilana Audio\0"
+      VALUE "FileDescription", "ilanaVisual\0"
+      VALUE "FileVersion", "{version}\0"
+      VALUE "OriginalFilename", "ilanaVisual.exe\0"
+      VALUE "ProductName", "ilanaVisual\0"
+      VALUE "ProductVersion", "{version}\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    )
 }
 
 #[cfg(target_os = "windows")]

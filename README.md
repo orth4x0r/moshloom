@@ -50,9 +50,11 @@ interfaces and tests: `docs/superpowers/plans/2026-11-17-native-port.md`.
 - **Control UI, output & power:** OpenGL/egui control window (`Tab` switches Arrangement/Session;
   Perform/Edit workspace toggle; Menu Bar; resizable persisted panels; UI Scale `100-145%`; Reduced
   Motion; full clip presets; 30 s autosave + crash recovery; undo/redo; drag-and-drop import; `?`
-  shortcuts; design notes and pictures in `docs/ui/README.md`). Starts in `Output: Off` (internal
+  shortcuts; a show lock (`Ctrl+Shift+L`) that leaves only Blackout, Freeze and MIDI; design notes and
+  pictures in `docs/ui/README.md`). Starts in `Output: Off` (internal
   preview only) with explicit top-bar routing to Windowed (`1280x720`) or Fullscreen stage per
-  display (`F11` / `Alt+Enter`, `Esc` back), live **H.264 + 192 kbps AAC MP4** recording, and
+  display (`F11` / `Alt+Enter`, `Esc` back) and a test card for the projector; with Settings > Startup it starts
+  with the last show and the stage on its last display instead. Live **H.264 + 192 kbps AAC MP4** recording, and
   **Spout2** D3D11 + named shared-memory (`Local\ilanaVisual_Output`) broadcast. **`PowerProfile`**
   (`Auto` / `Battery` / `Balanced` / `Performance`) adapts stage/preview FPS, layer scale, UI refresh
   cap, and status cadence to Windows battery status and integrated GPUs, slows silent stopped
@@ -91,8 +93,12 @@ cargo run --manifest-path crates/mosh-tap/xtask/Cargo.toml -- bundle mosh-tap --
 #      under Ilana Audio)
 ```
 
+`scripts/package.ps1` builds the release and zips it with the plugin and the font licences for another
+PC (`target/package/ilanaVisual-<version>.zip`). Release notes, and what is still unverified:
+`native/CHANGELOG.md`.
+
 Run it: `target/release/ilanaVisual.exe [project.ron | track.<audio> | track.asd] [--fps 60] [--gpu auto|discrete|integrated]`
-(no argument: default Autopilot show over 16 scenes; starts in `Output: Off` internal monitor mode — choose
+(no argument: default Autopilot show over 16 scenes, or the last show with Settings > Startup on; starts in `Output: Off` internal monitor mode — choose
 Windowed or a Display in the top-bar `Output` menu or press `F11` / `Alt+Enter`). `--fps` caps the stage's
 frame rate (`0` = uncapped within Performance tier, default `60`): the stage presents in FIFO, so without a
 cap a 120 Hz panel draws 120 frames a second, twice the rate the budget is written for. `--gpu` selects
@@ -138,6 +144,7 @@ number — it is the same work minus presentation.
 | stress project on the laptop panel, windowed at 120 Hz, before the frame cap and the profile (release, 2.6 Mpx panels, FIFO) | GPU 20-24 ms per frame, render thread 1.0-1.7 ms, process 18% of one core, 593 MB — twice the pixels and twice the frame rate of the budget's case |
 | **clips without an early keyframe** (H.264 files that skip a timestamp and flag their first keyframe 8-10 s in) | froze for 7.8-10.3 s at the start and after each loop wrap, because a frame slightly ahead of the playhead looked like a jump backwards; four real files now show the right picture throughout at 45 and 60 calls/s. The reverse and its cost on the render thread are the next row |
 | **overlay video on its own thread, decoded on the GPU** (`mosh_video::VideoPlayer`) | the render thread only picks up the picture that is due: 0.01-0.03 ms p95 per call with three clips at once, worst 1.2 ms (a reverse cost it 200-450 ms). Ping-pong keeps the clip's own rate both ways, on a 1080p30 clip and two 960x540 clips. 1080p H.264 decode + RGB32 3.7-5.4 ms per frame instead of 19.7 (Direct3D 11, software fallback). Memory: up to about 380 MB of decoded pictures while a 1080p clip ping-pongs, given back 2 s after it stops. Clips tagged full-range now get the right black and white levels; in software they do not |
+| **show lock** (`tests/ui.rs`) | locked, a press, drag and release every 61x23 points over both views at 800x600, 1280x800 and 1920x1080, and 14 shortcuts, produce 0 commands and 0 requests |
 | **log file** (`%APPDATA%\ilanaVisual\logs`, Help > Open log folder) | every note, error and panic with a backtrace; six runs kept, 2 MB per run at most; a file without its closing line is a run that died or was killed |
 | **first app run**, loopback, nothing playing (release, integrated GPU, laptop screen only) | GPU 0.70-0.75 ms, render thread 0.05-0.11 ms per frame; process about 5.5% of one core; 322 MB |
 | **app + mosh-feed**, "reza pedia" (93 BPM) from 0:30 for 54 s | plugin mode, 93.0 BPM, bars advancing, Autopilot changed scenes; GPU 0.77-1.53 ms, render thread 0.08-0.19 ms; process about 5.6% of one core; 285 MB |

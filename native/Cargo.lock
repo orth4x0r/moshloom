@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-als"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "flate2",
  "mosh-core",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-analysis"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "rustfft",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-app"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "egui",
  "egui-winit",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-capture"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "rtrb",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-core"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bitflags 2.13.2",
  "ron",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-ipc"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "windows 0.62.2",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-midi"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "midir",
  "mosh-core",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-render"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "ash",
  "mosh-core",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-shaders"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytemuck",
  "mosh-core",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-show"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "rand_pcg",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-tap"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "mosh-ipc",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-video"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "mosh-core",
  "snap",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "mosh-visuals"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "fontdue",
  "mosh-core",

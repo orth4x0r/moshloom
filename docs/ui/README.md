@@ -64,6 +64,21 @@ of a slider is seen beside the slider. The preview, blackout, freeze, master and
 scroll away. Under them the inspector: *Clip* (its pages are Look, Effects and Motion), *Layer*,
 and *Master* (datamosh, default transition, output routing, recording, audio).
 
+## At the show
+
+- **The lock** (padlock at the right end of the status bar, `Ctrl+Shift+L`) is not Perform. Perform
+  hides panels to calm the window and still launches clips by hand. Locked, the window keeps drawing
+  the show at full contrast and answers only the strip that replaces the status bar: Blackout,
+  Freeze, and an Unlock that is held for a second. Dropped files, `Esc` and `F11` on the stage and
+  closing a window are refused with a note in the strip. MIDI controllers are not part of the window
+  and keep working. The lock is never saved.
+- **The test card** (in the Output list) takes the place of every layer, so it checks the real
+  path to the projector. While it is on, the Output box is amber and says *Test*.
+- **Start ready for the show** (Settings > Startup) is off by default, because a stage that opens by
+  itself is a surprise at home. It never opens on the primary display, where the controls are.
+
+![Locked](session-1280-locked.png)
+
 ## Decisions, and why
 
 - **View and show mode are two controls with different words.** The view is what you look at
@@ -137,6 +152,7 @@ and *Master* (datamosh, default transition, output routing, recording, audio).
 | `Ctrl+Z`, `Ctrl+Y` | undo, redo |
 | `Ctrl+S` | save |
 | `F11`, `Esc` twice (on the stage) | stage fullscreen on/off, close it and go back to the controls |
+| `Ctrl+Shift+L` | lock / unlock the controls |
 | `Shift+B`, `Shift+H` | blackout, hold: in the control window and on the stage |
 
 ## More pictures

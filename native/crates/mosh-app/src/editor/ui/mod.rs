@@ -1319,6 +1319,11 @@ pub(crate) fn app_menu(
             state.actions.push(UiAction::OpenLogFolder);
             ui.close();
         }
+        ui.separator();
+        ui.add_enabled(
+            false,
+            egui::Button::new(concat!("ilanaVisual ", env!("CARGO_PKG_VERSION"))),
+        );
     });
 }
 

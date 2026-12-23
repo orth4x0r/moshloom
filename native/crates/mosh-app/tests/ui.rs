@@ -1435,7 +1435,7 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 28] = [
+    let shots: [Shot; 29] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
@@ -1463,6 +1463,7 @@ fn screenshots() {
         ("help-800", (800.0, 600.0), View::Session, true, true, true),
         ("settings-1280", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-blackout", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1280-locked", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-freeze", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280-scrolled", (1280.0, 800.0), View::Arrangement, true, true, false),
     ];
@@ -1526,6 +1527,7 @@ fn screenshots() {
             model.apply(Command::SelectScene(0)).expect("its scene");
         }
         harness.state.settings_open = name.starts_with("settings-");
+        harness.state.controls_locked = name.ends_with("-locked");
         harness.state.master.blackout = name.ends_with("-blackout");
         if name.ends_with("-freeze") {
             harness.state.master.hold = true;

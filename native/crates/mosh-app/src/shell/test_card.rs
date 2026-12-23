@@ -88,9 +88,8 @@ impl Canvas {
         let [r, g, b] = color;
         for y in y0.max(0)..y1.min(self.height) {
             let row = (y * self.width) as usize;
-            for pixel in self.bgra[(row + x0 as usize) * 4..(row + x1 as usize) * 4].chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[b, g, r, 255]);
-            }
+            let span = (row + x0 as usize) * 4..(row + x1 as usize) * 4;
+            self.bgra[span].as_chunks_mut().0.fill([b, g, r, 255]);
         }
     }
 
@@ -232,7 +231,7 @@ mod tests {
             assert_eq!(card.len(), (w * h * 4) as usize);
             assert!((0..w).all(|x| pixel(&card, w, x, 0) == WHITE && pixel(&card, w, x, h - 1) == WHITE));
             assert!((0..h).all(|y| pixel(&card, w, 0, y) == WHITE && pixel(&card, w, w - 1, y) == WHITE));
-            assert!(card.chunks_exact(4).all(|pixel| pixel[3] == 255), "opaque");
+            assert!(card.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255), "opaque");
         }
     }
 
