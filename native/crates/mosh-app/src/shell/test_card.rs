@@ -265,4 +265,88 @@ mod tests {
     fn every_letter_of_the_card_is_drawn() {
         assert!("0123456789XILANAVISUAL".chars().all(|ch| glyph(ch) != [0; 7]));
     }
+
+    /// Offscreen, on the real device: the card reaches the output the right way up, with its own
+    /// colours, in place of the show, frozen or not, and Blackout still wins.
+    #[test]
+    fn the_output_shows_the_card_until_blackout() {
+        use std::time::Instant;
+
+        use mosh_core::{AnalysisFrame, BlendMode, ClipParams, Layer, LayerState, RenderPlan};
+
+        use super::super::scene::{Pictures, Scene, VideoBank, render_frame};
+        use crate::monitor::{LayerMix, MasterMix};
+
+        let (w, h) = (640u32, 360u32);
+        let mut scene = Scene::new((w, h), &[Layer::default()]).expect("scene");
+        let mut videos = VideoBank::default();
+        let project = crate::core::default_project();
+        let plan = RenderPlan {
+            layers: vec![LayerState {
+                layer: 0,
+                clip: None,
+                visualizer: Some("tunnel".to_string()),
+                params: ClipParams::default(),
+                effects: Vec::new(),
+                transition: None,
+                blend: BlendMode::Normal,
+                opacity: 1.0,
+                seed: 0,
+            }],
+            ..RenderPlan::default()
+        };
+        let mut shown = |master: MasterMix| {
+            let mut last = None;
+            for step in 0..5 {
+                let outcome = render_frame(
+                    &mut scene,
+                    &plan,
+                    &[None],
+                    &AnalysisFrame::default(),
+                    step as f32 * 0.1,
+                    Instant::now(),
+                    &mut videos,
+                    &project,
+                    Pictures {
+                        export: true,
+                        export_size: (w, h),
+                        ..Pictures::default()
+                    },
+                    master,
+                    LayerMix::default(),
+                    None,
+                    false,
+                )
+                .expect("frame");
+                last = outcome.preview.or(last);
+            }
+            let picture = last.expect("a picture came back");
+            assert_eq!((picture.width, picture.height), (w, h));
+            picture.rgba
+        };
+
+        let card = picture(w, h);
+        let worst = |rgba: &[u8]| {
+            let pairs = rgba.as_chunks::<4>().0.iter().zip(card.as_chunks::<4>().0);
+            pairs
+                .map(|(got, want)| {
+                    let channels = [(0, 2), (1, 1), (2, 0)];
+                    channels.map(|(rgb, bgr)| got[rgb].abs_diff(want[bgr])).into_iter().max()
+                })
+                .max()
+                .flatten()
+                .unwrap_or(0)
+        };
+        let on = MasterMix {
+            test_card: true,
+            ..MasterMix::default()
+        };
+        let difference = worst(&shown(on));
+        println!("test card: worst channel {difference}/255 from the picture");
+        assert!(difference <= 3, "the output is {difference}/255 from the card");
+        assert!(worst(&shown(MasterMix { hold: true, ..on })) <= 3, "also while frozen");
+        assert!(worst(&shown(MasterMix::default())) > 100, "off: the show is back");
+        let dark = shown(MasterMix { blackout: true, ..on });
+        assert!(dark.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]), "blackout wins");
+    }
 }
