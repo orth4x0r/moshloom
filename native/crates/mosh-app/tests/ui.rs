@@ -3086,6 +3086,13 @@ fn locking_drops_what_was_half_done_and_still_shows_warnings() {
 
     harness.key(&model, Key::L, LOCK_CHORD);
     assert!(!harness.state.controls_locked);
+    assert!(harness.idle(&model).contains_text("Display 2 was lost"), "still true once unlocked");
+
+    harness.key(&model, Key::L, LOCK_CHORD);
+    model.show_note(NoteSeverity::Warn, format!("{} unlock first", ui::REFUSED));
+    assert!(harness.idle(&model).contains_text(ui::REFUSED));
+    harness.key(&model, Key::L, LOCK_CHORD);
+    assert!(!harness.idle(&model).contains_text(ui::REFUSED), "no longer true once unlocked");
 }
 
 #[test]
@@ -3112,4 +3119,18 @@ fn the_test_card_switch_shows_in_the_output_box_and_locking_turns_it_off() {
         harness.state.actions.as_slice(),
         [UiAction::SetMasterMix(mix)] if !mix.test_card
     ));
+}
+
+#[test]
+fn a_pc_in_light_mode_gets_the_same_dark_controls() {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let light = egui::RawInput {
+        system_theme: Some(egui::Theme::Light),
+        ..Default::default()
+    };
+    let mut field = egui::Color32::WHITE;
+    let mut output = ctx.run_ui(light, |ui| field = ui.visuals().extreme_bg_color);
+    output.textures_delta.clear();
+    assert_eq!(field, theme::SLOT);
 }

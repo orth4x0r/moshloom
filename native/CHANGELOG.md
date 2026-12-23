@@ -25,6 +25,18 @@ called 1.0 is under "Not verified yet".
 - The version is in the Help menu and in the file's properties, and `scripts/package.ps1` makes a
   zip for another PC.
 
+### Fixed
+
+- With Windows in light mode, text fields, lists and tooltips were drawn white in the dark window.
+  They are now dark whatever Windows is set to.
+
+### Checked without the real hardware
+
+The Windows build was run with software Vulkan and two simulated displays (2026-12-23): the stage
+goes to the second display, waits when that display is taken away and returns when it comes back,
+with the test card still on; the lock refuses to close the window; and after a restart with that
+display missing, the last show opens and the stage follows as soon as the display is connected.
+
 ### Not verified yet
 
 - The stage coming back after an HDMI cable is unplugged and plugged in again, on real hardware.

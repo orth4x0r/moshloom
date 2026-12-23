@@ -25,7 +25,7 @@ use crate::core::{default_project, window_title};
 use crate::editor::model::{
     ClipSource, Command as EditorCommand, EditorError, EditorOutcome, NoteSeverity,
 };
-use crate::editor::ui::{BrowserTab, StageDisplay, StageInfo, UiAction};
+use crate::editor::ui::{BrowserTab, REFUSED, StageDisplay, StageInfo, UiAction};
 use crate::editor::{EditorModel, EditorUi, EditorWindow};
 use crate::monitor::{
     Area, Chrome, LayerMix, MonitorInfo, OutputMode, SavedLayout, SavedWindow, StageTarget,
@@ -936,7 +936,7 @@ impl Shell {
 
     /// Say in the control window why something the OS asked for did not happen.
     fn refuse_while_locked(&mut self, why: &str) {
-        self.model.show_note(NoteSeverity::Warn, why);
+        self.model.show_note(NoteSeverity::Warn, format!("{REFUSED} {why}"));
         if let Some(editor) = self.editor.as_mut() {
             editor.request_paint(Instant::now());
         }
@@ -1729,7 +1729,7 @@ impl ApplicationHandler<UserEvent> for Shell {
 
         match event {
             WindowEvent::CloseRequested if self.editor_ui.controls_locked => {
-                self.refuse_while_locked("Controls locked: unlock them before closing a window");
+                self.refuse_while_locked("unlock them before closing a window");
             }
             WindowEvent::CloseRequested => {
                 if is_control {
@@ -1821,7 +1821,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::DroppedFile(path) if is_control => {
                 self.editor_ui.hovered_file = None;
                 if self.editor_ui.controls_locked {
-                    self.refuse_while_locked("Controls locked: unlock them before adding files");
+                    self.refuse_while_locked("unlock them before adding files");
                 } else {
                     self.handle_dropped_file(path);
                 }

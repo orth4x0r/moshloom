@@ -44,7 +44,7 @@ use crate::preview::{Picture, ThumbRequest, has_thumbnail, thumb_key};
 
 pub use arrangement::{SpanDrag, SpanZone, TimeAxis, drag_result, hit_span};
 pub use detail::{DetailPage, DetailPlan, detail_plan};
-pub use lock::UNLOCK_HOLD;
+pub use lock::{REFUSED, UNLOCK_HOLD};
 pub use monitor::dock_width as monitor_dock_width;
 pub use session::{
     HeaderDrawn, HeaderRects, MIN_COLUMN, TWO_ROW_COLUMN, cell_height, column_layout,
@@ -735,7 +735,7 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
     let ctx = root.ctx().clone();
     if lock::chord_pressed(&ctx) {
         if state.controls_locked {
-            state.controls_locked = false;
+            lock::unlock(state, model);
         } else {
             lock::lock(&ctx, state, model, &mut out);
         }

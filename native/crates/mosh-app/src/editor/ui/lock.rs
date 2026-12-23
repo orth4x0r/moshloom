@@ -66,6 +66,18 @@ pub(super) fn lock(
     ctx.request_repaint();
 }
 
+/// How a note about something the lock refused begins.
+pub const REFUSED: &str = "Controls locked:";
+
+/// Give the controls back, and take down a note that only says they are locked.
+pub(super) fn unlock(state: &mut EditorUi, model: &EditorModel) {
+    state.controls_locked = false;
+    state.unlock_held_since = None;
+    if let Some(text) = model.message().filter(|text| text.starts_with(REFUSED)) {
+        state.message_seen = Some((text.to_string(), f64::NEG_INFINITY));
+    }
+}
+
 /// `Ctrl+Shift+L`: a chord nobody presses by accident, so it also unlocks at once.
 pub(super) fn chord_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|input| {
@@ -118,8 +130,7 @@ pub(super) fn bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) 
     if response.is_pointer_button_down_on() {
         let since = *state.unlock_held_since.get_or_insert(now);
         if now - since >= UNLOCK_HOLD {
-            state.controls_locked = false;
-            state.unlock_held_since = None;
+            self::unlock(state, model);
         }
         ui.ctx().request_repaint();
     } else {

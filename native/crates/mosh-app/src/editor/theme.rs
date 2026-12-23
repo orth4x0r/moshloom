@@ -246,7 +246,10 @@ pub fn apply(ctx: &egui::Context) {
     ] {
         widget.corner_radius = RADIUS.into();
     }
-    ctx.set_visuals(visuals);
+    // Whatever Windows is set to: egui follows the system theme by default, and on a PC in light
+    // mode the text fields, lists and tooltips came out white.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(GAP * 2.0, GAP);
         style.spacing.button_padding = egui::vec2(GAP * 2.0, GAP);
