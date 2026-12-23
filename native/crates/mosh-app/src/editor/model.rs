@@ -963,6 +963,17 @@ impl EditorModel {
                 if MediaKind::of(&clip.visualizer) != MediaKind::of(&visualizer) {
                     clip.video = default_media(&visualizer);
                 }
+                // The controls mean something else on a picture (zoom, mirror, rotation), so
+                // values set for a drawn scene would distort it; and the other way round.
+                if clip.visualizer != visualizer
+                    && (shows_a_picture(&clip.visualizer) || shows_a_picture(&visualizer))
+                {
+                    let fresh = new_clip(clip.id, &visualizer);
+                    clip.params.p = fresh.params.p;
+                    clip.ranges = fresh.ranges;
+                    clip.pulse_depth = fresh.pulse_depth;
+                    clip.param_mods = fresh.param_mods;
+                }
                 clip.visualizer = visualizer;
                 Ok(EditorOutcome::changed())
             }
@@ -2099,6 +2110,12 @@ fn default_media(visualizer: &str) -> Option<String> {
     }
 }
 
+/// Does this visualizer show somebody's picture (a video, a photo, a camera)? Its parameters are
+/// neutral at 0, where a drawn scene's start in the middle.
+fn shows_a_picture(visualizer: &str) -> bool {
+    matches!(visualizer, "overlay" | "camera")
+}
+
 /// A fresh clip of `visualizer`: the look in the middle of its range, a light beat pulse, and the
 /// web app's `newBlock` default datamosh (`mosh:.6, trans:2`).
 pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
@@ -2125,13 +2142,15 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
     } else {
         (Vec::new(), Transition::default())
     };
-    let default_p = if matches!(visualizer, "overlay" | "camera") {
-        // Overlay and camera parameters are neutral at 0.0 (1.0x zoom/speed, centred, unmirrored).
-        [0.0; 8]
+    let (default_p, pulse) = if shows_a_picture(visualizer) {
+        // Overlay and camera parameters are neutral at 0.0 (1.0x zoom/speed, centred, unmirrored),
+        // and stay there on the beat: the pulse moves all eight, so it would zoom, mirror and turn
+        // the picture. It is still there to be turned up.
+        ([0.0; 8], 0.0)
     } else {
         // p0..p3 are the look (speed, density, hue, variant): start in the middle. p4..p7 are
         // post amounts on the classic scenes: start with none.
-        [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+        ([0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0], 0.25)
     };
     Clip {
         id,
@@ -2143,7 +2162,7 @@ pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
             seed: 0,
         },
         ranges: [[ParamRange::default(); 8]; 4],
-        pulse_depth: [0.25; 4],
+        pulse_depth: [pulse; 4],
         param_mods: [mosh_core::ParamMod::default(); 8],
         effects,
         transition_in,
@@ -2484,6 +2503,29 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_turned_into_a_video_starts_neutral() {
+        let mut model = EditorModel::new(crate::core::default_project());
+        let clip = model.project().clips[0].id;
+        let become_kind = |model: &mut EditorModel, visualizer: &str| {
+            let visualizer = visualizer.to_string();
+            model.apply(Command::SetVisualizer { clip, visualizer }).expect("visualizer");
+            model.project().clips[0].clone()
+        };
+        let video = become_kind(&mut model, "overlay");
+        assert_eq!((video.params.p, video.pulse_depth), ([0.0; 8], [0.0; 4]));
+        assert_eq!(video.ranges, [[ParamRange::default(); 8]; 4]);
+
+        // Back to a drawn scene: moving again, as a new clip of it would be.
+        let tunnel = become_kind(&mut model, "tunnel");
+        assert_eq!(tunnel.params.p, new_clip(0, "tunnel").params.p);
+        assert_eq!(tunnel.pulse_depth, new_clip(0, "tunnel").pulse_depth);
+
+        // Between two drawn scenes the look carries over, as before.
+        model.apply(Command::SetPulseDepth { clip, level: 1, depth: 0.7 }).expect("pulse");
+        assert_eq!(become_kind(&mut model, "vortex").pulse_depth[0], 0.7);
+    }
+
+    #[test]
     fn camera_clip_starts_with_neutral_zero_params_and_helpers_work() {
         let cam = new_clip(1, "camera");
         assert_eq!(cam.params.p, [0.0; 8]);
@@ -2491,6 +2533,13 @@ mod tests {
 
         let overlay = new_clip(2, "overlay");
         assert_eq!(overlay.params.p, [0.0; 8]);
+        // On the beat too: the pulse would zoom, turn and brighten the picture.
+        for clip in [&cam, &overlay] {
+            for level in 1..=4 {
+                let shown = mosh_show::mapping::resolve_params(clip, level, 1.0, &clip.params.p);
+                assert_eq!(shown, [0.0; 8], "{} at level {level}", clip.visualizer);
+            }
+        }
 
         let tunnel = new_clip(3, "tunnel");
         assert_eq!(tunnel.params.p, [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]);

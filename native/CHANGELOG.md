@@ -30,6 +30,14 @@ called 1.0 is under "Not verified yet".
 - With Windows in light mode, text fields, lists and tooltips were drawn white in the dark window.
   They are now dark whatever Windows is set to.
 
+- Stopping a layer, or Stop all, left its last picture on the stage, also under or over the other
+  layers. A stopped layer now leaves the stage, and with everything stopped the stage is black.
+  While Freeze is on, the frozen picture stays.
+- A video, photo or camera clip zoomed, mirrored, turned 90 degrees and brightened on every beat,
+  and stayed that way in silence, with every control at 0%. New ones are left as they are until a
+  control, the Pulse or an audio modulation is turned up, and Auto-DJ no longer moves them. **A
+  clip already saved keeps its Pulse: set it to 0% under Ranges, or add the file again.**
+
 ### Checked without the real hardware
 
 The Windows build was run with software Vulkan and two simulated displays (2026-12-23): the stage

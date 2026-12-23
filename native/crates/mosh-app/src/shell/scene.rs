@@ -48,6 +48,9 @@ pub(super) struct Scene {
     /// Adjustment and Mask layers (`mosh_visuals::stack`): allocates nothing until a show has one.
     stack: Stack,
     pub(super) slots: Vec<LayerSlot>,
+    /// Which slots hold a picture that is playing. A stopped layer's target keeps its last frame,
+    /// and that must not stay on the stage; frozen, the stage keeps what was playing.
+    showing: Vec<bool>,
     /// Where a clip thumbnail is drawn (`crate::preview`), built on first use.
     pub(super) thumb: Option<LayerTarget>,
     /// Scratch targets for live solo auditioning when `MonitorSource::SelectedClip` is on an idle clip.
@@ -100,6 +103,7 @@ impl Scene {
             test_card: None,
             stack: Stack::new(),
             slots: Vec::with_capacity(layers.len()),
+            showing: Vec::new(),
             thumb: None,
             clip_preview: None,
             clip_preview_fx: None,
@@ -426,7 +430,7 @@ pub(super) fn render_frame(
     // Visibility culling: skip scene shaders, fluid, mosh, FX, and media uploads for any layer
     // whose effective opacity is 0 (Master Blackout, Bypass, Solo-muted, Crossfader-faded, or
     // 0% opacity), unless it is tapped as the SelectedClip monitor or masks a visible layer above.
-    let (eff_opacities, visible, stacked) = compute_layer_visibility(
+    let (mut eff_opacities, visible, stacked) = compute_layer_visibility(
         plan,
         &kinds,
         master_alpha,
@@ -434,6 +438,20 @@ pub(super) fn render_frame(
         layer_mix,
         preview_source_idx,
     );
+    if scene.showing.len() < plan.layers.len() {
+        scene.showing.resize(plan.layers.len(), false);
+    }
+    for (index, opacity) in eff_opacities.iter_mut().enumerate() {
+        if kinds[index] == LayerKind::Adjustment {
+            continue;
+        }
+        if !master.hold {
+            scene.showing[index] = plan.layers[index].visualizer.is_some();
+        }
+        if !scene.showing[index] {
+            *opacity = 0.0;
+        }
+    }
 
     let effective_states: Vec<Cow<'_, LayerState>> = plan
         .layers
@@ -1243,6 +1261,74 @@ mod mosh_disable_tests {
         assert_eq!(disabled.effects.len(), 1);
         assert_eq!(disabled.effects[0].kind, EffectKind::Echo);
         assert_eq!(disabled.transition.unwrap().kind, TransitionKind::Crossfade);
+    }
+
+    /// Offscreen, on the real device: a stopped layer leaves the output, alone or under another
+    /// one; frozen, what was playing stays, and what had stopped before does not come back.
+    #[test]
+    fn a_stopped_layer_leaves_the_output() {
+        let (w, h) = (320u32, 180u32);
+        let layers = [mosh_core::Layer::default(), mosh_core::Layer::default()];
+        let mut scene = Scene::new((w, h), &layers).expect("scene");
+        let mut videos = VideoBank::default();
+        let project = crate::core::default_project();
+        let mut step = 0;
+        // The brightest channel of the output, with each layer playing or stopped.
+        let mut brightest = |playing: [bool; 2], hold: bool| {
+            let layers = playing.into_iter().enumerate().map(|(layer, on)| LayerState {
+                layer,
+                clip: None,
+                visualizer: on.then(|| "tunnel".to_string()),
+                params: ClipParams::default(),
+                effects: Vec::new(),
+                transition: None,
+                blend: BlendMode::Normal,
+                opacity: 1.0,
+                seed: 0,
+            });
+            let plan = RenderPlan {
+                layers: layers.collect(),
+                ..RenderPlan::default()
+            };
+            let mut last = None;
+            for _ in 0..5 {
+                step += 1;
+                let outcome = render_frame(
+                    &mut scene,
+                    &plan,
+                    &[None, None],
+                    &AnalysisFrame::default(),
+                    step as f32 * 0.1,
+                    Instant::now(),
+                    &mut videos,
+                    &project,
+                    Pictures {
+                        export: true,
+                        export_size: (w, h),
+                        ..Pictures::default()
+                    },
+                    MasterMix {
+                        hold,
+                        ..MasterMix::default()
+                    },
+                    LayerMix::default(),
+                    None,
+                    false,
+                )
+                .expect("frame");
+                last = outcome.preview.or(last);
+            }
+            let rgba = last.expect("a picture came back").rgba;
+            let pixels = rgba.as_chunks::<4>().0.iter();
+            pixels.flat_map(|pixel| pixel[..3].iter().copied()).max().unwrap_or(0)
+        };
+        assert!(brightest([true, true], false) > 100, "both play");
+        assert!(brightest([true, false], false) > 100, "one plays");
+        assert_eq!(brightest([false, false], false), 0, "all stopped: black");
+        assert_eq!(brightest([false, false], true), 0, "freezing brings nothing back");
+        assert!(brightest([false, true], false) > 100, "plays again");
+        assert!(brightest([false, false], true) > 100, "frozen: the picture stays");
+        assert_eq!(brightest([false, false], false), 0, "released: black");
     }
 
     #[test]

@@ -584,6 +584,27 @@ fn autopilot_build_ramps_tension_and_swells_accent_into_drop() {
 }
 
 #[test]
+fn autopilot_build_leaves_video_and_camera_pictures_alone() {
+    for visualizer in ["overlay", "camera"] {
+        let mut c0 = clip(1);
+        c0.visualizer = visualizer.to_string();
+        c0.params.p = [0.0; 8];
+        let mut show = mosh_show::Show::new(project(
+            ShowMode::Autopilot,
+            vec![c0],
+            grid(&[&[Some(1)]], LaunchQuantize::Bar),
+        ));
+        show.update(&frame(0.0, 1, bar()), &[]);
+        show.update(&frame(4.0, 1, EventFlags::BAR | EventFlags::BUILD_START), &[]);
+        for bars in 2..5 {
+            let plan = show.update(&frame(f64::from(bars) * 4.0, 1, bar()), &[]);
+            assert_eq!(plan.layers[0].clip, Some(1));
+            assert_eq!(plan.layers[0].params.p, [0.0; 8], "{visualizer} at bar {bars}");
+        }
+    }
+}
+
+#[test]
 fn autopilot_drop_on_bar_crossing_frame_lands_immediately_without_slipping_a_bar() {
     use mosh_core::{EffectKind, EffectSlot};
 

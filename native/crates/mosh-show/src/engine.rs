@@ -738,7 +738,8 @@ impl Show {
         auto_kind: Option<AutoLaunchKind>,
     ) {
         let Some(clip) = self.project.clips.iter().find(|c| c.id == id).cloned() else { return };
-        let auto_procedural = !manual && self.mode == ShowMode::Autopilot;
+        let auto_procedural =
+            !manual && self.mode == ShowMode::Autopilot && !shows_a_picture(&clip);
         let (seed, base) = if clip.follow == FollowAction::RandomProcedural || auto_procedural {
             let seed = self.rng.next_u64();
             (seed, procedural::positions(&clip, level, seed))
@@ -1331,11 +1332,12 @@ impl Show {
         level: u8,
     ) -> LayerState {
         // The bias may push the pulse by up to half again, never below silence.
-        let tension = if self.mode == ShowMode::Autopilot && !self.locked {
-            self.build_tension
-        } else {
-            0.0
-        };
+        let tension =
+            if self.mode == ShowMode::Autopilot && !self.locked && !shows_a_picture(clip) {
+                self.build_tension
+            } else {
+                0.0
+            };
         let pulse = mapping::beat_pulse(f.beat_phase)
             * (1.0 + 0.5 * self.bias).max(0.0)
             * (1.0 + 0.35 * tension);
@@ -1425,6 +1427,15 @@ fn target_energy_range(kind: AutoLaunchKind, level: u8) -> (f32, f32) {
 /// The authored parameter positions, as positions inside the level's range.
 fn authored_positions(clip: &Clip) -> [f32; 8] {
     clip.params.p.map(|value| value.clamp(0.0, 1.0))
+}
+
+/// Does this clip show somebody's picture (a video, a photo, a camera) and not a drawn scene?
+///
+/// Its parameters are neutral at 0, and moving them all at once zooms, mirrors, turns and
+/// brightens the picture. The automation leaves them where the clip puts them; `RandomProcedural`,
+/// the clip's own pulse and its audio modulation still move them, because they are asked for.
+fn shows_a_picture(clip: &Clip) -> bool {
+    matches!(clip.visualizer.as_str(), "overlay" | "camera")
 }
 
 /// Does this transition ask for something to cross from?
