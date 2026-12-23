@@ -20,6 +20,17 @@ pub(super) enum StageKeyAction {
     Detach,
 }
 
+impl StageKeyAction {
+    /// The same key while the controls are locked: the emergency toggles, and nothing that could
+    /// close or move the output.
+    pub(super) fn while_locked(self) -> StageKeyAction {
+        match self {
+            StageKeyAction::ToggleBlackout | StageKeyAction::ToggleHold => self,
+            _ => StageKeyAction::None,
+        }
+    }
+}
+
 /// Modifiers and the pending `Esc` of the stage window; reset when it closes or loses the focus.
 #[derive(Debug, Default)]
 pub(super) struct StageKeys {

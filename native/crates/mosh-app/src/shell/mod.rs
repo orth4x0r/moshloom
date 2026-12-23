@@ -928,6 +928,14 @@ impl Shell {
         }
     }
 
+    /// Say in the control window why something the OS asked for did not happen.
+    fn refuse_while_locked(&mut self, why: &str) {
+        self.model.show_note(NoteSeverity::Warn, why);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
+        }
+    }
+
     /// Carry out a key pressed on the stage. Notes go to the control window, never the picture.
     fn run_stage_key(&mut self, action: StageKeyAction) {
         match action {
@@ -1686,6 +1694,9 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
 
         match event {
+            WindowEvent::CloseRequested if self.editor_ui.controls_locked => {
+                self.refuse_while_locked("Controls locked: unlock them before closing a window");
+            }
             WindowEvent::CloseRequested => {
                 if is_control {
                     if self.model.modified() && !self.pending_exit {
@@ -1717,6 +1728,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                 let action =
                     self.stage_keys
                         .press(&logical_key, physical_key, repeat, Instant::now());
+                let action = if self.editor_ui.controls_locked {
+                    action.while_locked()
+                } else {
+                    action
+                };
                 self.run_stage_key(action);
             }
             WindowEvent::ModifiersChanged(modifiers) if is_stage => {
@@ -1751,7 +1767,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.control_occluded = occluded;
                 self.sync_preview();
             }
-            WindowEvent::HoveredFile(path) if is_control => {
+            WindowEvent::HoveredFile(path) if is_control && !self.editor_ui.controls_locked => {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1770,7 +1786,11 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::DroppedFile(path) if is_control => {
                 self.editor_ui.hovered_file = None;
-                self.handle_dropped_file(path);
+                if self.editor_ui.controls_locked {
+                    self.refuse_while_locked("Controls locked: unlock them before adding files");
+                } else {
+                    self.handle_dropped_file(path);
+                }
             }
             WindowEvent::Destroyed => {
                 if is_stage && self.output_mode.is_fullscreen() {

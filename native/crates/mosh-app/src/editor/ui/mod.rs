@@ -24,6 +24,7 @@
 mod arrangement;
 mod browser;
 mod detail;
+mod lock;
 mod monitor;
 mod session;
 mod settings_modal;
@@ -43,6 +44,7 @@ use crate::preview::{Picture, ThumbRequest, has_thumbnail, thumb_key};
 
 pub use arrangement::{SpanDrag, SpanZone, TimeAxis, drag_result, hit_span};
 pub use detail::{DetailPage, DetailPlan, detail_plan};
+pub use lock::UNLOCK_HOLD;
 pub use monitor::dock_width as monitor_dock_width;
 pub use session::{
     HeaderDrawn, HeaderRects, MIN_COLUMN, TWO_ROW_COLUMN, cell_height, column_layout,
@@ -401,6 +403,10 @@ pub struct EditorUi {
     pub confirm_delete_layer: Option<usize>,
     /// Calm Perform workspace mode (hides Browser & bottom Detail inspector for clutter-free live use).
     pub perform_mode: bool,
+    /// The show lock: the window takes no input but Blackout, Freeze and Unlock (see `lock.rs`).
+    pub controls_locked: bool,
+    /// Since when Unlock is being held (`egui` input time).
+    pub unlock_held_since: Option<f64>,
     /// When `false` (default), Clip Inspector shows simple direct sliders; when `true`, reveals
     /// per-intensity-level `[min..max]` brackets, Pulse depth, and per-parameter audio modulation.
     pub show_reactive_ranges: bool,
@@ -527,6 +533,8 @@ impl Default for EditorUi {
             quit_confirm_open: false,
             confirm_delete_layer: None,
             perform_mode: false,
+            controls_locked: false,
+            unlock_held_since: None,
             show_reactive_ranges: false,
             show_quickstart: false,
             focus_search: false,
@@ -724,7 +732,36 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         root.ctx().set_zoom_factor(target_zoom);
     }
 
-    shortcuts(root, state, model, &mut out);
+    let ctx = root.ctx().clone();
+    if lock::chord_pressed(&ctx) {
+        if state.controls_locked {
+            state.controls_locked = false;
+        } else {
+            lock::lock(&ctx, state, model, &mut out);
+        }
+    }
+    let locked = state.controls_locked.then(|| {
+        lock::shortcuts(&ctx, state);
+        egui::Panel::bottom("lock_bar")
+            .exact_size(theme::ROW)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(root, |ui| lock::bar(ui, state, model));
+        // Everything drawn from here on ignores the pointer, and looks the same as unlocked: the
+        // performer still reads the show from it.
+        root.visuals_mut().disabled_alpha = 1.0;
+        root.disable();
+        (
+            out.len(),
+            state.actions.len(),
+            state.master,
+            state.layer_mix,
+            state.settings.clone(),
+        )
+    });
+    if locked.is_none() {
+        shortcuts(root, state, model, &mut out);
+    }
 
     let screen = root.ctx().content_rect();
     let window_w = screen.width();
@@ -745,11 +782,13 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
             )
             .show(root, |ui| quickstart_bar(ui, state));
     }
-    egui::Panel::bottom("status_bar")
-        .exact_size(theme::ROW)
-        .resizable(false)
-        .frame(egui::Frame::new().fill(theme::BG))
-        .show(root, |ui| status_bar(ui, state, model, &mut out));
+    if locked.is_none() {
+        egui::Panel::bottom("status_bar")
+            .exact_size(theme::ROW)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(root, |ui| status_bar(ui, state, model, &mut out));
+    }
     let panels = model.panels();
     let inspector = panels.detail && !state.perform_mode;
     state.inspector_side = window_w >= monitor::MIN_WINDOW_WIDTH;
@@ -848,9 +887,18 @@ pub fn draw(root: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) -> V
         settings_modal::draw_destructive_confirm(root.ctx(), state, model, &mut out);
     }
 
+    // A widget that reads the pointer directly does not know it is disabled: the lock lets nothing
+    // but its own strip through.
+    if let Some((commands, actions, master, layer_mix, settings)) = locked {
+        out.truncate(commands);
+        state.actions.truncate(actions);
+        state.master = master;
+        state.layer_mix = layer_mix;
+        state.settings = settings;
+    }
+
     // Tab is a view switch here, not a walk through the widgets: give back the focus egui just
     // moved, unless it is in a text field (where Tab and every other key belong to the field).
-    let ctx = root.ctx().clone();
     if !ctx.text_edit_focused() && !state.bpm_edit_open {
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -1112,6 +1160,10 @@ pub(crate) fn app_menu(
             .checkbox(&mut state.perform_mode, "Perform Mode (Calm / Clutter-Free)")
             .clicked()
         {
+            ui.close();
+        }
+        if ui.button("Lock Controls            Ctrl+Shift+L").clicked() {
+            lock::lock(ui.ctx(), state, model, out);
             ui.close();
         }
         let panels = model.panels();
@@ -1886,7 +1938,14 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
     left_edge = pwr.right() + left_pad;
     divider(ui, left_edge);
     left_edge += left_pad;
-    let detail = button(rect.right() - pad - 64.0, 64.0);
+    let lock_btn = button(rect.right() - pad - 24.0, 24.0);
+    if widgets::ghost_icon(ui, lock_btn, "lock_controls", theme::DIM, false, widgets::lock_icon)
+        .on_hover_text("Lock the controls for the show: only Blackout, Freeze and MIDI keep working (Ctrl+Shift+L)")
+        .clicked()
+    {
+        lock::lock(ui.ctx(), state, model, out);
+    }
+    let detail = button(lock_btn.left() - 2.0 - 64.0, 64.0);
     if panel_toggle(
         ui,
         detail,
@@ -2440,6 +2499,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
     (
         "Output & Master",
         &[
+            ("Ctrl+Shift+L", "lock the controls for the show (MIDI, Shift+B and Shift+H still work)"),
             ("Shift+B", "instant master blackout (also on the stage)"),
             ("Shift+H", "freeze / hold current visual frame (also on the stage)"),
             ("Datamosh FX toggle", "disable Datamosh globally (Monitor dock or Edit menu)"),

@@ -2961,3 +2961,127 @@ fn the_help_overlay_keeps_its_rows_inside_the_window() {
         assert!(rows > 10, "{size:?}: only {rows} texts of the overlay were drawn");
     }
 }
+
+/// Hold the mouse button on `at` for `seconds`, then let go.
+fn hold(harness: &mut Harness, model: &EditorModel, at: Pos2, seconds: f64) {
+    harness.pointer(model, at, Some(true));
+    let end = harness.time + seconds;
+    while harness.time < end {
+        harness.idle(model);
+    }
+    harness.pointer(model, at, Some(false));
+}
+
+const LOCK_CHORD: Modifiers = Modifiers {
+    alt: false,
+    ctrl: true,
+    shift: true,
+    mac_cmd: false,
+    command: true,
+};
+const LOCKED: &str = "LOCKED · hold to unlock";
+
+#[test]
+fn locked_controls_answer_only_the_lock_strip() {
+    let mut model = demo_project();
+    model.set_status(busy_status(&model, 33.0));
+    for size in SIZES {
+        for view in [View::Session, View::Arrangement] {
+            if model.view() != view {
+                model.apply(Command::SelectView(view)).expect("view");
+            }
+            let mut harness = Harness::new(size);
+            harness.idle(&model);
+            harness.key(&model, Key::L, LOCK_CHORD);
+            assert!(harness.state.controls_locked);
+            harness.state.actions.clear();
+            let before = harness.state.settings.clone();
+            let master = harness.state.master;
+
+            // Every control in the window, by brute force: a click and a drag every few points.
+            let strip_top = size.1 - theme::ROW;
+            let mut y = 6.0;
+            while y < strip_top - 2.0 {
+                let mut x = 6.0;
+                while x < size.0 {
+                    let at = Pos2::new(x, y);
+                    let mut commands = harness.pointer(&model, at, Some(true)).commands;
+                    commands.extend(harness.pointer(&model, at + Vec2::new(9.0, 5.0), None).commands);
+                    commands
+                        .extend(harness.pointer(&model, at + Vec2::new(9.0, 5.0), Some(false)).commands);
+                    assert!(commands.is_empty(), "{view:?} {size:?} at {at:?}: {commands:?}");
+                    assert!(
+                        harness.state.actions.is_empty(),
+                        "{view:?} {size:?} at {at:?} asked the shell for something"
+                    );
+                    x += 61.0;
+                }
+                y += 23.0;
+            }
+            for key in [Key::Tab, Key::Num1, Key::Num0, Key::Space, Key::Enter, Key::M, Key::B, Key::F1] {
+                assert!(harness.key(&model, key, Modifiers::NONE).commands.is_empty(), "{key:?}");
+            }
+            for key in [Key::N, Key::O, Key::S, Key::Z, Key::Comma, Key::M] {
+                assert!(harness.key(&model, key, Modifiers::COMMAND).commands.is_empty(), "{key:?}");
+            }
+            assert!(harness.state.actions.is_empty());
+            assert_eq!(harness.state.settings, before);
+            assert_eq!(harness.state.master, master);
+            assert!(!ui_modal_open(&harness.state));
+
+            // The emergency keys and buttons still work.
+            harness.key(&model, Key::B, Modifiers::SHIFT);
+            assert!(harness.state.master.blackout);
+            harness.key(&model, Key::H, Modifiers::SHIFT);
+            assert!(harness.state.master.hold);
+            let strip = harness.idle(&model);
+            let find = |name: &str| {
+                strip
+                    .texts
+                    .iter()
+                    .find(|text| text.text == name && text.rect.center().y > strip_top)
+                    .unwrap_or_else(|| panic!("{name} is not in the lock strip"))
+                    .rect
+                    .center()
+            };
+            click(&mut harness, &model, find("Blackout"));
+            click(&mut harness, &model, find("Freeze"));
+            assert!(!harness.state.master.blackout && !harness.state.master.hold);
+            assert_eq!(harness.state.actions.len(), 4);
+
+            // A click does not unlock; holding does.
+            click(&mut harness, &model, find(LOCKED));
+            hold(&mut harness, &model, find(LOCKED), 0.5);
+            assert!(harness.state.controls_locked, "half a second is not enough");
+            hold(&mut harness, &model, find(LOCKED), ui::UNLOCK_HOLD + 0.1);
+            assert!(!harness.state.controls_locked);
+            assert!(!harness.idle(&model).contains_text(LOCKED));
+            assert!(!harness.key(&model, Key::Num1, Modifiers::NONE).commands.is_empty());
+        }
+    }
+}
+
+fn ui_modal_open(state: &EditorUi) -> bool {
+    state.settings_open || state.quit_confirm_open || state.pending_destructive.is_some()
+}
+
+#[test]
+fn locking_drops_what_was_half_done_and_still_shows_warnings() {
+    let mut model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.state.settings_open = true;
+    harness.state.midi_learn_mode = true;
+    harness.state.bpm_edit_open = true;
+    harness.key(&model, Key::L, LOCK_CHORD);
+    assert!(harness.state.controls_locked);
+    assert!(!harness.state.settings_open);
+    assert!(!harness.state.midi_learn_mode);
+    assert!(!harness.state.bpm_edit_open);
+
+    model.show_note(NoteSeverity::Warn, "Display 2 was lost");
+    assert!(harness.idle(&model).contains_text("Display 2 was lost"));
+
+    harness.key(&model, Key::L, LOCK_CHORD);
+    assert!(!harness.state.controls_locked);
+}

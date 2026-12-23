@@ -621,6 +621,18 @@ fn icon_center(painter: &egui::Painter, rect: Rect) -> Pos2 {
     Pos2::new(painter.round_to_pixel_center(c.x), painter.round_to_pixel_center(c.y))
 }
 
+/// A closed padlock centred in `rect`.
+pub fn lock_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let center = rect.center().round();
+    let body = Rect::from_center_size(center + Vec2::new(0.0, 2.0), Vec2::new(9.0, 7.0));
+    painter.rect_filled(body, 1.0, color);
+    let shackle = Rect::from_min_max(
+        body.left_top() + Vec2::new(1.5, -4.5),
+        body.right_top() + Vec2::new(-1.5, 2.0),
+    );
+    painter.rect_stroke(shackle, 2.5, Stroke::new(1.3, color), StrokeKind::Inside);
+}
+
 /// A cross centred in `rect`: close, remove, clear.
 pub fn close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = icon_center(painter, rect);

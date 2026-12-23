@@ -1537,7 +1537,7 @@ pub fn transition_time_fader(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pill_toggle(
+pub(super) fn pill_toggle(
     ui: &mut egui::Ui,
     rect: Rect,
     salt: &str,
