@@ -200,6 +200,8 @@ struct Harness {
 
 struct DrawnText {
     text: String,
+    /// Cut short with an ellipsis.
+    elided: bool,
     rect: Rect,
 }
 
@@ -235,6 +237,7 @@ fn collect_shapes(
         egui::epaint::Shape::Text(text) => {
             texts.push(DrawnText {
                 text: text.galley.text().to_string(),
+                elided: text.galley.elided,
                 rect: text.visual_bounding_rect(),
             });
         }
@@ -909,8 +912,8 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
     use mosh_app::editor::ui::{MIN_COLUMN, column_width, scene_width};
 
     let view = 833.0 - LEFT;
-    let scenes = scene_width(view);
     for layers in 1..=4usize {
+        let scenes = scene_width(view, layers, true);
         let column = column_width(view, layers, true);
         // The columns, the add-layer button and the scene column fit the view: no scroll.
         assert!(
@@ -919,10 +922,11 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
         );
         assert!(column >= MIN_COLUMN);
     }
-    assert_eq!(scenes, 104.0, "the scene column gives way at this width");
+    assert_eq!(scene_width(view, 2, true), 148.0, "two layers leave room for scene names");
+    assert_eq!(scene_width(view, 4, true), 104.0, "the scene column gives way to four");
     assert!((column_width(view, 4, true) - 107.75).abs() < 0.01);
     // A wide view keeps the wide columns and the roomy scene column it had.
-    assert_eq!(scene_width(1068.0), 148.0);
+    assert_eq!(scene_width(1068.0, 4, true), 148.0);
     assert_eq!(column_width(1068.0, 4, true), 220.5);
 
     let mut model = EditorModel::new(default_project());
@@ -952,7 +956,7 @@ fn four_layers_are_all_in_view_beside_the_browser_on_the_laptop() {
     harness.idle(&model);
     let drawn = harness.state.header_probe.clone();
     assert_eq!(drawn.len(), 4);
-    let scenes_left = 833.0 - scenes;
+    let scenes_left = 833.0 - scene_width(view, 4, true);
     for header in &drawn {
         let column = header.column;
         assert!(
@@ -2878,6 +2882,27 @@ fn a_queued_scene_is_amber_and_a_playing_one_is_teal() {
     assert_eq!(lit("2   verse"), Some(theme::ACCENT), "the playing scene");
     assert_eq!(lit("3   build"), Some(theme::AMBER), "the queued scene");
     assert_eq!(lit("4   drop"), None, "a scene at rest");
+}
+
+/// In a window over half of a laptop's screen (835 points) the scenes of a new show say their
+/// whole names: they read "scen…" there, next to layer columns with room to spare.
+#[test]
+fn scene_names_are_whole_in_half_a_laptop_screen() {
+    for layers in 2..=4usize {
+        let mut model = EditorModel::new(default_project());
+        for _ in 2..layers {
+            model.apply(Command::AddLayer).expect("a layer");
+        }
+        model.apply(Command::SelectView(View::Session)).expect("view");
+        let mut harness = Harness::new((835.0, 830.0));
+        harness.idle(&model);
+        let out = harness.idle(&model);
+        let names: Vec<_> = out.texts.iter().filter(|item| item.text.contains(" scene ")).collect();
+        assert!(names.len() >= 5, "{layers} layers: {} scene names", names.len());
+        for name in names {
+            assert!(!name.elided, "{layers} layers: {:?} is cut", name.text);
+        }
+    }
 }
 
 /// A long clip whose beginning is scrolled away still says its name, at the edge of the view.

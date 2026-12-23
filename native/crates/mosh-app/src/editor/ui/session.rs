@@ -52,21 +52,34 @@ pub const MIN_COLUMN: f32 = 104.0;
 const MAX_COLUMN: f32 = 240.0;
 /// A column at least this wide has its header on two rows; a narrower one stacks it on three.
 pub const TWO_ROW_COLUMN: f32 = 150.0;
-/// A view narrower than this gets the narrow scene column.
-const NARROW_VIEW: f32 = 680.0;
+/// A view at least this wide always has the wide scene column.
+const WIDE_VIEW: f32 = 680.0;
+/// The scene column with room for a scene's name, and with the launch button and a short name.
+const WIDE_SCENES: f32 = 148.0;
+const NARROW_SCENES: f32 = 104.0;
 
-/// The scene column's width in a view `width` wide: room for a scene's name where there is
-/// room, the launch button and a short name where the layers need the space.
-pub fn scene_width(width: f32) -> f32 {
-    if width >= NARROW_VIEW { 148.0 } else { 104.0 }
+/// The scene column's width beside `layers` layers in a view `width` wide: room for a scene's
+/// name, unless that would push the layer columns under [`TWO_ROW_COLUMN`].
+pub fn scene_width(width: f32, layers: usize, can_add: bool) -> f32 {
+    let left = layers_width(width, WIDE_SCENES, can_add);
+    if width >= WIDE_VIEW || left / layers.max(1) as f32 >= TWO_ROW_COLUMN {
+        WIDE_SCENES
+    } else {
+        NARROW_SCENES
+    }
+}
+
+/// What a view `width` wide has for its layer columns beside a scene column `scenes` wide.
+fn layers_width(width: f32, scenes: f32, can_add: bool) -> f32 {
+    width - scenes - if can_add { ADD } else { 0.0 } - 8.0
 }
 
 /// The width of a session column for `layers` layers in a view `width` wide: the layers share
 /// what the scene column leaves, so that all of them are in view whenever each can have
 /// [`MIN_COLUMN`].
 pub fn column_width(width: f32, layers: usize, can_add: bool) -> f32 {
-    let add = if can_add { ADD } else { 0.0 };
-    ((width - scene_width(width) - add - 8.0) / layers.max(1) as f32)
+    let scenes = scene_width(width, layers, can_add);
+    (layers_width(width, scenes, can_add) / layers.max(1) as f32)
         .clamp(MIN_COLUMN, MAX_COLUMN)
 }
 
@@ -699,8 +712,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let add = if can_add { ADD } else { 0.0 };
     let column = column_width(area.width(), layers, can_add);
     let columns_width = column * layers as f32 + add;
-    let scenes_w = scene_width(area.width());
-    let narrow = scenes_w < 130.0;
+    let scenes_w = scene_width(area.width(), layers, can_add);
+    let narrow = scenes_w < WIDE_SCENES;
 
     let mixer_h = mixer_height(column);
     let grid_rect = Rect::from_min_max(
@@ -826,7 +839,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         ui.painter(),
                         label,
                         Align2::LEFT_CENTER,
-                        &format!("{}   {}", scene + 1, row.name),
+                        &if narrow {
+                            format!("{} {}", scene + 1, row.name)
+                        } else {
+                            format!("{}   {}", scene + 1, row.name)
+                        },
                         theme::body(),
                         if selected || queued || on {
                             theme::TEXT
