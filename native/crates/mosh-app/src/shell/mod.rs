@@ -5,6 +5,7 @@ mod presence;
 mod render_thread;
 mod scene;
 mod stage_keys;
+mod test_card;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;

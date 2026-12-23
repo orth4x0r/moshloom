@@ -967,7 +967,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
     let output_caption = caption(&painter, Pos2::new(stage.left(), top), "OUTPUT");
     let mode = state.stage.output_mode;
+    let test_card = state.master.test_card;
     let short_label = match mode {
+        _ if test_card => "Test".to_string(),
         OutputMode::Off => "Off".to_string(),
         OutputMode::Windowed { .. } => "Window".to_string(),
         OutputMode::Fullscreen { monitor_index } => format!("Disp {}", monitor_index + 1),
@@ -975,7 +977,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     };
     let dot_color = if state.recording {
         theme::DANGER
-    } else if matches!(mode, OutputMode::Waiting { .. }) {
+    } else if test_card || matches!(mode, OutputMode::Waiting { .. }) {
         theme::WARN
     } else if mode.is_active() {
         theme::ACCENT
@@ -987,9 +989,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         |ui| {
             ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
             ui.spacing_mut().interact_size.y = control_h;
-            if mode.is_active() {
+            if mode.is_active() || test_card {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill =
-                    if matches!(mode, OutputMode::Waiting { .. }) {
+                    if test_card || matches!(mode, OutputMode::Waiting { .. }) {
                         theme::AMBER_DIM
                     } else {
                         theme::ACCENT_DIM
@@ -1047,6 +1049,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         }
                     }
                     ui.separator();
+                    if ui
+                        .selectable_label(test_card, "Test Card")
+                        .on_hover_text(crate::editor::ui::TEST_CARD_TIP)
+                        .clicked()
+                    {
+                        state.master.test_card = !test_card;
+                        state.actions.push(UiAction::SetMasterMix(state.master));
+                    }
+                    ui.separator();
                     ui.label(
                         egui::RichText::new("CAPTURE & VIRTUAL STREAM")
                             .font(theme::small())
@@ -1082,6 +1093,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 })
                 .response
                 .on_hover_text(match mode {
+                    _ if test_card => {
+                        "The output shows the test card instead of the show. Choose Test Card again to turn it off."
+                    }
                     OutputMode::Off => {
                         "Output is Off (Internal Monitor Only). Choose Windowed or a Display to open a zero-GUI stage (F11 / Alt+Enter)."
                     }

@@ -949,6 +949,9 @@ fn stage_column(
     state.panel_rects[1] = Some(area);
 }
 
+/// What the test card is for, on both of its switches.
+pub(crate) const TEST_CARD_TIP: &str = "Show a still picture with borders, a circle, colour bars and the resolution, to check the projector";
+
 /// The application menu: `File`, `Edit`, `View`, `Output`, `Help`, each a submenu of the button
 /// at the left end of the top bar.
 pub(crate) fn app_menu(
@@ -1276,6 +1279,10 @@ pub(crate) fn app_menu(
             }
         }
         ui.separator();
+        if ui.checkbox(&mut state.master.test_card, "Test Card").on_hover_text(TEST_CARD_TIP).clicked() {
+            state.actions.push(UiAction::SetMasterMix(state.master));
+            ui.close();
+        }
         let rec_txt = if state.recording {
             format!("Stop MP4 Recording ({:.0}s)", state.record_elapsed_s)
         } else {

@@ -16,7 +16,8 @@ use crate::editor::theme;
 pub const UNLOCK_HOLD: f64 = 1.0;
 
 /// Lock the controls: whatever was half done in the window (a drag, a field, a dialog, a MIDI
-/// control waiting to be learned) is dropped, because nothing could finish it.
+/// control waiting to be learned) is dropped, because nothing could finish it. So is the test card:
+/// the lock is for the show.
 pub(super) fn lock(
     ctx: &egui::Context,
     state: &mut EditorUi,
@@ -41,6 +42,11 @@ pub(super) fn lock(
         state.midi_learn_mode = false;
         state.midi_armed = None;
         state.actions.push(UiAction::ArmMidiLearn(None));
+    }
+
+    if state.master.test_card {
+        state.master.test_card = false;
+        state.actions.push(UiAction::SetMasterMix(state.master));
     }
 
     state.drag = None;

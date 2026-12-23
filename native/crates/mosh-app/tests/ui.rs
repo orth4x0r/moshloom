@@ -3085,3 +3085,29 @@ fn locking_drops_what_was_half_done_and_still_shows_warnings() {
     harness.key(&model, Key::L, LOCK_CHORD);
     assert!(!harness.state.controls_locked);
 }
+
+#[test]
+fn the_test_card_switch_shows_in_the_output_box_and_locking_turns_it_off() {
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    let caption = harness.idle(&model).find_text("OUTPUT").expect("output caption");
+    let combo = Pos2::new(caption.left() + 12.0, caption.bottom() + 14.0);
+    click(&mut harness, &model, combo);
+    harness.idle(&model);
+    click_text(&mut harness, &model, "Test Card");
+    assert!(harness.state.master.test_card);
+    assert!(matches!(
+        harness.state.actions.as_slice(),
+        [UiAction::SetMasterMix(mix)] if mix.test_card
+    ));
+    harness.idle(&model);
+    assert!(harness.idle(&model).find_text("Test").is_some(), "the output box says so");
+
+    harness.state.actions.clear();
+    harness.key(&model, Key::L, LOCK_CHORD);
+    assert!(!harness.state.master.test_card);
+    assert!(matches!(
+        harness.state.actions.as_slice(),
+        [UiAction::SetMasterMix(mix)] if !mix.test_card
+    ));
+}

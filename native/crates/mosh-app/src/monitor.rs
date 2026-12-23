@@ -416,6 +416,8 @@ pub struct MasterMix {
     /// Global Datamosh kill-switch: when `true`, strips all Mosh effects across every layer/clip
     /// and downgrades Datamosh transitions to clean Crossfades immediately.
     pub mosh_disabled: bool,
+    /// The output shows the test card instead of the show (Blackout still wins over it).
+    pub test_card: bool,
 }
 
 impl Default for MasterMix {
@@ -427,6 +429,7 @@ impl Default for MasterMix {
             monitor_source: MonitorSource::Program,
             crossfader: 0.5,
             mosh_disabled: false,
+            test_card: false,
         }
     }
 }

@@ -23,6 +23,8 @@ use crate::preview::{
 use crate::settings::GpuChoice;
 use crate::win::WindowHandle;
 
+use super::test_card::TestCard;
+
 /// Default export resolution fallback (even dimensions for H.264 4:2:0).
 pub(super) const EXPORT_SIZE: (u32, u32) = (1280, 720);
 
@@ -41,6 +43,8 @@ pub(super) struct Scene {
     /// The whole stack composited, when the show has an Adjustment or a Mask layer: the stack
     /// writes it and the stage presents it as one layer. Output-sized; dropped on a resize.
     stacked: Option<LayerTarget>,
+    /// The test card, from its first use until the output's size changes.
+    test_card: Option<TestCard>,
     /// Adjustment and Mask layers (`mosh_visuals::stack`): allocates nothing until a show has one.
     stack: Stack,
     pub(super) slots: Vec<LayerSlot>,
@@ -93,6 +97,7 @@ impl Scene {
             offscreen_capture: None,
             offscreen_capture_ready: VecDeque::new(),
             stacked: None,
+            test_card: None,
             stack: Stack::new(),
             slots: Vec::with_capacity(layers.len()),
             thumb: None,
@@ -166,6 +171,7 @@ impl Scene {
         self.out = out;
         self.offscreen_out = None;
         self.stacked = None;
+        self.test_card = None;
         self.rebuild_slots(layers);
         if let Some(stage) = self.stage.as_mut() {
             stage.resize(out.0, out.1);
@@ -358,6 +364,19 @@ pub(super) fn render_frame(
 ) -> Result<Outcome, RenderError> {
     let Some(gpu) = scene.gpu.as_ref() else {
         return Err(RenderError::Stage("no device".into()));
+    };
+
+    // The test card takes the place of every layer: the show goes on underneath, undrawn.
+    let test_card = master.test_card && !master.blackout;
+    let no_layers = RenderPlan::default();
+    let (plan, master) = if test_card {
+        let program = MasterMix {
+            monitor_source: MonitorSource::Program,
+            ..master
+        };
+        (&no_layers, program)
+    } else {
+        (plan, master)
     };
 
     // One slot per layer, with at least as many as the plan draws.
@@ -729,6 +748,19 @@ pub(super) fn render_frame(
         recorder.layer(target, BlendMode::Normal, master_alpha);
         presented_meta.clear();
         presented_meta.push((None, BlendMode::Normal, master_alpha, ClipTransform::IDENTITY));
+    }
+
+    if test_card {
+        let out = scene.out;
+        if !scene.test_card.as_ref().is_some_and(|card| card.fits(out)) {
+            // Until it is drawn there is no card, so a failed draw is tried again.
+            scene.test_card = None;
+            scene.test_card = Some(TestCard::new(gpu, &mut recorder, out)?);
+            recorded_draws = true;
+        }
+        if let Some(card) = scene.test_card.as_ref() {
+            recorder.layer(card.target(), BlendMode::Normal, 1.0);
+        }
     }
 
     #[derive(Clone, Copy)]
