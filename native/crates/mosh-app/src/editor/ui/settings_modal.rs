@@ -99,6 +99,27 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
 
                     ui.separator();
 
+                    // -- STARTUP --
+                    section_heading(ui, "STARTUP");
+                    let prev_resume = state.settings.resume_show;
+                    ui.checkbox(
+                        &mut state.settings.resume_show,
+                        "Start ready for the show (last show open, stage on its last display)",
+                    );
+                    if state.settings.resume_show != prev_resume {
+                        changed = true;
+                    }
+                    let display = match state.settings.stage_display.as_ref() {
+                        Some(display) => {
+                            let name = display.name.trim_start_matches(['\\', '.']);
+                            format!("Last stage display: {name}. If it is not connected, the stage opens when it is.")
+                        }
+                        None => "No stage display yet: put the stage on a display other than the primary one and it is remembered.".to_string(),
+                    };
+                    ui.label(egui::RichText::new(display).font(theme::small()).color(theme::FAINT));
+
+                    ui.separator();
+
                     // -- 1. AUDIO INPUT --
                     section_heading(ui, "AUDIO INPUT");
                     ui.horizontal_wrapped(|ui| {
@@ -187,7 +208,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                             .settings
                             .midi_port
                             .as_deref()
-                            .unwrap_or("Auto (APC mini / First Port)");
+                            .unwrap_or("Auto (APC mini)");
                         let combo_w = (ui.available_width() - 125.0).clamp(120.0, 320.0);
                         egui::ComboBox::from_id_salt("settings_midi_port")
                             .width(combo_w)
@@ -196,7 +217,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                                 if ui
                                     .selectable_label(
                                         state.settings.midi_port.is_none(),
-                                        "Auto (APC mini / First Port)",
+                                        "Auto (APC mini)",
                                     )
                                     .clicked()
                                 {
@@ -219,7 +240,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                     let (midi_txt, midi_col) = match state.connected_midi.as_deref() {
                         Some(name) => (format!("Connected: {name}"), theme::ACCENT),
                         None => (
-                            "No MIDI controller connected (plug in any USB MIDI device to auto-connect)".to_string(),
+                            "No MIDI port open. An APC mini connects by itself; choose any other device here, or use MIDI Learn".to_string(),
                             theme::FAINT,
                         ),
                     };
@@ -228,7 +249,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                         ("MIDI Clock sync LOCKED (receiving 0xF8 transport)", theme::ACCENT)
                     } else {
                         (
-                            "Receives MIDI Clock (0xF8), Start/Stop/SPP & MIDI Learn on the active port.",
+                            "For MIDI Clock, choose the port that sends it: Auto never opens a port Ableton Live may be using.",
                             theme::FAINT,
                         )
                     };

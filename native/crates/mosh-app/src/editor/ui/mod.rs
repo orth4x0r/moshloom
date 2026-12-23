@@ -2139,7 +2139,10 @@ fn status_bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out:
             .on_hover_text(tip);
         msg_left = pill.right() + 4.0;
 
-        if state.connected_midi.is_none() && msg_right - msg_left >= 110.0 {
+        if state.connected_midi.is_none()
+            && (state.midi_armed.is_some() || state.midi_ports.is_empty())
+            && msg_right - msg_left >= 110.0
+        {
             let warn_w = 138.0_f32.min(msg_right - msg_left);
             let warn_pill = button(msg_left, warn_w);
             let warn_resp = ui

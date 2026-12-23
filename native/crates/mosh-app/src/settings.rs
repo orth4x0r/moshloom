@@ -164,7 +164,8 @@ pub struct AppSettings {
     pub audio_device: Option<String>,
     /// Linear input gain (`0.25..=4.0`, default `1.0`) applied before analysis.
     pub audio_gain: f32,
-    /// Explicit MIDI input port name, or `None` for Auto (APC mini / first port).
+    /// Explicit MIDI input port name, or `None` for Auto: an APC mini, and any other port only
+    /// while the show has learned controls or one is being learned.
     pub midi_port: Option<String>,
     pub gpu_choice: GpuChoice,
     pub record_resolution: RecordResolution,
@@ -184,6 +185,18 @@ pub struct AppSettings {
     pub mosh_disabled: bool,
     /// Power / iGPU optimization profile (`Auto` adapts automatically to battery & integrated GPUs).
     pub power_profile: PowerProfile,
+    /// Start with the last show and the stage on `stage_display`, ready for the venue (default
+    /// `false`: a default show and no stage).
+    pub resume_show: bool,
+    /// The last display other than the primary one that the stage was put on.
+    pub stage_display: Option<RememberedDisplay>,
+}
+
+/// A display remembered between runs, by what the OS calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RememberedDisplay {
+    pub name: String,
+    pub device_path: Option<String>,
 }
 
 /// Power / thermal budget mode for running alongside Ableton Live on laptops and iGPUs.
@@ -371,6 +384,8 @@ impl Default for AppSettings {
             reduced_motion: false,
             mosh_disabled: false,
             power_profile: PowerProfile::Auto,
+            resume_show: false,
+            stage_display: None,
         }
     }
 }
@@ -416,6 +431,13 @@ impl AppSettings {
         out.push_str(&format!("reduced_motion={}\n", self.reduced_motion));
         out.push_str(&format!("mosh_disabled={}\n", self.mosh_disabled));
         out.push_str(&format!("power_profile={}\n", self.power_profile.as_str()));
+        out.push_str(&format!("resume_show={}\n", self.resume_show));
+        if let Some(display) = self.stage_display.as_ref() {
+            out.push_str(&format!("stage_display={}\n", display.name.replace('\n', " ")));
+            if let Some(path) = display.device_path.as_deref() {
+                out.push_str(&format!("stage_display_path={}\n", path.replace('\n', " ")));
+            }
+        }
         out
     }
 
@@ -462,6 +484,18 @@ impl AppSettings {
                 }
                 "reduced_motion" => s.reduced_motion = v == "true" || v == "1",
                 "mosh_disabled" => s.mosh_disabled = v == "true" || v == "1",
+                "resume_show" => s.resume_show = v == "true" || v == "1",
+                "stage_display" if !v.is_empty() => {
+                    s.stage_display = Some(RememberedDisplay {
+                        name: v.to_string(),
+                        device_path: None,
+                    });
+                }
+                "stage_display_path" if !v.is_empty() => {
+                    if let Some(display) = s.stage_display.as_mut() {
+                        display.device_path = Some(v.to_string());
+                    }
+                }
                 "power_profile" => s.power_profile = PowerProfile::parse(v),
                 _ => {}
             }
@@ -626,6 +660,11 @@ mod tests {
             reduced_motion: true,
             mosh_disabled: true,
             power_profile: PowerProfile::Battery,
+            resume_show: true,
+            stage_display: Some(RememberedDisplay {
+                name: "\\\\.\\DISPLAY2".to_string(),
+                device_path: Some("\\\\?\\DISPLAY#EPS=1#5&2b".to_string()),
+            }),
         };
         let text = original.format_text();
         let parsed = AppSettings::parse_text(&text);
@@ -643,6 +682,9 @@ mod tests {
         assert!(parsed.reduced_motion);
         assert!(parsed.mosh_disabled);
         assert_eq!(parsed.power_profile, PowerProfile::Battery);
+        assert!(parsed.resume_show);
+        assert_eq!(parsed.stage_display, original.stage_display);
+        assert!(!AppSettings::default().resume_show);
     }
 
     #[test]

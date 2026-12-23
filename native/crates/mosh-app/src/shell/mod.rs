@@ -120,6 +120,7 @@ impl Shell {
     fn new(
         project: Project,
         path: Option<String>,
+        named: bool,
         note: Option<String>,
         proxy: EventLoopProxy<UserEvent>,
         fps: u32,
@@ -135,7 +136,9 @@ impl Shell {
         let power_budget = settings.power_profile.resolve(on_battery, false, fps);
         let custom_shader_paths = project.custom_shaders.clone();
         let layer_mix = LayerMix::from_saved(&project.layer_mix, project.session.layers.len());
-        let autosave_available = path.is_none()
+        // A show nobody asked for by name may be older than the autosave: offer both.
+        let resumed = path.is_some() && !named;
+        let autosave_available = (path.is_none() || resumed)
             && crate::settings::autosave_path().is_some_and(|p| p.is_file());
         let mut editor_ui = EditorUi {
             recent: read_recent(),
@@ -156,6 +159,8 @@ impl Shell {
         editor_ui.master.mosh_disabled = settings.mosh_disabled;
         if let Some(path) = path.as_deref() {
             editor_ui.project_path = path.to_string();
+            editor_ui.note_recent(path);
+            write_recent(&editor_ui.recent);
         } else {
             editor_ui.show_quickstart = true;
         }
@@ -978,6 +983,13 @@ impl Shell {
         self.stage_target = StageTarget::of(mode, &self.monitor_list);
         // The list can be a whole check old, and the display gone or renumbered since.
         self.refresh_monitors(event_loop);
+        // Kept when the output is turned off: that is how a night ends, not a change of projector.
+        if let Some(display) = self.stage_target.as_ref().and_then(StageTarget::to_remember)
+            && self.editor_ui.settings.stage_display.as_ref() != Some(&display)
+        {
+            self.editor_ui.settings.stage_display = Some(display);
+            self.settings_dirty_at = Some(Instant::now());
+        }
         self.sync_stage_window(event_loop);
     }
 
@@ -994,10 +1006,15 @@ impl Shell {
                     monitor_index + 1
                 ),
             ),
-            (OutputMode::Waiting { .. }, OutputMode::Fullscreen { monitor_index }) => (
-                NoteSeverity::Info,
-                format!("Display {} is back", monitor_index + 1),
-            ),
+            (OutputMode::Waiting { .. }, OutputMode::Fullscreen { monitor_index }) => {
+                // Never shown yet: the display remembered from the last run, just found.
+                let first = self.stage_target.as_ref().is_some_and(|t| t.shown_at.is_none());
+                let what = if first { "has the stage" } else { "is back" };
+                (
+                    NoteSeverity::Info,
+                    format!("Display {} {what}", monitor_index + 1),
+                )
+            }
             _ => return,
         };
         self.log(note.clone());
@@ -1643,13 +1660,24 @@ impl ApplicationHandler<UserEvent> for Shell {
                 mosh_render::DEFAULT_MAX_FPS
             )
         });
-        self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
+        let settings = &self.editor_ui.settings;
+        let remembered = settings.stage_display.clone().filter(|_| settings.resume_show);
+        if let Some(display) = remembered {
+            self.log(format!(
+                "output mode: waiting for the last stage display ({})",
+                display.name
+            ));
+            self.stage_target = Some(StageTarget::remembered(&display));
+            self.output_mode = OutputMode::Waiting { monitor_index: 0 };
+        } else {
+            self.log("output mode: Off (Internal Monitor Only) — choose a display in the Output menu to open a stage".to_string());
+        }
         self.refresh_monitors(event_loop);
         if let Some(panels) = self.saved_layout().and_then(|l| l.panels) {
             self.editor_ui.saved_panels = Some(crate::editor::ui::restored_panels(panels));
         }
         self.chrome = Chrome::estimate(self.control_scale());
-        // Resolume startup default: only open the control window; never auto-open a stage window.
+        // The control window first: a remembered stage display is taken by the first monitor check.
         self.create_control_window(event_loop);
         if let Some(editor) = self.editor.as_mut() {
             editor.set_max_hz(self.power_budget.ui_max_hz);
@@ -1671,8 +1699,13 @@ impl ApplicationHandler<UserEvent> for Shell {
         if let Some(editor) = self.editor.as_ref() {
             editor.bring_to_front();
         }
-        self.next_monitor_check = Some(Instant::now() + MONITOR_CHECK);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + MONITOR_CHECK));
+        let first_check = if self.output_mode == OutputMode::Off {
+            Instant::now() + MONITOR_CHECK
+        } else {
+            Instant::now()
+        };
+        self.next_monitor_check = Some(first_check);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(first_check));
     }
 
     fn window_event(
@@ -2108,6 +2141,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (path, fps) = parse_args(&args);
     let gpu_override = parse_gpu_arg(&args);
     let mut startup_songs = Vec::new();
+    let named = path.is_some();
+    let path = path.or_else(last_show);
     let (project, path, note) = match path {
         None => (default_project(), None, None),
         Some(path) => {
@@ -2161,7 +2196,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(dir) = p.parent() {
                                 project.resolve_relative_media(dir);
                             }
-                            (project, Some(path), None)
+                            // The recent list outlives this folder: keep where the show really is.
+                            let full = std::path::absolute(&p)
+                                .map_or(path, |full| full.to_string_lossy().into_owned());
+                            (project, Some(full), None)
                         }
                         Err(error) => (
                             default_project(),
@@ -2182,6 +2220,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell = Shell::new(
         project,
         path,
+        named,
         note,
         proxy,
         fps,
@@ -2191,6 +2230,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run_app(&mut shell)?;
     shell.shutdown();
     Ok(())
+}
+
+/// The show to start with when the command line names none: the last one opened or saved, if the
+/// performer asked for that and it is still there.
+fn last_show() -> Option<String> {
+    if !AppSettings::load().resume_show {
+        return None;
+    }
+    let last = read_recent().into_iter().next()?;
+    Path::new(&last).is_file().then_some(last)
 }
 
 /// The command line: `ilanaVisual [project.ron] [--fps <n>] [--gpu auto|discrete|integrated]`.

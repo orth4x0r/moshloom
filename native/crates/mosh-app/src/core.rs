@@ -260,6 +260,14 @@ pub struct ApcInput {
 }
 
 impl ApcInput {
+    /// An APC mini and nothing else.
+    pub fn open_apc() -> Option<ApcInput> {
+        mosh_midi::Controller::open_apc_mini()
+            .ok()
+            .map(|controller| ApcInput { controller })
+    }
+
+    /// An APC mini, or else the first port there is.
     pub fn open() -> Option<ApcInput> {
         mosh_midi::Controller::open_any()
             .ok()
@@ -690,6 +698,26 @@ fn retry_due(stamp: &mut Option<Instant>, now: Instant) -> bool {
     retry_due_every(stamp, now, REOPEN_INTERVAL)
 }
 
+/// Which hardware MIDI port to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortChoice<'a> {
+    /// The port the performer picked.
+    Named(&'a str),
+    /// An APC mini, or else whatever is there: this show has a use for it.
+    Any,
+    /// An APC mini only. A Windows MIDI port has one owner, so any other port the app took would
+    /// be missing in Live.
+    ApcOnly,
+}
+
+fn port_choice(preferred: Option<&str>, has_bindings: bool, learning: bool) -> PortChoice<'_> {
+    match preferred {
+        Some(name) if !name.trim().is_empty() => PortChoice::Named(name),
+        _ if has_bindings || learning => PortChoice::Any,
+        _ => PortChoice::ApcOnly,
+    }
+}
+
 /// The control inputs: the Control plugin's MIDI ring and an APC mini / generic MIDI controller.
 pub struct Controls {
     sources: Vec<Box<dyn ControlSource>>,
@@ -698,6 +726,8 @@ pub struct Controls {
     health_check_at: Option<Instant>,
     preferred_port: Option<String>,
     bindings: Vec<MidiBinding>,
+    /// MIDI Learn is waiting for a message.
+    learning: bool,
 }
 
 impl Controls {
@@ -710,6 +740,7 @@ impl Controls {
             health_check_at: None,
             preferred_port: None,
             bindings: Vec::new(),
+            learning: false,
         }
     }
 
@@ -722,7 +753,7 @@ impl Controls {
         controls
     }
 
-    /// Switch the preferred MIDI input port live (`None` = Auto APC / first port).
+    /// Switch the preferred MIDI input port live (`None` = Auto, see [`PortChoice`]).
     pub fn set_preferred_port(&mut self, port: Option<String>) {
         if self.preferred_port == port {
             return;
@@ -745,8 +776,22 @@ impl Controls {
     /// Replace the learned MIDI bindings across every connected MIDI source.
     pub fn set_midi_learn(&mut self, bindings: &[MidiBinding]) {
         self.bindings = bindings.to_vec();
+        self.port_need_changed();
         for source in &mut self.sources {
             source.set_midi_learn(&self.bindings);
+        }
+    }
+
+    /// The show got or lost its use for a port that is not an APC mini: give back one it no longer
+    /// needs, and look for one it does without waiting for the next retry.
+    fn port_need_changed(&mut self) {
+        let has_bindings = !self.bindings.is_empty();
+        match port_choice(self.preferred_port.as_deref(), has_bindings, self.learning) {
+            PortChoice::ApcOnly if self.auto_open => self
+                .sources
+                .retain(|s| s.label() != "apc" || s.is_pad_controller()),
+            PortChoice::Any if self.missing("apc") => self.retry_at = None,
+            _ => {}
         }
     }
 
@@ -763,6 +808,10 @@ impl Controls {
         now: Instant,
         arm_target: &mut Option<ControlEvent>,
     ) -> Option<MidiBinding> {
+        if self.learning != arm_target.is_some() {
+            self.learning = arm_target.is_some();
+            self.port_need_changed();
+        }
         // Periodic USB MIDI hot-plug check: drop unplugged controllers so they auto-reopen on replug.
         if self.auto_open
             && self
@@ -822,9 +871,11 @@ impl Controls {
             self.sources.push(Box::new(input));
         }
         if self.missing("apc") {
-            let opened = match self.preferred_port.as_deref() {
-                Some(name) if !name.trim().is_empty() => ApcInput::open_port(name),
-                _ => ApcInput::open(),
+            let has_bindings = !self.bindings.is_empty();
+            let opened = match port_choice(self.preferred_port.as_deref(), has_bindings, self.learning) {
+                PortChoice::Named(name) => ApcInput::open_port(name),
+                PortChoice::Any => ApcInput::open(),
+                PortChoice::ApcOnly => ApcInput::open_apc(),
             };
             if let Some(mut input) = opened {
                 if !self.bindings.is_empty() {
@@ -2212,5 +2263,52 @@ pub fn stage_placement_label(placement: StagePlacement, monitors: &[MonitorInfo]
             format!("stage on {} (borderless)", name_of(index, "laptop screen"))
         }
         StagePlacement::Hidden => "stage hidden (no monitor)".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keyboard on some port, like `ApcInput` with a controller that is not an APC mini.
+    struct Keyboard;
+
+    impl ControlSource for Keyboard {
+        fn poll(&mut self, _out: &mut Vec<ControlEvent>) {}
+
+        fn label(&self) -> &'static str {
+            "apc"
+        }
+
+        fn is_pad_controller(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn auto_takes_only_an_apc_mini_until_the_show_needs_another_port() {
+        assert_eq!(port_choice(None, false, false), PortChoice::ApcOnly);
+        assert_eq!(port_choice(Some("  "), false, false), PortChoice::ApcOnly);
+        assert_eq!(port_choice(None, true, false), PortChoice::Any);
+        assert_eq!(port_choice(None, false, true), PortChoice::Any);
+        assert_eq!(port_choice(Some("loopMIDI"), false, false), PortChoice::Named("loopMIDI"));
+    }
+
+    #[test]
+    fn a_port_opened_to_learn_is_given_back_when_nothing_was_learned() {
+        let now = Instant::now();
+        let mut controls = Controls::new(vec![Box::new(Keyboard)]);
+        controls.auto_open = true;
+        // No looking for real ports in this test.
+        controls.retry_at = Some(now);
+        controls.health_check_at = Some(now);
+        let mut out = Vec::new();
+
+        let mut armed = Some(ControlEvent::ToggleBlackout);
+        controls.poll_learn(&mut out, now, &mut armed);
+        assert!(!controls.missing("apc"), "kept while learning");
+
+        controls.poll_learn(&mut out, now, &mut None);
+        assert!(controls.missing("apc"), "nothing learned: Live may have it");
     }
 }

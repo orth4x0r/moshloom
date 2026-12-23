@@ -307,6 +307,26 @@ impl StageTarget {
         })
     }
 
+    /// The display remembered from an earlier run. It is never the primary one, so a display that
+    /// has become the primary since then does not get a stage over the controls.
+    pub fn remembered(display: &crate::settings::RememberedDisplay) -> StageTarget {
+        StageTarget {
+            name: display.name.clone(),
+            device_path: display.device_path.clone(),
+            primary: false,
+            shown_at: None,
+        }
+    }
+
+    /// What to remember of this display for the next run; nothing for the primary one, where the
+    /// controls are.
+    pub fn to_remember(&self) -> Option<crate::settings::RememberedDisplay> {
+        (!self.primary).then(|| crate::settings::RememberedDisplay {
+            name: self.name.clone(),
+            device_path: self.device_path.clone(),
+        })
+    }
+
     /// Whether `monitor` is this display. The device path decides; the output's name only stands
     /// in when the OS did not give a path for one of the two.
     fn is(&self, monitor: &MonitorInfo) -> bool {
@@ -1313,6 +1333,29 @@ mod tests {
             ..display(0, Some(PROJECTOR))
         };
         assert_eq!(follow(&[alone]), fullscreen(0));
+    }
+
+    #[test]
+    fn a_remembered_display_gets_the_stage_when_it_is_there_and_never_the_controls() {
+        let both = [panel(0), display(1, Some(PROJECTOR))];
+        let chosen = StageTarget::of(fullscreen(1), &both).expect("the projector");
+        let saved = chosen.to_remember().expect("not the primary display");
+        assert_eq!(
+            StageTarget::of(fullscreen(0), &both).and_then(|panel| panel.to_remember()),
+            None,
+            "a stage over the controls is not something to start with"
+        );
+
+        let target = StageTarget::remembered(&saved);
+        let follow = |monitors: &[MonitorInfo]| follow_target(waiting(0), Some(&target), monitors);
+        assert_eq!(follow(&both), fullscreen(1));
+        assert_eq!(follow(&[panel(0)]), waiting(0), "started before the cable is in");
+        assert_eq!(follow(&[panel(0), display(1, Some("tv"))]), waiting(0));
+        let only = MonitorInfo {
+            primary: true,
+            ..display(0, Some(PROJECTOR))
+        };
+        assert_eq!(follow(&[only]), waiting(0));
     }
 
     #[test]
