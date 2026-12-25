@@ -238,6 +238,13 @@ impl SectionTracker {
         *self = Self::new();
     }
 
+    /// The playhead jumped by `bars` bars: move the last boundary with it, so the shortest section
+    /// stays a distance. A boundary waiting for its phrase line was in the place we left.
+    pub fn shift_bars(&mut self, bars: i64) {
+        self.last_boundary = self.last_boundary.saturating_add(bars);
+        self.pending = None;
+    }
+
     /// The section number the next bar belongs to.
     pub fn index(&self) -> u32 {
         self.index
@@ -317,7 +324,14 @@ impl SectionTracker {
 
     /// Commit the section in progress and open a new one at `bar`.
     fn close_section(&mut self, bar: i64) {
-        if self.current_bars > 0 && self.sections < SECT_CAP {
+        if self.current_bars > 0 {
+            if self.sections == SECT_CAP {
+                // A long set without song markers: the oldest section makes room, so sections are
+                // ranked against the last couple of hours and not against the first one for ever.
+                self.energies.rotate_left(1);
+                self.starts.rotate_left(1);
+                self.sections -= 1;
+            }
             self.energies[self.sections] = self.current;
             self.starts[self.sections] = bar;
             self.sections += 1;
@@ -520,6 +534,21 @@ mod tests {
             "a loud steady loop's target {} must stay clear of the top of the scale",
             last.target
         );
+    }
+
+    /// The last boundary moves with the playhead, so the next song's sections are found.
+    #[test]
+    fn a_playhead_moved_back_still_finds_sections() {
+        let mut t = SectionTracker::new();
+        for i in 100..108 {
+            t.push_bar(&bar(i, -20.0, -30.0, 2.0, 0));
+        }
+        assert!(t.push_bar(&bar(108, -18.0, -26.0, 2.5, 1)).started);
+        t.shift_bars(-109);
+        for i in 0..8 {
+            t.push_bar(&bar(i, -18.0, -26.0, 2.5, 1));
+        }
+        assert!(t.push_bar(&bar(8, -20.0, -30.0, 2.0, 0)).started);
     }
 
     /// A timbre change on a phrase line starts a section there.

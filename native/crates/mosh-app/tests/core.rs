@@ -213,6 +213,23 @@ fn switches_to_loopback_and_back() {
     assert_eq!(out[0].sample_rate, 48_000);
 }
 
+// The plugin is loaded but Live's audio engine is off: it is found again every 30 s, still silent,
+// and must not take the input from the loopback for a grace period each time.
+#[test]
+fn a_plugin_that_was_never_heard_does_not_take_over() {
+    let plugin = Script::with_block(zero_block(48_000, Some(Transport::default())));
+    plugin.clone().set_alive(false);
+    let loopback = Script::with_block(zero_block(44_100, None));
+    let mut mux = InputMux::new(Some(Box::new(plugin)), Some(Box::new(loopback)));
+    let mut out = Vec::new();
+    let start = Instant::now();
+    for i in 0..200 {
+        let source = mux.poll(start + Duration::from_millis(16 * i), &mut out);
+        assert_eq!(source, SourceKind::Loopback, "frame {i}");
+    }
+    assert_eq!(mux.switches(), 1);
+}
+
 #[test]
 fn song_source_takes_priority_and_falls_back_on_eject() {
     let plugin = Script::with_block(zero_block(48_000, Some(Transport::default())));
@@ -370,8 +387,8 @@ fn default_project_is_a_sixteen_scene_grid() {
     assert_eq!(range.hi, 1.0);
 }
 
-// The web app's Auto Arrange opens with a datamosh on every block; the native default show must
-// do the same, or pressing play draws a clean show and the mosh pass never runs.
+// Every default clip has some datamosh, so a drop has something to turn up, and none has enough to
+// hide its scene: at 0.5 and more the smear outlives the picture under it.
 #[test]
 fn every_default_clip_opens_with_a_mosh_effect() {
     let project = default_project();
@@ -388,19 +405,33 @@ fn every_default_clip_opens_with_a_mosh_effect() {
             assert_eq!(slots.len(), 1, "{} has {:?}", clip.name, clip.effects);
             let amount = slots[0];
             assert!(
-                (0.35..=0.95).contains(&amount),
-                "{} mosh {amount} is outside 0.35..=0.95",
+                (0.15..=0.40).contains(&amount),
+                "{} mosh {amount} is outside 0.15..=0.40",
                 clip.name
             );
             amount
         })
         .collect();
-    // Spread over the whole range, not bunched at one tier: the quietest scene is the web's
-    // quiet-section floor and the densest one its loud-section ceiling.
     let low = amounts.iter().copied().fold(f32::INFINITY, f32::min);
     let high = amounts.iter().copied().fold(0.0f32, f32::max);
-    assert_eq!(low, 0.35, "amounts: {amounts:?}");
-    assert_eq!(high, 0.95, "amounts: {amounts:?}");
+    assert!(high - low > 0.2, "all the same: {amounts:?}");
+}
+
+// Autopilot picks scenes by their energy; one the table does not know is only guessed at.
+#[test]
+fn every_default_scene_has_an_energy() {
+    let project = default_project();
+    let energies: Vec<f32> = project
+        .clips
+        .iter()
+        .map(|clip| {
+            mosh_show::energy::scene_energy(&clip.visualizer)
+                .unwrap_or_else(|| panic!("{} is not in mosh_show::energy", clip.visualizer))
+        })
+        .collect();
+    let calm = energies.iter().filter(|&&e| e <= mosh_show::energy::REST_ENERGY).count();
+    let peak = energies.iter().filter(|&&e| e >= 0.70).count();
+    assert!(calm >= 4 && peak >= 4, "{calm} calm and {peak} peak cells");
 }
 
 // About four clips in five enter with a Datamosh, as the web app's `R()<.2?0:2` does, with a
@@ -436,8 +467,8 @@ fn most_default_clips_enter_with_a_datamosh_transition() {
     }
 }
 
-// Not just the project file: Autopilot's own launches must put the mosh effect and the Datamosh
-// transition on the layer, which is the `LayerState` the render path consumes.
+// Not just the project file: Autopilot's own launches must put the (light) mosh effect on the layer,
+// and a scene launched by hand its Datamosh transition, which is the `LayerState` the render path consumes.
 #[test]
 fn autopilot_plays_the_default_mosh() {
     let source = Script::with_block(transport_block(0.0));
@@ -466,7 +497,7 @@ fn autopilot_plays_the_default_mosh() {
             .find(|slot| slot.kind == EffectKind::Mosh)
             .unwrap_or_else(|| panic!("bar {bar}: no mosh on {:?}", layer.effects));
         assert!(
-            (0.35..=0.95).contains(&mosh.amount),
+            mosh.amount > 0.0 && mosh.amount <= 0.35,
             "bar {bar}: mosh {}",
             mosh.amount
         );
@@ -576,7 +607,6 @@ fn the_default_project_plan_has_content_without_audio() {
 fn an_input_switch_starts_a_fresh_analyzer() {
     let plugin = Script::with_block(zero_block(48_000, Some(Transport::default())));
     let handle = plugin.clone();
-    handle.set_alive(false);
     let loopback = Script::with_block(zero_block(44_100, None));
     let mux = InputMux::new(Some(Box::new(plugin)), Some(Box::new(loopback)));
     let mut core = AppCore::new(default_project(), mux, Controls::new(Vec::new()));
@@ -584,6 +614,8 @@ fn an_input_switch_starts_a_fresh_analyzer() {
 
     assert_eq!(core.step(start).source, SourceKind::Plugin);
     assert_eq!(core.analyzer_resets(), 0, "the first input is not a switch");
+    handle.set_alive(false);
+    assert_eq!(core.step(start + Duration::from_millis(100)).source, SourceKind::Plugin);
     assert_eq!(core.step(start + Duration::from_millis(2_500)).source, SourceKind::Loopback);
     assert_eq!(core.analyzer_resets(), 1);
     assert_eq!(core.step(start + Duration::from_millis(2_600)).source, SourceKind::Loopback);

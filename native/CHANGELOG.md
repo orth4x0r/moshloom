@@ -2,10 +2,38 @@
 
 ## Unreleased
 
+### New scenes
+
 - **Eight new scenes** in two groups of the picture library. Depth, in 3D: Gates, Monoliths, Liquid
   Metal, Gyroid. Light: Lasers, Rush, Ink, Op.
 - **Scenes no longer jump on every beat late in a set.** Speed was multiplied by the time since the
   app was opened, so each kick threw the picture further the longer the app had been running.
+
+### Autopilot carries a whole set
+
+- **The next song has its drops.** After a drop at bar 64, starting the next song from bar 1 in Live
+  played it without a single drop, without new sections and with the levels of the song before.
+- **Silence rests.** After about six seconds with no sound Autopilot fades to a calm scene, with no
+  beat pulse and no datamosh, and moves to another one every 45 seconds. Until now the last scene
+  stayed frozen. The first sound starts the next song, marker or not.
+- **Live or the plugin going away does not freeze the picture.** The bars go on at the last tempo
+  until there is a beat again, and the level stays where it was instead of falling to 1. If the
+  sound goes too, Autopilot rests until Live is back.
+- **Sound with Live stopped** (a synth, a deck) is followed by its own beat, and sound with no beat
+  at all still changes scenes.
+- The first scene is on from the first frame, not from the first bar line. A drop keeps its scene
+  for four bars instead of losing it to the level going up.
+- A plugin that is loaded while Live's audio engine is off no longer takes the input from the
+  loopback for two seconds every half minute.
+
+### Less datamosh, more on the drops
+
+- New scenes come with a light datamosh (0.15 to 0.40, was 0.35 to 0.95), so they can be told apart.
+- **In Autopilot the Mosh amount of a scene is now a ceiling for everyday playing**, never above
+  0.35, and a drop plays at least 0.85 for two bars and lets go over the next four. This also
+  applies to saved shows, except to videos, photos and the camera. A scene with Mosh at 0 stays
+  clean. Session and Arrangement play the amount as it is set.
+- Autopilot picks scenes by how energetic they are, not by how much datamosh they have.
 
 ## 1.0.0-rc.1 (2026-12-23)
 

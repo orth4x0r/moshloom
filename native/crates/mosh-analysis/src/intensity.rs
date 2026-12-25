@@ -238,6 +238,19 @@ impl IntensityModel {
         self.silent_bars = 0;
     }
 
+    /// The playhead jumped by `bars` bars: move the bar numbers this model remembers with it, so
+    /// the drop cooldown stays a distance and not a place in the last song.
+    pub fn shift_bars(&mut self, bars: i64) {
+        self.drop_bar = self.drop_bar.map(|bar| bar.saturating_add(bars));
+        self.last_drop_bar = self.last_drop_bar.map(|bar| bar.saturating_add(bars));
+    }
+
+    /// Start at this level and intensity (see `Analyzer::resume_at`).
+    pub fn resume_at(&mut self, level: u8, intensity: f32) {
+        self.level = level.clamp(1, 4);
+        self.intensity = intensity;
+    }
+
     /// Fold one completed bar in and report what it did. No raw features: the fast level falls
     /// back to the short-term one and no section is known, which is the pre-sections behaviour and
     /// what the unit tests drive.
@@ -744,6 +757,16 @@ mod tests {
             "the bar close must not repeat the mid-bar drop: {:?}",
             u.events
         );
+    }
+
+    /// The next song starts from bar 0 after a drop at bar 64: its own drop at bar 32 counts.
+    #[test]
+    fn a_playhead_moved_back_does_not_block_the_next_drop() {
+        let mut model = IntensityModel::new(8, 32);
+        model.note_drop(64);
+        model.shift_bars(31 - 80);
+        model.push_bar_with(&bar(31, -24.0, 0.1, 2.0), &raw(-24.0, -24.0), &SectionState::default());
+        assert!(model.is_drop(&bar(32, -12.0, 0.85, 3.0), &raw(-12.0, -12.0)));
     }
 
     /// A steady loop with no build, no gap and no jump is never a drop, however the low band is

@@ -14,7 +14,7 @@
 //! 8. the plan: parameters resolved for this frame's level and beat pulse, plus the flash request.
 
 use mosh_core::{
-    ActiveTransition, AnalysisFrame, Clip, ClipId, ClipParams, ControlEvent, EventFlags,
+    ActiveTransition, AnalysisFrame, Clip, ClipId, ClipParams, ControlEvent, EffectKind, EventFlags,
     FollowAction, LaunchQuantize, LayerState, Project, RenderPlan, ShowMode, Transition,
     TransitionKind,
 };
@@ -22,6 +22,7 @@ use rand_pcg::Pcg64;
 use rand_pcg::rand_core::{Rng, SeedableRng};
 
 use crate::arrangement;
+use crate::energy;
 use crate::mapping;
 use crate::procedural;
 use crate::session;
@@ -33,6 +34,32 @@ const EPS: f64 = 1e-4;
 
 /// How many bars a `BUILD_START` holds automation before releasing it anyway.
 pub const BUILD_HOLD_BARS: u32 = 8;
+
+/// Autopilot rests when the short-term loudness has been under this many dB ...
+const REST_BELOW_DB: f32 = -50.0;
+/// ... for this long. The loudness is a 3 s average, so a stop before a drop never gets here: the
+/// room has to be silent for about six seconds.
+const REST_AFTER_S: f64 = 2.5;
+/// Sound this loud ends the rest; the gap to `REST_BELOW_DB` keeps a noisy input from flapping.
+const WAKE_ABOVE_DB: f32 = -44.0;
+/// How long the picture takes to settle into the resting scene, and how long one is shown.
+const REST_FADE_S: f64 = 6.0;
+const REST_SCENE_S: f64 = 45.0;
+
+/// The most datamosh Autopilot plays outside a drop, whatever the clip asks for: from about 0.5 up
+/// the smear outlives the scene under it and every scene looks the same.
+const MOSH_EVERYDAY_MAX: f32 = 0.35;
+/// How much of that each level gets.
+const MOSH_BY_LEVEL: [f32; 4] = [0.30, 0.60, 0.85, 1.0];
+/// A drop plays at least this much on every clip that has any datamosh ...
+const MOSH_DROP_MIN: f32 = 0.85;
+/// ... for this many beats, and lets go of it over this many more.
+const MOSH_DROP_HOLD_BEATS: f64 = 8.0;
+const MOSH_DROP_FADE_BEATS: f64 = 16.0;
+
+/// Bars a scene Autopilot just launched is safe from a change that is only about the level: a drop
+/// raises the level for the next bars too, and each step used to replace the drop's scene.
+const LEVEL_COOLDOWN_BARS: u32 = 4;
 
 /// What a queued launch will do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +100,16 @@ enum AutoLaunchKind {
     Breakdown,
     PhraseEvolve,
     SongStart,
+    /// The music stopped: a calm scene until it comes back.
+    Rest,
+}
+
+impl AutoLaunchKind {
+    /// Must the scene match the moment even if it was on a minute ago? A drop on a still picture
+    /// or a breakdown under a peak one is worse than a repeat.
+    fn wants_exact_energy(self) -> bool {
+        matches!(self, AutoLaunchKind::Drop | AutoLaunchKind::Breakdown | AutoLaunchKind::Rest)
+    }
 }
 
 /// What a queued launch will do.
@@ -198,8 +235,15 @@ pub struct Show {
     accent_gain: f32,
     /// Continuous 0..1 musical tension accumulated during a `BUILD_START` ramp into the drop.
     build_tension: f32,
-    /// Bar index when Autopilot last performed an automated switch (anti-flicker hysteresis).
-    last_auto_switch_bar: Option<i64>,
+    /// Bars played since Autopilot last switched scenes; `None` before the first switch. Counted,
+    /// not a bar number: the playhead goes back to bar 1 with every song.
+    bars_since_switch: Option<u32>,
+    /// Seconds the input has been silent.
+    quiet_s: f64,
+    /// The input is silent and Autopilot shows a calm scene; the seconds that scene has been on.
+    resting: Option<f64>,
+    /// Beats since the last drop; `None` once its datamosh has faded.
+    drop_age: Option<f64>,
 }
 
 impl Show {
@@ -228,7 +272,10 @@ impl Show {
             last_auto_kind: None,
             accent_gain: 0.0,
             build_tension: 0.0,
-            last_auto_switch_bar: None,
+            bars_since_switch: None,
+            quiet_s: 0.0,
+            resting: None,
+            drop_age: None,
         }
     }
 
@@ -432,6 +479,11 @@ impl Show {
         self.locked
     }
 
+    /// Autopilot is showing a calm scene because nothing is playing.
+    pub fn resting(&self) -> bool {
+        self.resting.is_some()
+    }
+
     /// One frame: what to draw, and whether a flash is wanted.
     pub fn update(&mut self, f: &AnalysisFrame, input: &[ControlEvent]) -> RenderPlan {
         let prev = self.last;
@@ -448,10 +500,13 @@ impl Show {
         for event in input {
             self.handle_control(*event, f, bar_len, boundary.on_bar_line);
         }
-        let level = self.effective_level(f);
+        let woke = self.note_silence(f, prev.as_ref());
+        self.note_drop(f, prev.as_ref());
+        let level = if self.resting() { 1 } else { self.effective_level(f) };
 
         // 3. Per-bar bookkeeping: how long each clip has played.
         if boundary.bar {
+            self.bars_since_switch = self.bars_since_switch.map(|bars| bars.saturating_add(1));
             for layer in &mut self.layers {
                 if layer.clip.is_some() {
                     layer.bars_playing = layer.bars_playing.saturating_add(1);
@@ -485,7 +540,12 @@ impl Show {
         self.update_accent_gain(f, prev.as_ref(), level);
 
         // 5. Automation, unless the human has locked it.
-        if !self.locked {
+        if self.resting() {
+            self.rest(f, bar_len);
+        } else if !self.locked {
+            if woke {
+                self.wake(f, bar_len, boundary, level);
+            }
             if boundary.bar {
                 self.timed_follows(f, bar_len, boundary.bar);
             }
@@ -676,7 +736,7 @@ impl Show {
                     self.launch_cell(layer, scene, pending.manual, level, pending.auto_kind)
                 }
                 Action::Scene(scene) => {
-                    self.launch_scene(scene, pending.manual, level, pending.auto_kind, f.bar_index)
+                    self.launch_scene(scene, pending.manual, level, pending.auto_kind)
                 }
                 Action::Stop(layer) => self.stop_layer(layer, pending.manual),
             }
@@ -703,7 +763,6 @@ impl Show {
         manual: bool,
         level: u8,
         auto_kind: Option<AutoLaunchKind>,
-        bar_index: i64,
     ) {
         for layer in 0..self.layers.len() {
             self.launch_cell(layer, scene, manual, level, auto_kind);
@@ -712,7 +771,7 @@ impl Show {
         if auto_kind.is_some() {
             self.record_recent_scene(scene);
             self.last_auto_kind = auto_kind;
-            self.last_auto_switch_bar = Some(bar_index);
+            self.bars_since_switch = Some(0);
         } else {
             self.last_auto_kind = None;
         }
@@ -867,20 +926,25 @@ impl Show {
                 }
                 let bars_playing = self.layers.first().map_or(0, |l| l.bars_playing);
                 let cooled_down = self
-                    .last_auto_switch_bar
-                    .is_none_or(|b| f.bar_index.saturating_sub(b) >= 2);
+                    .bars_since_switch
+                    .is_none_or(|bars| bars >= LEVEL_COOLDOWN_BARS)
+                    || self.last_auto_kind == Some(AutoLaunchKind::Start);
+                // The first sound after a silence already launched this song's first scene; the
+                // marker or the fresh analysis that comes with it is the same song start.
+                let song_started = self.last_auto_kind == Some(AutoLaunchKind::SongStart)
+                    && self.bars_since_switch.is_some_and(|bars| bars < 2);
                 let phrase_due = self.scene.is_some()
                     && self.pending.is_empty()
                     && ((events.contains(EventFlags::PHRASE) && bars_playing >= 8)
                         || (boundary.bar && bars_playing >= 16));
 
-                let kind = if events.contains(EventFlags::SONG_START) {
+                let kind = if events.contains(EventFlags::SONG_START) && !song_started {
                     Some(AutoLaunchKind::SongStart)
                 } else if events.contains(EventFlags::DROP) {
                     Some(AutoLaunchKind::Drop)
                 } else if events.contains(EventFlags::BREAKDOWN) {
                     Some(AutoLaunchKind::Breakdown)
-                } else if events.contains(EventFlags::LEVEL_UP) {
+                } else if events.contains(EventFlags::LEVEL_UP) && cooled_down {
                     Some(AutoLaunchKind::LevelUp)
                 } else if events.contains(EventFlags::LEVEL_DOWN) && bars_playing >= 2 && cooled_down
                 {
@@ -959,7 +1023,8 @@ impl Show {
                 Action::Scene(scene),
                 false,
                 Some(AutoLaunchKind::Start),
-                LaunchQuantize::Bar,
+                // Now, not on the bar line: until it lands the stage is black.
+                LaunchQuantize::None,
                 f,
                 bar_len,
                 boundary.on_bar_line,
@@ -1000,22 +1065,33 @@ impl Show {
         }) {
             return Some(scene);
         }
-        // 2. Any fresh scene before revisiting recent scenes.
-        if let Some(&scene) = ordered_other
-            .iter()
-            .find(|&&s| !self.recent_scenes.contains(&s))
-        {
-            return Some(scene);
-        }
-        // 3. Oldest-visited scene matching energy, then oldest-visited overall.
-        if let Some(&scene) = self
+        // 2. The two ways to compromise: a repeat that fits, or a fresh scene that is as close as
+        //    there is.
+        let repeat = self
             .recent_scenes
             .iter()
-            .find(|&&s| ordered_other.contains(&s) && {
+            .copied()
+            .find(|&s| ordered_other.contains(&s) && {
                 let e = self.scene_energy(s);
                 e >= lo && e <= hi
-            })
-        {
+            });
+        let distance = |s: usize| {
+            let e = self.scene_energy(s);
+            (lo - e).max(e - hi).max(0.0)
+        };
+        let closest = |scenes: &mut dyn Iterator<Item = usize>| {
+            scenes.min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+        };
+        if kind.wants_exact_energy() {
+            if kind == AutoLaunchKind::Rest && repeat.is_none() && distance(current) <= 0.0 {
+                // The only calm scene there is, and it is on.
+                return None;
+            }
+            return repeat.or_else(|| closest(&mut ordered_other.iter().copied()));
+        }
+        let fresh =
+            closest(&mut ordered_other.iter().copied().filter(|s| !self.recent_scenes.contains(s)));
+        if let Some(scene) = fresh.or(repeat) {
             return Some(scene);
         }
         self.recent_scenes
@@ -1038,10 +1114,13 @@ impl Show {
         let Some(clip) = self.project.clips.iter().find(|c| c.id == id) else {
             return 0.5;
         };
+        if let Some(energy) = energy::scene_energy(&clip.visualizer) {
+            return energy;
+        }
         if let Some(mosh) = clip
             .effects
             .iter()
-            .find(|e| e.kind == mosh_core::EffectKind::Mosh)
+            .find(|e| e.kind == EffectKind::Mosh)
         {
             return mosh.amount.clamp(0.0, 1.0);
         }
@@ -1051,6 +1130,101 @@ impl Show {
         } else {
             0.5
         }
+    }
+
+    /// Follow how long the input has been silent, and leave the rest when it is not. Returns true
+    /// on the frame the sound comes back.
+    fn note_silence(&mut self, f: &AnalysisFrame, prev: Option<&AnalysisFrame>) -> bool {
+        if self.mode != ShowMode::Autopilot || self.locked {
+            self.quiet_s = 0.0;
+            self.resting = None;
+            return false;
+        }
+        let dt = prev.map_or(0.0, |p| (f.time_s - p.time_s).clamp(0.0, 0.25));
+        if let Some(shown) = self.resting.as_mut() {
+            *shown += dt;
+            if f.loudness_db > WAKE_ABOVE_DB {
+                self.resting = None;
+                self.quiet_s = 0.0;
+                return true;
+            }
+            return false;
+        }
+        if f.loudness_db < REST_BELOW_DB {
+            self.quiet_s += dt;
+        } else {
+            self.quiet_s = 0.0;
+        }
+        if self.quiet_s >= REST_AFTER_S {
+            // Infinite: the first resting scene is due now.
+            self.resting = Some(f64::INFINITY);
+            self.build = None;
+            self.build_tension = 0.0;
+            self.pending.retain(|p| p.manual);
+        }
+        false
+    }
+
+    /// The rest: a calm scene now, and another one every [`REST_SCENE_S`]. The clock is the wall's,
+    /// because Live is usually stopped here.
+    fn rest(&mut self, f: &AnalysisFrame, bar_len: f64) {
+        if self.resting.is_none_or(|shown| shown < REST_SCENE_S) || !self.pending.is_empty() {
+            return;
+        }
+        self.resting = Some(0.0);
+        if let Some(scene) = self.pick_autopilot_scene(AutoLaunchKind::Rest, 1) {
+            self.queue_with_kind(
+                Action::Scene(scene),
+                false,
+                Some(AutoLaunchKind::Rest),
+                LaunchQuantize::None,
+                f,
+                bar_len,
+                false,
+            );
+        }
+    }
+
+    /// The sound is back: a scene for the start of a song, on the next beat.
+    fn wake(&mut self, f: &AnalysisFrame, bar_len: f64, boundary: Boundary, level: u8) {
+        self.recent_scenes.clear();
+        if let Some(scene) = self.pick_autopilot_scene(AutoLaunchKind::SongStart, level) {
+            self.queue_with_kind(
+                Action::Scene(scene),
+                false,
+                Some(AutoLaunchKind::SongStart),
+                LaunchQuantize::Beat,
+                f,
+                bar_len,
+                boundary.on_bar_line,
+            );
+        }
+    }
+
+    /// Keep the age of the last drop, in beats of the playhead or of the clock when it stands still.
+    fn note_drop(&mut self, f: &AnalysisFrame, prev: Option<&AnalysisFrame>) {
+        if f.events.contains(EventFlags::DROP) {
+            self.drop_age = Some(0.0);
+        } else if f.events.contains(EventFlags::BREAKDOWN) || self.resting() {
+            self.drop_age = None;
+        } else if let Some(age) = self.drop_age.as_mut() {
+            *age += beats_between(prev, f);
+            if *age >= MOSH_DROP_HOLD_BEATS + MOSH_DROP_FADE_BEATS {
+                self.drop_age = None;
+            }
+        }
+    }
+
+    /// The datamosh Autopilot plays for a slot set to `amount`: a light one that leaves the scene
+    /// readable, and a heavy one on a drop. Zero stays zero.
+    fn autopilot_mosh(&self, amount: f32, level: u8) -> f32 {
+        if amount <= 0.0 || self.resting() {
+            return 0.0;
+        }
+        let everyday = amount.min(MOSH_EVERYDAY_MAX) * MOSH_BY_LEVEL[mapping::level_index(level)];
+        let Some(age) = self.drop_age else { return everyday };
+        let drop = 1.0 - ((age - MOSH_DROP_HOLD_BEATS) / MOSH_DROP_FADE_BEATS).clamp(0.0, 1.0);
+        everyday + (amount.max(MOSH_DROP_MIN) - everyday) * drop as f32
     }
 
     fn update_accent_gain(
@@ -1169,23 +1343,7 @@ impl Show {
     /// wall-clock `time_s` at the current tempo (or 120 BPM fallback) so scene crossfades never
     /// freeze at 0% waiting for a stopped transport.
     fn advance_transitions(&mut self, f: &AnalysisFrame, prev: Option<&AnalysisFrame>) {
-        let delta = match prev {
-            Some(prev) => {
-                let ppq_delta = (f.ppq - prev.ppq).max(0.0);
-                if ppq_delta > 0.0 {
-                    ppq_delta
-                } else {
-                    let dt = (f.time_s - prev.time_s).max(0.0);
-                    let bpm = if f.tempo_bpm >= 40.0 {
-                        f64::from(f.tempo_bpm)
-                    } else {
-                        120.0
-                    };
-                    dt * (bpm / 60.0)
-                }
-            }
-            None => 0.0,
-        };
+        let delta = beats_between(prev, f);
         for layer in 0..self.layers.len() {
             if self.layers[layer].transition.is_none() {
                 continue;
@@ -1219,6 +1377,14 @@ impl Show {
         clip: &Clip,
         auto_kind: Option<AutoLaunchKind>,
     ) -> Transition {
+        if auto_kind == Some(AutoLaunchKind::Rest) {
+            // Even over a clip's own transition: nothing cuts or flashes in the silence.
+            let bpm = self.last.map_or(120.0, |f| f64::from(f.tempo_bpm).max(40.0));
+            return Transition {
+                kind: TransitionKind::Crossfade,
+                beats: (REST_FADE_S * bpm / 60.0) as f32,
+            };
+        }
         if clip.custom_transition {
             return clip.transition_in;
         }
@@ -1243,11 +1409,18 @@ impl Show {
                 }
                 AutoLaunchKind::PhraseEvolve => {
                     return Transition {
-                        kind: if base.kind == TransitionKind::Cut {
-                            TransitionKind::Melt
-                        } else {
-                            base.kind
+                        kind: match base.kind {
+                            TransitionKind::Cut => TransitionKind::Melt,
+                            // Datamosh is the drop's; a phrase just moves on.
+                            TransitionKind::Datamosh => TransitionKind::Crossfade,
+                            other => other,
                         },
+                        beats: base.beats.max(2.0),
+                    };
+                }
+                AutoLaunchKind::LevelUp if base.kind == TransitionKind::Datamosh => {
+                    return Transition {
+                        kind: TransitionKind::Melt,
                         beats: base.beats.max(2.0),
                     };
                 }
@@ -1267,7 +1440,7 @@ impl Show {
                         beats: base.beats.max(1.5),
                     };
                 }
-                AutoLaunchKind::Start | AutoLaunchKind::LevelUp => {}
+                AutoLaunchKind::Start | AutoLaunchKind::LevelUp | AutoLaunchKind::Rest => {}
             }
         }
         self.effective_transition(clip)
@@ -1293,7 +1466,7 @@ impl Show {
             Some(rt) => (rt.base, rt.seed, rt.manual_p),
             None => (authored_positions(clip), clip.params.seed, [None; 8]),
         };
-        let level = self.effective_level(f);
+        let level = if self.resting() { 1 } else { self.effective_level(f) };
         Some(self.resolve_clip_layer_state(
             layer,
             clip,
@@ -1338,7 +1511,10 @@ impl Show {
             } else {
                 0.0
             };
-        let pulse = mapping::beat_pulse(f.beat_phase)
+        // With nothing playing there is no beat: whatever phase the clock stopped at must not hold
+        // the picture half way through a pulse.
+        let beat = if self.resting() { 0.0 } else { mapping::beat_pulse(f.beat_phase) };
+        let pulse = beat
             * (1.0 + 0.5 * self.bias).max(0.0)
             * (1.0 + 0.35 * tension);
         let lifted_base = if tension > 0.0 {
@@ -1352,12 +1528,18 @@ impl Show {
                 *slot = *value;
             }
         }
+        let mut effects = clip.effects.clone();
+        if self.mode == ShowMode::Autopilot && !shows_a_picture(clip) {
+            for slot in effects.iter_mut().filter(|slot| slot.kind == EffectKind::Mosh) {
+                slot.amount = self.autopilot_mosh(slot.amount, level);
+            }
+        }
         LayerState {
             layer,
             clip: Some(clip.id),
             visualizer: Some(clip.visualizer.clone()),
             params: ClipParams { p, palette: clip.params.palette, seed },
-            effects: clip.effects.clone(),
+            effects,
             transition,
             blend,
             opacity,
@@ -1398,8 +1580,21 @@ impl Show {
     }
 }
 
+/// Beats from `prev` to `f`: the playhead's, or the wall clock's at the current tempo while the
+/// playhead stands still (or was moved back).
+fn beats_between(prev: Option<&AnalysisFrame>, f: &AnalysisFrame) -> f64 {
+    let Some(prev) = prev else { return 0.0 };
+    let moved = f.ppq - prev.ppq;
+    if moved > 0.0 {
+        return moved;
+    }
+    let bpm = if f.tempo_bpm >= 40.0 { f64::from(f.tempo_bpm) } else { 120.0 };
+    (f.time_s - prev.time_s).max(0.0) * (bpm / 60.0)
+}
+
 fn target_energy_range(kind: AutoLaunchKind, level: u8) -> (f32, f32) {
     match kind {
+        AutoLaunchKind::Rest => (0.0, energy::REST_ENERGY),
         AutoLaunchKind::Breakdown => (0.0, 0.56),
         AutoLaunchKind::LevelDown => {
             if level <= 1 {

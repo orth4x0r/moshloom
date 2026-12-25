@@ -32,6 +32,7 @@ use mosh_core::{
 use mosh_ipc::IpcReader;
 use mosh_show::Show;
 
+use crate::house::HouseClock;
 use crate::monitor::{MonitorInfo, StagePlacement};
 
 /// How long the plugin writer may be silent before the loopback takes over.
@@ -40,6 +41,15 @@ use crate::monitor::{MonitorInfo, StagePlacement};
 /// engine is stopped; all three mean "no more transport", and two seconds is long enough not to
 /// flap on a stalled audio callback and short enough that a set does not sit on stale audio.
 pub const PLUGIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Below this short-term loudness nothing is playing (the show rests at the same number).
+const QUIET_DB: f32 = -50.0;
+
+/// What the loudness meter reads with nothing in it.
+const SILENT_DB: f32 = -70.0;
+
+/// With no audio block for this long the analysis is repeating itself.
+const STARVED_AFTER: Duration = Duration::from_millis(300);
 
 /// How often a missing plugin writer is looked for again (1 s for snappy Live plug-and-play).
 pub const PLUGIN_REOPEN_INTERVAL: Duration = Duration::from_secs(1);
@@ -439,7 +449,9 @@ impl InputMux {
             SourceKind::Plugin
         } else if self.plugin.is_some() {
             let since = *self.plugin_dead_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= self.grace {
+            if self.active != SourceKind::Plugin
+                || now.saturating_duration_since(since) >= self.grace
+            {
                 if self.loopback.is_some() {
                     SourceKind::Loopback
                 } else {
@@ -447,7 +459,9 @@ impl InputMux {
                 }
             } else {
                 // Inside the grace period the plugin stays selected: a single late heartbeat is
-                // not a reason to switch inputs mid-phrase.
+                // not a reason to switch inputs mid-phrase. A plugin that was already silent when
+                // it was found (loaded, but Live's audio engine is off) gets no such credit: it
+                // would take the input from a working loopback every time it is looked for.
                 SourceKind::Plugin
             }
         } else if self.loopback.is_some() {
@@ -1059,6 +1073,10 @@ pub struct AppCore {
     controls: Controls,
     /// Manual / tap-tempo beat clock override.
     clock: ManualClock,
+    /// Bars for Autopilot while there is no beat grid.
+    house: HouseClock,
+    /// When the last audio block arrived.
+    heard_at: Option<Instant>,
     /// Optional standalone Arrangement playhead scrub position (beats), cleared when Live drives transport.
     manual_ppq: Option<f64>,
     manual_ppq_last_tick: Option<Instant>,
@@ -1118,6 +1136,8 @@ impl AppCore {
             inputs,
             controls,
             clock: ManualClock::default(),
+            house: HouseClock::default(),
+            heard_at: None,
             manual_ppq: None,
             manual_ppq_last_tick: None,
             manual_ppq_last_beat: 0,
@@ -1283,7 +1303,16 @@ impl AppCore {
         // pressed play (or the plugin's last song before a fallback) must not become the history
         // the new stream's intensity is judged against, so the analyzer starts over.
         if self.analyzed_source.is_some_and(|previous| previous != source) {
+            // The history is the old stream's, but the room is as loud as it was: at a peak the
+            // new analyzer starts at the peak, not at level 1. Out of a silence it starts fresh.
+            let level = self
+                .last
+                .filter(|last| last.loudness_db > QUIET_DB)
+                .map(|last| (last.level, last.intensity));
             self.analyzer = Analyzer::new(AnalysisConfig::default());
+            if let Some((level, intensity)) = level {
+                self.analyzer.resume_at(level, intensity);
+            }
             self.analyzer_resets += 1;
         }
         self.analyzed_source = Some(source);
@@ -1326,6 +1355,11 @@ impl AppCore {
         let apply_gain = (gain - 1.0).abs() > 1e-3 && source != SourceKind::Song;
         let mut saw_transport = false;
         let mut plugin_playing_now = false;
+        // Live is stopped but there is sound (a synth, a deck, an instrument played into the set):
+        // its transport stands still, so Autopilot gets the beat from the sound instead.
+        let track_stopped = source == SourceKind::Plugin
+            && self.show.mode() == ShowMode::Autopilot
+            && self.last.is_some_and(|last| last.loudness_db > QUIET_DB);
         for index in 0..self.blocks.len() {
             if let Some(transport) = self.blocks[index].transport {
                 saw_transport = true;
@@ -1345,6 +1379,9 @@ impl AppCore {
             }
             // A stem block goes in before the master block it belongs to.
             self.stems.feed(&mut self.analyzer, index);
+            if track_stopped && self.blocks[index].transport.is_some_and(|t| !t.playing) {
+                self.blocks[index].transport = None;
+            }
             if apply_gain {
                 let mut scaled = self.blocks[index].clone();
                 for s in &mut scaled.samples {
@@ -1370,7 +1407,23 @@ impl AppCore {
         if analysis.time_s <= prev_time_s {
             analysis.time_s = prev_time_s.max(wall_s);
         }
+        if !self.blocks.is_empty() {
+            self.heard_at = Some(now);
+        }
+        // The analyzer repeats its last frame when no block arrives. Past a moment that is not
+        // what is sounding: a hit must not stay lit, and a source that is gone for good is silence.
+        let unheard = now.saturating_duration_since(*self.heard_at.get_or_insert(now));
+        let starved = unheard >= STARVED_AFTER;
+        if starved {
+            analysis.onset = 0.0;
+        }
+        if unheard >= PLUGIN_GRACE + STARVED_AFTER {
+            analysis.loudness_db = SILENT_DB;
+            analysis.loudness = 0.0;
+            analysis.bands = [0.0; 3];
+        }
         if source == SourceKind::Song && self.song_paused {
+            analysis.loudness_db = SILENT_DB;
             analysis.playing = false;
             analysis.loudness = 0.0;
             analysis.bands = [0.0; 3];
@@ -1505,6 +1558,20 @@ impl AppCore {
             self.manual_ppq_last_phrase = phrase_index;
             self.note_playhead(ppq);
         }
+        let paused = source == SourceKind::Song && self.song_paused;
+        // Tap tempo, MIDI Clock and a scrubbed playhead count on their own, with or without sound.
+        let own_clock = self.clock.bpm().is_some()
+            || midi_sync
+            || (self.manual_ppq.is_some() && source != SourceKind::Plugin);
+        if own_clock || (analysis.playing && !starved) {
+            self.house.follow(&analysis, now);
+        } else if self.show.mode() == ShowMode::Autopilot && !paused {
+            if self.show.resting() {
+                self.house.rest(&mut analysis, now);
+            } else {
+                self.house.carry(&mut analysis, now);
+            }
+        }
         self.clock.seed_ppq(analysis.ppq);
         // What the performer asked for this frame is "queued" until the show plays it.
         self.grid
@@ -1513,7 +1580,13 @@ impl AppCore {
         // An edited project lands on a bar line, before the show reads the analysis, so the new
         // project's first frame is the one the playhead is on.
         self.apply_pending_project(&analysis);
+        let was_resting = self.show.resting();
         let plan = self.show.update(&analysis, &self.events);
+        if was_resting && !self.show.resting() {
+            // The sound after a silence is a new song, marker or not: its intro is judged against
+            // itself and not against the last song's drop.
+            self.analyzer.song_start();
+        }
         self.playing = plan.layers.iter().map(|layer| layer.clip).collect();
         self.grid
             .settle(&self.show.project().session, &self.playing);
@@ -1812,8 +1885,7 @@ fn crossed_bar(prev: Option<&mosh_core::AnalysisFrame>, f: &mosh_core::AnalysisF
 /// a 16-scene grid, so pressing play on nothing still draws something. Twelve web scenes and four
 /// abstract style scenes; the retro web scenes (`catalog::LEGACY`) are left out.
 ///
-/// Every scene clip carries the show's datamosh, so a show opened and played is a datamosh show
-/// from its first clip (the web app's Auto Arrange gives every block `mosh` 0.35-0.95). The
+/// Every scene clip carries a light datamosh, and the drops a heavy one. The
 /// amounts are in `SCENE_MOSH` and about four clips in five enter on a Datamosh (`default_transition`).
 pub fn default_project() -> Project {
     const SCENES: [&str; 16] = [
@@ -1949,31 +2021,31 @@ pub fn default_project() -> Project {
 
 /// The default show's datamosh per scene: `(amount, transition beats)`.
 ///
-/// The web app's Auto Arrange draws both at random inside an intensity tier (`mosh` 0.35-0.50 in
-/// a quiet section, 0.55-0.70 in a mid one, 0.75-0.95 in a loud one, and a Datamosh transition
-/// about four blocks in five). This app has no random draws, so the table is fixed and follows
-/// each scene's character instead: a soft, symmetric look takes a light mosh (`kaleido` 0.35,
-/// `glass-refract` 0.40, where a strong mosh would smear the symmetry away) and a dense, moving
-/// one takes a heavy mosh (`swarm` 0.95, `reaction` 0.90). The beats rise with the amount, which
-/// is what `mosh-show` needs: the transition's length is the clip's `Transition::beats`, and
-/// `mosh-visuals` keeps the carried buffer running for the whole of a Datamosh.
-const SCENE_MOSH: [(&str, f32, f32); 16] = [
-    ("tunnel", 0.55, 2.0),
-    ("loom", 0.72, 3.0),
-    ("numogram", 0.45, 2.0),
-    ("flesh", 0.80, 3.0),
-    ("rotor", 0.68, 3.0),
-    ("moire", 0.60, 2.0),
-    ("spectrum", 0.75, 3.0),
-    ("cells", 0.78, 3.0),
-    ("aura-mesh", 0.50, 2.0),
-    ("vortex", 0.82, 4.0),
-    ("kaleido", 0.35, 1.0),
-    ("reaction", 0.90, 4.0),
-    ("contour-field", 0.65, 3.0),
-    ("glass-refract", 0.40, 1.0),
-    ("silk-ribbon", 0.85, 4.0),
-    ("swarm", 0.95, 4.0),
+/// Light on purpose: from about 0.5 up the smear outlives the scene under it, and a grid of heavy
+/// ones looks like one scene. A soft, symmetric look takes the least (`kaleido` 0.15, where more
+/// would smear the symmetry away) and a dense, moving one the most (`swarm` 0.40). Autopilot
+/// plays the heavy mosh itself, on the drops (`mosh-show`), so a low number here does not make a
+/// drop light. The beats are the length of the clip's Datamosh entry; `mosh-visuals` keeps the
+/// carried buffer running for the whole of it.
+///
+/// How energetic a scene is, which is what Autopilot picks by, is in `mosh_show::energy`.
+const SCENE_MOSH: &[(&str, f32, f32)] = &[
+    ("tunnel", 0.25, 2.0),
+    ("loom", 0.30, 3.0),
+    ("numogram", 0.20, 2.0),
+    ("flesh", 0.35, 3.0),
+    ("rotor", 0.30, 3.0),
+    ("moire", 0.25, 2.0),
+    ("spectrum", 0.30, 3.0),
+    ("cells", 0.35, 3.0),
+    ("aura-mesh", 0.20, 2.0),
+    ("vortex", 0.35, 4.0),
+    ("kaleido", 0.15, 1.0),
+    ("reaction", 0.40, 4.0),
+    ("contour-field", 0.30, 3.0),
+    ("glass-refract", 0.15, 1.0),
+    ("silk-ribbon", 0.35, 4.0),
+    ("swarm", 0.40, 4.0),
 ];
 
 /// The mosh the default show puts on `visualizer`, as `(amount, transition beats)`.
@@ -1983,13 +2055,13 @@ const SCENE_MOSH: [(&str, f32, f32); 16] = [
 /// it in the default grid. Anything the table does not name gets the same moderate amount.
 fn default_mosh(visualizer: &str) -> (f32, f32) {
     if visualizer == "fluid" {
-        return (0.5, 2.0);
+        return (0.25, 2.0);
     }
     SCENE_MOSH
         .iter()
         .find(|(id, ..)| *id == visualizer)
         .map(|&(_, amount, beats)| (amount, beats))
-        .unwrap_or((0.5, 2.0))
+        .unwrap_or((0.25, 2.0))
 }
 
 /// How a default clip enters: a Datamosh on four grid rows in five, a Cut on the fifth

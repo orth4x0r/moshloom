@@ -36,8 +36,14 @@
 //!   `BackToArrangement`.
 //! - **Autopilot is hands-free.** On `DROP` or `LEVEL_UP` it advances every layer to the next scene
 //!   that has content, on the next downbeat, and with nothing playing it starts the first scene.
+//!   After about six seconds of silence it rests: a calm scene, no beat pulse and no datamosh,
+//!   until there is sound again. Scenes are picked by the energy in [`energy`].
+//! - **Autopilot saves the heavy datamosh for the drops.** A clip's Mosh amount is a ceiling for
+//!   everyday playing (at most 0.35, less at low levels) and a drop plays at least 0.85 for a few
+//!   bars. In Session and Arrangement mode the amount is played as it is set.
 
 pub mod arrangement;
+pub mod energy;
 pub mod engine;
 pub mod io;
 pub mod mapping;

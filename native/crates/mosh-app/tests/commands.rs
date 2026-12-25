@@ -824,7 +824,7 @@ fn a_new_clip_starts_with_the_web_mosh_default() {
         let clip = new_clip(9, entry.id);
         match MediaKind::of(entry.id) {
             MediaKind::None => {
-                let amount = if entry.id == "fluid" { 0.5 } else { 0.6 };
+                let amount = if entry.id == "fluid" { 0.25 } else { 0.3 };
                 assert_eq!(
                     clip.effects,
                     vec![EffectSlot {

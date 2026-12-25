@@ -588,6 +588,7 @@ impl Analyzer {
 
     /// The grid part of a block: phase, indices, and the beat/bar events a transport implies.
     fn advance(&mut self, t: &Transport, source: TransportSource) {
+        let bar_before = self.frame.bar_index;
         let tick = self.grid.update(t);
         self.frame.ppq = t.ppq;
         self.frame.tempo_bpm = tick.bpm;
@@ -602,6 +603,13 @@ impl Analyzer {
             // The playhead moved: the partial bar and the onset run belong to audio that is no
             // longer before us, so they are dropped instead of being reported.
             self.acc.reset();
+            // What the detectors remember is kept in bar numbers, and those just moved: without
+            // this, starting the next song from bar 1 leaves the last drop far in the "future"
+            // and the whole song passes without a drop or a new section.
+            let moved = tick.bar_index - bar_before;
+            self.intensity.shift_bars(moved);
+            self.sections.shift_bars(moved);
+            self.peeked_bar = None;
         }
         if let Some(completed) = tick.completed {
             self.close_bar(completed);
@@ -668,6 +676,19 @@ impl Analyzer {
         self.frame.intensity = 0.0;
         self.peeked_bar = None;
         self.events |= EventFlags::SONG_START;
+    }
+
+    /// Start from `level` instead of 1: for an analyzer that takes over from another one while the
+    /// music plays on, so the show does not fall to its quietest look for the bars it takes to
+    /// climb back.
+    pub fn resume_at(&mut self, level: u8, intensity: f32) {
+        let level = level.clamp(1, 4);
+        let intensity = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 0.0 };
+        self.intensity.resume_at(level, intensity);
+        self.level = level;
+        self.intensity_value = intensity;
+        self.frame.level = level;
+        self.frame.intensity = intensity;
     }
 
     /// Bars that closed since the previous call (for the offline harness and the stats overlay;

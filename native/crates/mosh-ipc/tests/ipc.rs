@@ -270,7 +270,7 @@ fn writer_restart_rebinds_reader() {
     // its counters start at zero. The reader must follow the new ring, not wait for the old
     // count to be reached again.
     drop(writer);
-    let mut writer = IpcWriter::create(ShowRole::Master, 48_000, 2).expect("re-create");
+    let mut writer = IpcWriter::create(ShowRole::Master, 44_100, 2).expect("re-create");
     for index in 0..3usize {
         samples.fill(1000.0 + index as f32);
         writer.push_block(None, &samples, 256);
@@ -285,6 +285,7 @@ fn writer_restart_rebinds_reader() {
     assert_eq!(stats.dropped, 0, "a restart is not a drop");
     assert_eq!(blocks[0].samples[0], 1000.0);
     assert_eq!(blocks[2].samples[0], 1002.0);
+    assert_eq!(blocks[0].sample_rate, 44_100, "the new writer's rate, not the old one's");
     assert!(stats.writer_alive);
 }
 

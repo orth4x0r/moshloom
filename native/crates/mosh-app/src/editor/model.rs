@@ -2116,18 +2116,18 @@ fn shows_a_picture(visualizer: &str) -> bool {
     matches!(visualizer, "overlay" | "camera")
 }
 
-/// A fresh clip of `visualizer`: the look in the middle of its range, a light beat pulse, and the
-/// web app's `newBlock` default datamosh (`mosh:.6, trans:2`).
+/// A fresh clip of `visualizer`: the look in the middle of its range, a light beat pulse, and a
+/// light datamosh that leaves the scene readable, entering on a two-beat Datamosh.
 pub fn new_clip(id: ClipId, visualizer: &str) -> Clip {
     let name = catalog_entry(visualizer)
         .map(|entry| entry.name.to_string())
         .unwrap_or_else(|| visualizer.to_string());
-    // A scene is a datamosh from the moment it is dragged in, as the web app's `newBlock` is.
+    // A scene has some datamosh from the moment it is dragged in.
     // Media clips (a video file, the webcam, words) are left clean on purpose: a mosh smears them
     // into mush, so that stays a choice the user makes in the Effects list. The fluid gets a
-    // moderate 0.5: it stirs the mosh buffer with its own velocity instead of being smeared by it.
+    // little less: it stirs the mosh buffer with its own velocity instead of being smeared by it.
     let (effects, transition_in) = if MediaKind::of(visualizer) == MediaKind::None {
-        let amount = if visualizer == "fluid" { 0.5 } else { 0.6 };
+        let amount = if visualizer == "fluid" { 0.25 } else { 0.3 };
         (
             vec![EffectSlot {
                 kind: EffectKind::Mosh,

@@ -283,10 +283,14 @@ fn autopilot_launches_on_drop_without_input() {
     let plan = show.update(&frame(7.0, 2, EventFlags::empty()), &[]);
     assert_eq!(ids(&plan), vec![Some(2)], "the mid-bar drop did not launch on the next beat");
 
-    // A level up advances the scene too, at the next downbeat.
-    let plan = show.update(&frame(13.0, 3, EventFlags::LEVEL_UP), &[]);
+    // A level up advances the scene too, at the next downbeat, once the drop's scene has had its
+    // four bars.
+    for bar_line in 2..6 {
+        show.update(&frame(f64::from(bar_line) * 4.0, 2, bar()), &[]);
+    }
+    let plan = show.update(&frame(25.0, 3, EventFlags::LEVEL_UP), &[]);
     assert_eq!(ids(&plan), vec![Some(2)], "a mid-bar level up launched immediately");
-    let plan = show.update(&frame(16.0, 3, bar()), &[]);
+    let plan = show.update(&frame(28.0, 3, bar()), &[]);
     assert_eq!(ids(&plan), vec![Some(1)]);
 }
 
@@ -466,7 +470,9 @@ fn autopilot_matches_energy_tiers_evolves_on_phrases_and_swells_layer2() {
     use mosh_core::{EffectKind, EffectSlot, TransitionKind};
 
     let mosh_clip = |id: u32, mosh: f32| {
+        // Not a built-in scene, so its energy is read from the clip.
         let mut c = clip(id);
+        c.visualizer = "custom:test".to_string();
         c.effects = vec![EffectSlot {
             kind: EffectKind::Mosh,
             amount: mosh,
@@ -609,7 +615,9 @@ fn autopilot_drop_on_bar_crossing_frame_lands_immediately_without_slipping_a_bar
     use mosh_core::{EffectKind, EffectSlot};
 
     let mosh_clip = |id: u32, mosh: f32| {
+        // Not a built-in scene, so its energy is read from the clip.
         let mut c = clip(id);
+        c.visualizer = "custom:test".to_string();
         c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
         c
     };
@@ -636,7 +644,9 @@ fn autopilot_mid_bar_drop_lands_on_next_beat_not_next_bar() {
     use mosh_core::{EffectKind, EffectSlot};
 
     let mosh_clip = |id: u32, mosh: f32| {
+        // Not a built-in scene, so its energy is read from the clip.
         let mut c = clip(id);
+        c.visualizer = "custom:test".to_string();
         c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
         c
     };
@@ -696,7 +706,9 @@ fn autopilot_bar_crossing_events_do_not_slip_a_bar_with_nonzero_bar_phase() {
     use mosh_core::{EffectKind, EffectSlot};
 
     let mosh_clip = |id: u32, mosh: f32| {
+        // Not a built-in scene, so its energy is read from the clip.
         let mut c = clip(id);
+        c.visualizer = "custom:test".to_string();
         c.effects = vec![EffectSlot { kind: EffectKind::Mosh, amount: mosh, param: 0.0 }];
         c
     };
@@ -816,4 +828,153 @@ fn transition_from_state_tracks_outgoing_clip_live_and_clears_on_finish() {
     let p_done = show.update(&frame(6.5, 2, EventFlags::empty()), &[]);
     assert!(p_done.layers[0].transition.is_none());
     assert!(show.transition_from_state(0, &f_loud).is_none());
+}
+
+fn mosh_of(plan: &mosh_core::RenderPlan) -> f32 {
+    plan.layers[0]
+        .effects
+        .iter()
+        .find(|e| e.kind == mosh_core::EffectKind::Mosh)
+        .map_or(0.0, |e| e.amount)
+}
+
+/// Four scenes, two calm and two for a peak, each with this much datamosh.
+fn energy_show(mode: ShowMode, mosh: f32) -> mosh_show::Show {
+    let clips = [(1, "tunnel"), (2, "swarm"), (3, "kaleido"), (4, "vortex")]
+        .map(|(id, visualizer)| {
+            let mut c = clip(id);
+            c.visualizer = visualizer.to_string();
+            c.pulse_depth = [0.5; 4];
+            c.effects = vec![mosh_core::EffectSlot {
+                kind: mosh_core::EffectKind::Mosh,
+                amount: mosh,
+                param: 0.0,
+            }];
+            c
+        })
+        .to_vec();
+    let rows: [&[Option<u32>]; 4] = [&[Some(1)], &[Some(2)], &[Some(3)], &[Some(4)]];
+    mosh_show::Show::new(project(mode, clips, grid(&rows, LaunchQuantize::Bar)))
+}
+
+fn silent(ppq: f64, time_s: f64) -> mosh_core::AnalysisFrame {
+    mosh_core::AnalysisFrame {
+        time_s,
+        playing: false,
+        loudness_db: -70.0,
+        level: 4,
+        ..frame(ppq, 4, EventFlags::empty())
+    }
+}
+
+#[test]
+fn autopilot_rests_on_a_calm_scene_in_silence_and_wakes_with_the_music() {
+    let mut show = energy_show(ShowMode::Autopilot, 0.9);
+    show.update(&frame(0.0, 4, bar()), &[]);
+    show.update(&frame(4.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+
+    // Live stops: the playhead stands still, on the beat, and the wall clock goes on.
+    let stopped_at = 2.0;
+    let mut now = stopped_at;
+    let mut scenes = Vec::new();
+    // Nothing pulses in the silence: a scene's parameters stand still while it is on.
+    let mut held = None;
+    while now < stopped_at + 100.0 {
+        now += 0.02;
+        let plan = show.update(&silent(4.0, now), &[]);
+        if now < stopped_at + 2.0 {
+            assert!(!show.resting(), "a two-second stop is part of the song");
+            continue;
+        }
+        if now < stopped_at + 3.0 {
+            continue;
+        }
+        assert!(show.resting());
+        assert_eq!(mosh_of(&plan), 0.0);
+        let p = plan.layers[0].params.p;
+        assert!(p[0] <= 1.0 && held.is_none_or(|(c, q)| c != plan.layers[0].clip || q == p), "{p:?}");
+        held = Some((plan.layers[0].clip, p));
+        let clip = plan.layers[0].clip.expect("a picture, not black");
+        if scenes.last() != Some(&clip) {
+            assert_eq!(
+                plan.layers[0].transition.map(|t| t.kind),
+                Some(mosh_core::TransitionKind::Crossfade)
+            );
+            scenes.push(clip);
+        }
+    }
+    assert!(!scenes.contains(&2) && !scenes.contains(&4), "a peak scene in silence: {scenes:?}");
+
+    // The next song starts from bar 1: a new scene on the next beat, and the drop still works.
+    let first = AnalysisFrameAt { ppq: 0.02, time_s: now + 0.02 };
+    show.update(&first.level(1, bar()), &[]);
+    assert!(!show.resting());
+    let mut ppq = 1.0;
+    while ppq < 16.0 {
+        let at = AnalysisFrameAt { ppq, time_s: now + ppq * 0.5 };
+        let on_bar = if ppq.rem_euclid(4.0) == 0.0 { bar() } else { EventFlags::empty() };
+        show.update(&at.level(1, on_bar), &[]);
+        ppq += 1.0;
+    }
+    let at = AnalysisFrameAt { ppq: 16.0, time_s: now + 8.0 };
+    let drop = show.update(&at.level(4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert!(matches!(drop.layers[0].clip, Some(2) | Some(4)), "{:?}", drop.layers[0].clip);
+}
+
+struct AnalysisFrameAt {
+    ppq: f64,
+    time_s: f64,
+}
+
+impl AnalysisFrameAt {
+    fn level(&self, level: u8, events: EventFlags) -> mosh_core::AnalysisFrame {
+        mosh_core::AnalysisFrame { time_s: self.time_s, ..frame(self.ppq, level, events) }
+    }
+}
+
+#[test]
+fn only_autopilot_rests() {
+    let mut show = energy_show(ShowMode::Session, 0.9);
+    show.update(&frame(0.0, 1, bar()), &[ControlEvent::LaunchScene(1)]);
+    for i in 0..1_000 {
+        let plan = show.update(&silent(0.0, f64::from(i) * 0.02), &[]);
+        assert_eq!(plan.layers[0].clip, Some(2));
+        assert_eq!(mosh_of(&plan), 0.9, "Session plays the amount that was set");
+    }
+    assert!(!show.resting());
+}
+
+#[test]
+fn autopilot_keeps_the_heavy_mosh_for_the_drop() {
+    for authored in [0.2f32, 0.95] {
+        let mut show = energy_show(ShowMode::Autopilot, authored);
+        for i in 0..8 {
+            let plan = show.update(&frame(f64::from(i) * 4.0, 4, bar()), &[]);
+            assert!(mosh_of(&plan) <= 0.35, "bar {i}: {}", mosh_of(&plan));
+            assert!(mosh_of(&plan) > 0.0);
+        }
+        let drop = show.update(&frame(32.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+        assert!(mosh_of(&drop) >= 0.85, "drop {}", mosh_of(&drop));
+        let mut last = mosh_of(&drop);
+        for i in 9..16 {
+            let now = mosh_of(&show.update(&frame(f64::from(i) * 4.0, 4, bar()), &[]));
+            assert!(now <= last + 1e-6, "bar {i}: {now} after {last}");
+            last = now;
+        }
+        assert!(last <= 0.35, "seven bars later: {last}");
+    }
+    // A clip with the datamosh turned off stays clean, also on a drop.
+    let mut show = energy_show(ShowMode::Autopilot, 0.0);
+    show.update(&frame(0.0, 4, bar()), &[]);
+    let drop = show.update(&frame(4.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert_eq!(mosh_of(&drop), 0.0);
+}
+
+#[test]
+fn a_level_step_after_a_drop_keeps_the_drops_scene() {
+    let mut show = energy_show(ShowMode::Autopilot, 0.3);
+    show.update(&frame(0.0, 2, bar()), &[]);
+    let drop = show.update(&frame(4.0, 3, EventFlags::BAR | EventFlags::DROP), &[]);
+    let after = show.update(&frame(8.0, 4, EventFlags::BAR | EventFlags::LEVEL_UP), &[]);
+    assert_eq!(after.layers[0].clip, drop.layers[0].clip);
 }

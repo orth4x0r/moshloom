@@ -15,6 +15,7 @@
 pub mod budget;
 pub mod core;
 pub mod editor;
+pub mod house;
 pub mod icon;
 pub mod leds;
 pub mod log;

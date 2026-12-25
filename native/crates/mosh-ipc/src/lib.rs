@@ -322,6 +322,8 @@ impl IpcReader {
         }
         if !self.attached {
             self.attached = true;
+            // A writer that came back may run at another rate (a different Live set or device).
+            self.sample_rate = header.sample_rate;
             let first = write_index.saturating_sub(RING_BLOCKS as u64);
             self.dropped_blocks = first;
             self.read_index = first;
@@ -343,7 +345,6 @@ impl IpcReader {
         while self.read_index < write_index {
             match self.region.read_block(self.read_index, &mut scratch) {
                 Some(()) => {
-                    scratch.sample_rate = self.sample_rate;
                     out.push(scratch.clone());
                     new_blocks += 1;
                 }
