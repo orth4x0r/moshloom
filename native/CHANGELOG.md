@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### The window works like Ableton Live
+
+- **Start show**, at the right of the top bar, is the only button a show needs: Autopilot on, the
+  stage lit and full screen on the projector (or waiting for one to be plugged in), controls locked.
+- **Show view**: whether Autopilot, the sound and the projector are all right, readable from a step
+  back, with one button for what the app can put right. The button works through the lock. It
+  replaces Perform mode.
+- **Live's layout and words**: tempo and launch quantization first, Session and Arrangement
+  (were Deck and Timeline), the browser on the left, scenes in the Master column, the clip's
+  devices along the bottom, and an Info View in the corner that explains what the pointer is on.
+- **More of Live's keys**: arrows walk the Session, `Ctrl+T` new layer, `Ctrl+I` new scene, `Ctrl+D`
+  also copies a Session clip, `Ctrl+Alt+B` and `Ctrl+Alt+L` show the browser and the detail view.
+  `?` is now the Info View; the shortcuts are on `F1`.
+- **Fixed: unplugging the projector could close the app**, if the cable came out in the instant the
+  stage was opening on it or the displays were being read. Seen with simulated displays; unplugged
+  12 times after the fix, the app stayed up and the stage came back each time.
+
 ### New scenes
 
 - **Eight new scenes** in two groups of the picture library. Depth, in 3D: Gates, Monoliths, Liquid

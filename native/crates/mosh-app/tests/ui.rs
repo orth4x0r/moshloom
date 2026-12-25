@@ -545,8 +545,11 @@ fn the_keyboard_does_what_the_overlay_says() {
         vec![Command::RemoveSpan(SpanRef { lane: 0, index: 1 })],
         "Delete removes the selected block in the Arrangement view"
     );
-    let out = harness.frame(&model, vec![Event::Text("?".to_string())], Modifiers::SHIFT);
+    let out = harness.key(&model, Key::F1, Modifiers::NONE);
     assert_eq!(out.commands, vec![Command::SetHelp(true)]);
+    // `?` is the Info View, as in Live.
+    let out = harness.frame(&model, vec![Event::Text("?".to_string())], Modifiers::SHIFT);
+    assert!(out.commands.is_empty() && !harness.state.info_view);
 
     // F11 is the shell's: it reaches it as an action, not as an edit.
     let out = harness.key(&model, Key::F11, Modifiers::NONE);
@@ -568,7 +571,7 @@ fn the_keyboard_does_what_the_overlay_says() {
 #[test]
 fn the_help_menu_opens_the_log_folder() {
     let model = demo_project();
-    let mut harness = Harness::new((1280.0, 800.0));
+    let mut harness = Harness::new((1600.0, 900.0));
     harness.idle(&model);
     // The menu is one button at the left of the top bar; Help is a submenu of it.
     for label in ["ilanaVisual", "Help", "Open log folder"] {
@@ -1428,6 +1431,23 @@ fn edge(a: Pos2, b: Pos2, c: Pos2) -> f32 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
+/// Two displays, the stage full screen on the second.
+fn stage_on_projector() -> ui::StageInfo {
+    let display = |index: u32, width, height| ui::StageDisplay {
+        index,
+        name: format!("DISPLAY{}", index + 1),
+        width,
+        height,
+        primary: index == 0,
+    };
+    ui::StageInfo {
+        output_mode: mosh_app::monitor::OutputMode::Fullscreen { monitor_index: 1 },
+        displays: vec![display(0, 2560, 1600), display(1, 1920, 1080)],
+        fullscreen: true,
+        ..Default::default()
+    }
+}
+
 /// Render the control window to PNG files, with a running show and synthetic thumbnails.
 #[test]
 fn screenshots() {
@@ -1435,14 +1455,13 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 29] = [
+    let shots: [Shot; 31] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
         ("session-1280", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-effects", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1920", (1920.0, 1080.0), View::Session, true, true, false),
-        ("perform-1474", (1474.0, 872.0), View::Session, true, true, false),
         ("session-1474-stage", (1474.0, 872.0), View::Session, true, false, false),
         ("session-1280-reactive", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-motion", (1280.0, 800.0), View::Session, true, true, false),
@@ -1464,6 +1483,9 @@ fn screenshots() {
         ("settings-1280", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-blackout", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-locked", (1280.0, 800.0), View::Session, true, true, false),
+        ("show-1280", (1280.0, 800.0), View::Session, true, true, false),
+        ("show-833-trouble", (833.0, 827.0), View::Session, true, true, false),
+        ("show-1474-trouble", (1474.0, 872.0), View::Session, true, true, false),
         ("session-1280-freeze", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280-scrolled", (1280.0, 800.0), View::Arrangement, true, true, false),
     ];
@@ -1509,7 +1531,15 @@ fn screenshots() {
                 })
                 .expect("a beat motion");
         }
-        harness.state.perform_mode = name.starts_with("perform-");
+        harness.state.perform_mode = name.starts_with("show-");
+        if name == "show-1280" {
+            harness.state.stage = stage_on_projector();
+            harness.state.show_started_at = Some(-2530.0);
+        }
+        if name.ends_with("-1474-trouble") {
+            harness.state.stage = stage_on_projector();
+            harness.state.stage.output_mode = mosh_app::monitor::OutputMode::Off;
+        }
         if name.ends_with("-master") {
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
         }
@@ -1527,7 +1557,7 @@ fn screenshots() {
             model.apply(Command::SelectScene(0)).expect("its scene");
         }
         harness.state.settings_open = name.starts_with("settings-");
-        harness.state.controls_locked = name.ends_with("-locked");
+        harness.state.controls_locked = name.ends_with("-locked") || name == "show-1280";
         harness.state.master.blackout = name.ends_with("-blackout");
         if name.ends_with("-freeze") {
             harness.state.master.hold = true;
@@ -1645,20 +1675,15 @@ fn resizable_sections_drag_smoothly_and_settle_idle() {
         browser1.width()
     );
 
-    // 2. Grow detail panel taller by dragging its top edge up by 90px. It is a panel of its own
-    // only in a window too narrow for the right column.
-    let mut narrow = Harness::new((833.0, 827.0));
-    for _ in 0..4 {
-        narrow.idle(&model);
-    }
-    let detail0 = narrow.state.panel_rects[1].expect("detail rect");
+    // 2. Grow detail panel taller by dragging its top edge up by 90px.
+    let detail0 = harness.state.panel_rects[1].expect("detail rect");
     drag(
-        &mut narrow,
+        &mut harness,
         &model,
         Pos2::new(detail0.center().x, detail0.top() + 2.0),
         Pos2::new(detail0.center().x, detail0.top() - 88.0),
     );
-    let detail1 = narrow.state.panel_rects[1].expect("detail resized");
+    let detail1 = harness.state.panel_rects[1].expect("detail resized");
     assert!(
         detail1.height() > detail0.height() + 40.0,
         "detail did not grow taller: before={} after={}",
@@ -2393,26 +2418,27 @@ fn the_motion_page_edits_stage_position_and_beat_motion() {
     harness.idle(&model);
     harness.idle(&model);
 
-    // Three sections one under the other in the right column: position, drive, depth.
+    // Three sections side by side along the bottom: position, drive, depth.
     let inner = harness.state.panel_rects[1].expect("detail rect").shrink(8.0);
     let out = harness.idle(&model);
-    let top = |text: &str| out.find_text(text).unwrap_or_else(|| panic!("{text:?}")).bottom();
+    let heading = |text: &str| out.find_text(text).unwrap_or_else(|| panic!("{text:?}"));
     let (position, drive, depth) =
-        (top("STAGE POSITION"), top("BEAT MOTION"), top("MOTION DEPTH"));
+        (heading("STAGE POSITION"), heading("BEAT MOTION"), heading("MOTION DEPTH"));
+    assert!(position.right() < drive.left() && drive.right() < depth.left());
+    let column = |from: Rect, to: f32| {
+        Rect::from_min_max(Pos2::new(from.left(), from.bottom() + 4.0), Pos2::new(to, inner.bottom()))
+    };
     let sections = [
-        position + 4.0..drive - 16.0,
-        drive + 4.0..depth - 16.0,
-        depth + 4.0..inner.bottom(),
+        column(position, drive.left() - 12.0),
+        column(drive, depth.left() - 12.0),
+        column(depth, inner.right()),
     ];
 
     // Click down one section, applying what each click emits.
-    let sweep = |model: &mut EditorModel,
-                 harness: &mut Harness,
-                 section: &std::ops::Range<f32>,
-                 share: f32| {
-        let mut y = section.start;
-        while y < section.end {
-            let p = Pos2::new(inner.left() + inner.width() * share, y);
+    let sweep = |model: &mut EditorModel, harness: &mut Harness, section: &Rect, share: f32| {
+        let mut y = section.top();
+        while y < section.bottom() {
+            let p = Pos2::new(section.left() + section.width() * share, y);
             let down = harness.pointer(model, p, Some(true));
             model.apply_all(down.commands);
             let up = harness.pointer(model, p, Some(false));
@@ -2587,7 +2613,7 @@ fn top_bar_compact_labels_and_1280_song_priority() {
     harness.idle(&model);
     let out = harness.idle(&model);
     assert!(out.find_text("Arr").is_some(), "compact label 'Arr' should render");
-    assert!(out.find_text("Deck").is_some(), "compact VIEW label 'Deck' should render");
+    assert!(out.find_text("Sess").is_some(), "compact VIEW label 'Sess' should render");
     assert!(out.find_text("Man").is_some(), "compact mode label 'Man' should render");
     assert!(out.find_text("Auto").is_some(), "compact mode label 'Auto' should render");
     assert!(
@@ -3133,4 +3159,220 @@ fn a_pc_in_light_mode_gets_the_same_dark_controls() {
     let mut output = ctx.run_ui(light, |ui| field = ui.visuals().extreme_bg_color);
     output.textures_delta.clear();
     assert_eq!(field, theme::SLOT);
+}
+
+/// One press between opening the app and playing: Autopilot on, the projector opened, whatever
+/// darkened the stage undone, the show view open and the controls locked.
+#[test]
+fn start_show_does_everything_in_one_press() {
+    let mut model = demo_project();
+    model.apply(Command::SetMode(ShowMode::Session)).expect("manual");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.stage = stage_on_projector();
+    harness.state.stage.output_mode = mosh_app::monitor::OutputMode::Off;
+    harness.state.master.blackout = true;
+    harness.state.master.test_card = true;
+    harness.state.master.opacity = 0.0;
+    harness.idle(&model);
+
+    let commands = click_text(&mut harness, &model, "Start show");
+    assert_eq!(commands, vec![Command::SetMode(ShowMode::Autopilot)]);
+    let actions = std::mem::take(&mut harness.state.actions);
+    assert!(actions.contains(&UiAction::OpenProjector), "{actions:?}");
+    let master = harness.state.master;
+    assert!(actions.contains(&UiAction::SetMasterMix(master)), "{actions:?}");
+    assert!(!master.blackout && !master.test_card && !master.hold && master.opacity == 1.0);
+    assert!(harness.state.perform_mode && harness.state.controls_locked);
+
+    // A look at the editors and back changes nothing on the stage.
+    let started = harness.state.show_started_at;
+    harness.state.controls_locked = false;
+    harness.idle(&model);
+    click_text(&mut harness, &model, "Back to editing");
+    assert!(!harness.state.perform_mode);
+    harness.state.master.blackout = true;
+    harness.idle(&model);
+    let commands = click_text(&mut harness, &model, "Show view");
+    assert!(commands.is_empty() && harness.state.actions.is_empty());
+    assert!(harness.state.perform_mode && harness.state.controls_locked);
+    assert_eq!(harness.state.show_started_at, started);
+}
+
+/// Opening the stage a second time would take it off the projector it is on.
+#[test]
+fn start_show_leaves_a_stage_that_is_on_the_projector_alone() {
+    let model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.stage = stage_on_projector();
+    harness.idle(&model);
+    click_text(&mut harness, &model, "Start show");
+    assert!(!harness.state.actions.contains(&UiAction::OpenProjector));
+}
+
+/// The show view says in words what is wrong, and its button works with the controls locked.
+/// Nothing else in it does.
+#[test]
+fn the_show_view_puts_things_right_through_the_lock() {
+    let mut model = demo_project();
+    model.set_status(Status {
+        source: SourceName(SourceKind::Plugin),
+        transport: true,
+        mod_levels: [80; 7],
+        ..busy_status(&model, 16.0)
+    });
+    for size in [(1280.0, 800.0), (833.0, 827.0), (800.0, 600.0), (1920.0, 1080.0)] {
+        let mut harness = Harness::new(size);
+        harness.state.perform_mode = true;
+        harness.state.controls_locked = true;
+        harness.state.stage = stage_on_projector();
+        harness.idle(&model);
+        let out = harness.idle(&model);
+        assert!(out.contains_text("Everything is running"), "{size:?}");
+        assert!(harness.state.preview_shown, "{size:?}: the stage is in view");
+
+        // Locked: a scene does not launch, and no shortcut edits the show.
+        let scene = out.texts.iter().find(|text| text.text.starts_with("1  ")).expect("scenes");
+        let at = scene.rect.center();
+        assert!(click(&mut harness, &model, at).is_empty(), "{size:?}");
+        assert!(harness.key(&model, Key::Num2, Modifiers::NONE).commands.is_empty());
+        assert!(harness.key(&model, Key::Delete, Modifiers::NONE).commands.is_empty());
+
+        harness.state.master.blackout = true;
+        let out = harness.idle(&model);
+        assert!(out.contains_text("One thing needs you"), "{size:?}");
+        assert!(!out.contains_text("Everything is running"));
+        click_text(&mut harness, &model, "End blackout");
+        assert!(!harness.state.master.blackout, "{size:?}");
+        assert_eq!(
+            std::mem::take(&mut harness.state.actions),
+            vec![UiAction::SetMasterMix(harness.state.master)]
+        );
+
+        harness.state.stage.output_mode = mosh_app::monitor::OutputMode::Off;
+        harness.idle(&model);
+        click_text(&mut harness, &model, "Open projector");
+        assert_eq!(
+            std::mem::take(&mut harness.state.actions),
+            vec![UiAction::OpenProjector],
+            "{size:?}"
+        );
+
+        // Unlocked, the scenes are there for a hand that wants one, and editing keys are not.
+        harness.state.controls_locked = false;
+        harness.idle(&model);
+        assert_eq!(click(&mut harness, &model, at), vec![Command::LaunchScene(0)], "{size:?}");
+        assert!(harness.key(&model, Key::Delete, Modifiers::NONE).commands.is_empty());
+        assert!(harness.key(&model, Key::Z, Modifiers::COMMAND).commands.is_empty());
+        harness.key(&model, Key::Tab, Modifiers::NONE);
+        assert!(!harness.state.perform_mode, "Tab goes back to the editors");
+    }
+}
+
+/// Every title and button on the cards is whole, in every state, from the smallest window up.
+#[test]
+fn the_show_views_cards_are_never_cut_short() {
+    use mosh_app::monitor::OutputMode;
+    let mut model = demo_project();
+    for size in [(800.0, 600.0), (833.0, 827.0), (900.0, 560.0), (1280.0, 800.0)] {
+        for (mode, output, source) in [
+            (ShowMode::Session, OutputMode::Off, SourceKind::Silent),
+            (ShowMode::Autopilot, OutputMode::Waiting { monitor_index: 1 }, SourceKind::Loopback),
+            (ShowMode::Arrangement, OutputMode::Fullscreen { monitor_index: 0 }, SourceKind::Loopback),
+            (ShowMode::Arrangement, OutputMode::Windowed { width: 1280, height: 720 }, SourceKind::Song),
+        ] {
+            model.apply(Command::SetMode(mode)).expect("mode");
+            model.set_status(Status {
+                source: SourceName(source),
+                ..busy_status(&model, 16.0)
+            });
+            let mut harness = Harness::new(size);
+            harness.state.perform_mode = true;
+            harness.state.stage = stage_on_projector();
+            harness.state.stage.output_mode = output;
+            harness.state.tap_status.source_dll = Some("mosh_tap.dll".into());
+            harness.idle(&model);
+            let out = harness.idle(&model);
+            let screen = Rect::from_min_size(Pos2::ZERO, harness.size);
+            // The scenes' own names may be long; nothing else on the view may be cut.
+            for text in out.texts.iter().filter(|text| text.elided) {
+                assert!(
+                    text.rect.top() > size.1 * 0.6,
+                    "{size:?} {mode:?} {output:?}: {:?} is cut short",
+                    text.text
+                );
+            }
+            for text in &out.texts {
+                assert!(screen.contains_rect(text.rect), "{size:?}: {:?}", text.text);
+            }
+        }
+    }
+}
+
+/// As in Live, what the pointer is on is explained in the corner, and no tooltip covers the work.
+#[test]
+fn the_info_view_explains_what_the_pointer_is_on() {
+    let model = demo_project();
+    for size in [(1280.0, 800.0), (833.0, 827.0)] {
+        let mut harness = Harness::new(size);
+        harness.idle(&model);
+        let out = harness.idle(&model);
+        assert!(out.contains_text("Point at anything"), "{size:?}");
+        let corner = harness.state.info_rect.expect("the Info View");
+        // The bottom left corner: beside the detail, or under the pictures in a narrow window.
+        assert!(corner.left() <= theme::RAIL + 12.0, "{size:?}: {corner:?}");
+        assert!(corner.bottom() >= size.1 - theme::ROW - 60.0, "{size:?}: {corner:?}");
+
+        let label = if size.0 > 1000.0 { "Start show" } else { "Start" };
+        let at = out.find_text(label).expect("the button").center();
+        harness.pointer(&model, at, None);
+        for _ in 0..30 {
+            harness.idle(&model);
+        }
+        let out = harness.idle(&model);
+        let tips: Vec<_> =
+            out.texts.iter().filter(|text| text.text.contains("puts the stage on")).collect();
+        assert_eq!(tips.len(), 1, "{size:?}");
+        assert!(corner.contains(tips[0].rect.min), "{size:?}: said in the corner");
+    }
+}
+
+/// The arrow keys walk the grid through clips and empty slots; Ctrl+D copies a clip downwards.
+#[test]
+fn the_session_is_walked_with_the_arrow_keys() {
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    let first = model.project().session.scenes[0].cells[0].expect("a clip");
+    model.apply(Command::SelectClip(Some(first))).expect("select");
+    model.apply(Command::SelectScene(0)).expect("select");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+
+    let below = model.project().session.scenes[1].cells[0].expect("a clip");
+    let out = harness.key(&model, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(out.commands, vec![Command::SelectClip(Some(below)), Command::SelectScene(1)]);
+    // Already at the top: nothing happens.
+    assert!(harness.key(&model, Key::ArrowUp, Modifiers::NONE).commands.is_empty());
+
+    // The third layer has nothing in the first scene.
+    assert_eq!(model.project().session.scenes[0].cells.get(2).copied().flatten(), None);
+    harness.key(&model, Key::ArrowRight, Modifiers::NONE);
+    harness.state.selected_empty_cell = Some((2, 0));
+    // With an empty slot selected, Delete must not reach the clip that was selected before it.
+    assert!(harness.key(&model, Key::Delete, Modifiers::NONE).commands.is_empty());
+    harness.state.selected_empty_cell = None;
+
+    let scenes = &model.project().session.scenes;
+    let empty = (1..scenes.len()).find(|&s| scenes[s].cells.first().copied().flatten().is_none());
+    let out = harness.key(&model, Key::D, Modifiers::COMMAND);
+    match empty {
+        Some(at) => assert!(
+            matches!(out.commands[..], [Command::PasteClip { layer: 0, scene, .. }] if scene == at),
+            "{:?}",
+            out.commands
+        ),
+        None => {
+            assert!(out.commands.is_empty());
+            assert!(out.contains_text("Ctrl+I adds a scene"));
+        }
+    }
 }

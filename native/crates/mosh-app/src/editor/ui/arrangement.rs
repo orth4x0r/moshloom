@@ -20,6 +20,7 @@
 use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::{ArrClip, LayerKind};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{
     ClipSource, Command, EditorModel, MAX_LAYERS, SpanRef, bar_len_at, bars_at, ppq_at_bar,
     snap_to_bar,
@@ -262,7 +263,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         theme::TEXT,
         widgets::rewind_icon,
     )
-        .on_hover_text("Jump playhead back to Bar 1")
+        .tip("Jump playhead back to Bar 1")
         .clicked()
     {
         state.scroll_beats = 0.0;
@@ -276,7 +277,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         theme::TEXT,
         widgets::minus_icon,
     )
-        .on_hover_text("Zoom out (Ctrl+wheel)")
+        .tip("Zoom out (Ctrl+wheel)")
         .clicked()
     {
         let next = axis.zoomed(1.0 / 1.4, centre);
@@ -291,7 +292,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         theme::TEXT,
         widgets::plus_icon,
     )
-        .on_hover_text("Zoom in (Ctrl+wheel)")
+        .tip("Zoom in (Ctrl+wheel)")
         .clicked()
     {
         let next = axis.zoomed(1.4, centre);
@@ -299,14 +300,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         state.scroll_beats = next.scroll_beats;
     }
     if widgets::flat_button(ui, tool(85.0, 36.0), "zoom_fit", "Fit", false)
-        .on_hover_text("Show the entire timeline")
+        .tip("Show the entire timeline")
         .clicked()
     {
         state.px_per_beat = (timeline_width / (content as f32 + 8.0)).clamp(MIN_ZOOM, MAX_ZOOM);
         state.scroll_beats = 0.0;
     }
     if widgets::flat_button(ui, tool(124.0, 50.0), "follow", "Follow", state.follow)
-        .on_hover_text("Keep the playhead in view while playing (F)")
+        .tip("Keep the playhead in view while playing (F)")
         .clicked()
     {
         state.follow = !state.follow;
@@ -323,7 +324,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
     let ruler_response = ui
         .interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag())
-        .on_hover_text("click or Shift+drag to scrub playhead · drag to scroll · double-click to add a song marker");
+        .tip("click or Shift+drag to scrub playhead · drag to scroll · double-click to add a song marker");
     if (ruler_response.clicked() || (ruler_response.dragged() && shift))
         && let Some(pos) = ruler_response.interact_pointer_pos()
     {
@@ -470,7 +471,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             });
         }
         response
-            .on_hover_text("a song starts here: drag to move, right-click to rename or remove")
+            .tip("a song starts here: drag to move, right-click to rename or remove")
             .context_menu(|ui| {
                 ui.label("song name");
                 if let Some(name) = widgets::text_field(
@@ -935,7 +936,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             if layers.len() < MAX_LAYERS {
                 let add = Rect::from_min_size(Pos2::new(bx, below), Vec2::new(82.0, 26.0));
                 if widgets::flat_button(ui, add, "add_lane", "+ Layer", false)
-                    .on_hover_text("Add a new compositing layer on top of the stack")
+                    .tip("Add a new compositing layer on top of the stack")
                     .clicked()
                 {
                     out.push(Command::AddLayer);
@@ -944,7 +945,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             }
             let add_mk = Rect::from_min_size(Pos2::new(bx, below), Vec2::new(84.0, 26.0));
             if widgets::flat_button(ui, add_mk, "add_marker_btn", "+ Marker", false)
-                .on_hover_text("Add a Song Marker at the current playhead bar (or double-click the ruler)")
+                .tip("Add a Song Marker at the current playhead bar (or double-click the ruler)")
                 .clicked()
             {
                 let ppq = if snap {
@@ -961,7 +962,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 ui.painter().text(
                     Pos2::new(timeline_left + 12.0, below + 5.0),
                     Align2::LEFT_TOP,
-                    "Right-click or double-click any lane to add a visual block, or drag from the library.",
+                    "Right-click or double-click any lane to add a visual block, or drag from the browser.",
                     theme::body(),
                     theme::DIM,
                 );

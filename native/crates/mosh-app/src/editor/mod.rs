@@ -19,13 +19,16 @@
 //! The interface is Ableton's: two main views, **Arrangement** (the timeline that follows Live's
 //! playhead) and **Session** (the clip grid), toggled with `Tab`; a browser on the left to drag
 //! visualizers and presets from; a detail panel at the bottom for the selected clip
-//! (`Shift+Tab`); a top bar that says where the show is.
+//! (`Shift+Tab`), with the Info View in its corner; a control bar on top that says where the show
+//! is. While the show plays, the **show view** stands in for all of it: [`readiness`] decides what
+//! it says about Autopilot, the audio and the projector.
 //!
 //! Edits are not applied to the running show where they are made. The shell collects them, takes
 //! the whole project from the model and hands it to `AppCore`, which swaps it in on the next bar
 //! line (see `AppCore::queue_project`).
 
 pub mod model;
+pub mod readiness;
 pub mod theme;
 pub mod ui;
 pub mod window;

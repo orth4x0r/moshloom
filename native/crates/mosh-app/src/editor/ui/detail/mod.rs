@@ -1,13 +1,10 @@
-//! The inspector: context-tabbed across `Clip`, `Layer` and `Master`.
+//! The detail view along the bottom, as in Live: what is selected, and everything there is to
+//! change about it, in one row from left to right. Its tabs are `Clip`, `Layer` and `Master`.
 //!
-//! On a wide window it is a column under the stage ([`draw_side`]): the tabs, then one page at a
-//! time ([Look | Effects | Motion] for a clip) that scrolls down, so the picture being edited is
-//! right above the controls that change it and the grid keeps the window's full height. On a
-//! narrow window it is a panel along the bottom ([`draw`]) with its sections side by side.
-//!
-//! In the bottom panel //! the Clip tab has two faces, switched in the strip beside the tabs: **Look** (what the clip
+//! The Clip tab has two faces, switched in the strip beside the tabs: **Look** (what the clip
 //! draws: controls, device chain, how it comes in) and **Motion** (where it sits on the stage and
-//! how the beat moves it). A window wide enough for both shows both and has no switch.
+//! how the beat moves it). A window wide enough for both shows both and has no switch; a narrow
+//! one shows a page at a time.
 //!
 //! ```text
 //! [ Clip | Layer 1 | Master ] [ Look | Motion ]             level [1][2][3][4]  beat pulse ====
@@ -33,6 +30,7 @@ use mosh_core::{
     TransitionKind,
 };
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{
     Command, EditorModel, MediaKind, catalog, catalog_entry, param_labels,
 };
@@ -51,6 +49,8 @@ const LAST_COLUMN: f32 = 220.0;
 const MOTION_INLINE: f32 = 484.0;
 /// The parameters column never gets narrower than this; the panel scrolls sideways instead.
 const PARAMS_MIN: f32 = 320.0;
+/// From this width all four columns stand side by side.
+pub const FULL_WIDTH: f32 = CLIP_COLUMN + PARAMS_MIN + EFFECT_COLUMN + LAST_COLUMN + GAP * 3.0;
 /// A row of controls in this panel.
 pub(super) const ROW: f32 = 22.0;
 /// The gap between columns.
@@ -122,7 +122,7 @@ impl DetailPlan {
 /// effects, transition. Narrower (the control window beside the stage on a laptop is 557): the
 /// clip column and one page, with every column a little slimmer.
 pub fn detail_plan(width: f32) -> DetailPlan {
-    let all = CLIP_COLUMN + PARAMS_MIN + EFFECT_COLUMN + LAST_COLUMN + GAP * 3.0;
+    let all = FULL_WIDTH;
     if width >= all {
         let motion = if width >= all + GAP + MOTION_INLINE {
             MOTION_INLINE
@@ -200,100 +200,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
 
     match state.detail_tab {
         DetailTab::Clip => draw_clip_tab(ui, state, model, clip, out),
-        DetailTab::Layer => layer::draw(ui, state, model, false, out),
-        DetailTab::Master => master::draw(ui, state, model, false, true, out),
+        DetailTab::Layer => layer::draw(ui, state, model, out),
+        DetailTab::Master => master::draw(ui, state, model, out),
     }
 }
 
-/// Draw the inspector as a column of its own, under the stage: every section as wide as the
-/// column, one under the other. `full_master` adds the master controls to the Master tab, for when
-/// the stage part that normally shows them is closed.
-pub fn draw_side(
-    ui: &mut egui::Ui,
-    state: &mut EditorUi,
-    model: &EditorModel,
-    full_master: bool,
-    out: &mut Vec<Command>,
-) {
-    let layer_count = model.project().session.layers.len().max(1);
-    state.selected_layer = state.selected_layer.min(layer_count - 1);
-    let clip = model.selected_clip();
-    let width = ui.available_width();
-
-    let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
-    context_tabs(ui, tabs_rect, state);
-    ui.add_space(4.0);
-
-    if state.detail_tab == DetailTab::Clip
-        && let Some(clip) = clip
-    {
-        // The page, and beside it whether the controls show their ranges.
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, STRIP_H), Sense::hover());
-        let ranges_w = 68.0;
-        let pages_rect = row.with_max_x(row.right() - ranges_w - 6.0);
-        page_tabs(ui, pages_rect, state, "Look");
-        let ranges = row.with_min_x(row.right() - ranges_w);
-        if toggle_button(
-            ui,
-            ranges,
-            "detail_reactive_toggle",
-            "Ranges",
-            state.show_reactive_ranges,
-            theme::PURPLE_DIM,
-            theme::TEXT,
-            REACTIVE_TIP,
-        ) {
-            // From another page it goes to where the ranges are, and shows them.
-            let here = state.detail_page == DetailPage::Parameters;
-            state.show_reactive_ranges = !here || !state.show_reactive_ranges;
-            state.detail_page = DetailPage::Parameters;
-        }
-        ui.add_space(6.0);
-        let page = state.detail_page;
-        // One id per page: each keeps its own place when the hand comes back to it.
-        egui::ScrollArea::vertical()
-            .id_salt(("detail_side", page as u8))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(width);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let plan = DetailPlan {
-                    paged: true,
-                    clip: width,
-                    params: width,
-                    effects: width,
-                    last: width,
-                    motion: 0.0,
-                };
-                match page {
-                    DetailPage::Parameters => {
-                        clip_column(ui, state, clip, plan, out);
-                        ui.add_space(8.0);
-                        params_column(ui, state, model, clip, true, true, out);
-                    }
-                    DetailPage::Effects => {
-                        effects_column(ui, clip, width, true, out);
-                        ui.add_space(8.0);
-                        last_column(ui, model, clip, width, out);
-                    }
-                    DetailPage::Motion => motion::draw_side(ui, model, clip, width, out),
-                }
-                ui.add_space(8.0);
-            });
-        return;
-    }
-    match state.detail_tab {
-        DetailTab::Clip => no_clip(ui),
-        DetailTab::Layer => layer::draw(ui, state, model, true, out),
-        DetailTab::Master => master::draw(ui, state, model, true, full_master, out),
-    }
-}
-
-/// What the inspector says when there is nothing to inspect.
+/// What the detail view says when there is nothing to inspect.
 fn no_clip(ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     let galley = ui.painter().layout(
-        "No clip selected.\nClick a slot or a block to edit it here, or drag a visual from the library."
+        "No clip selected.\nClick a slot or a block to edit it here, or drag a visual from the browser."
             .to_string(),
         theme::body(),
         theme::DIM,
@@ -344,78 +260,40 @@ fn page_tabs(ui: &mut egui::Ui, rect: Rect, state: &mut EditorUi, first: &str) {
     }
 }
 
-/// How the sections of the Layer and Master tabs are placed: side by side in the bottom panel,
-/// one under the other in the side column.
+/// The sections of the Layer and Master tabs, side by side.
 #[derive(Clone, Copy)]
 pub(super) struct Sections {
-    side: bool,
-    width: f32,
     height: f32,
 }
 
 impl Sections {
-    /// Lay the sections `add` draws out for this inspector.
-    pub(super) fn show(
-        ui: &mut egui::Ui,
-        salt: &str,
-        side: bool,
-        add: impl FnOnce(&mut egui::Ui, Sections),
-    ) {
-        let (width, height) = (ui.available_width(), ui.available_height());
-        let sections = Sections { side, width, height };
-        if side {
-            egui::ScrollArea::vertical()
-                .id_salt((salt, "side"))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(width);
+    /// Lay out the sections `add` draws.
+    pub(super) fn show(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui, Sections)) {
+        let sections = Sections { height: ui.available_height() };
+        egui::ScrollArea::horizontal()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
                     add(ui, sections);
                 });
-        } else {
-            egui::ScrollArea::horizontal()
-                .id_salt(salt)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
-                        add(ui, sections);
-                    });
-                });
-        }
+            });
     }
 
-    /// One section, `width` wide where they stand side by side. `add` is told the width its
-    /// controls have.
+    /// One section, `width` wide. `add` is told the width its controls have.
     pub(super) fn section(
         self,
         ui: &mut egui::Ui,
         width: f32,
         add: impl FnOnce(&mut egui::Ui, f32),
     ) {
-        if self.side {
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                add(ui, self.width);
-            });
-            ui.add_space(12.0);
-        } else {
-            column(ui, width, self.height, |ui| add(ui, width - 8.0));
-        }
+        column(ui, width, self.height, |ui| add(ui, width - 8.0));
     }
 }
 
-/// A list that scrolls by itself in the bottom panel. In the side column the whole page scrolls,
-/// so there it is simply as long as it is.
-pub(super) fn own_scroll(
-    ui: &mut egui::Ui,
-    salt: &str,
-    side: bool,
-    add: impl FnOnce(&mut egui::Ui),
-) {
-    if side {
-        add(ui);
-        return;
-    }
+/// A list that scrolls by itself.
+pub(super) fn own_scroll(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::ScrollArea::vertical()
         .id_salt(salt)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -423,7 +301,7 @@ pub(super) fn own_scroll(
         .show(ui, add);
 }
 
-/// Compact 22px header strip above the bottom inspector's body.
+/// Compact 22px header strip above the detail panel's body.
 fn context_strip(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
@@ -718,12 +596,12 @@ fn draw_clip_tab(
                 }
                 if !plan.paged || page == DetailPage::Parameters {
                     column_area(ui, plan.params, height, |ui| {
-                        params_column(ui, state, model, clip, !strip_has_ranges, false, out);
+                        params_column(ui, state, model, clip, !strip_has_ranges, out);
                     });
                 }
                 if !plan.paged || page == DetailPage::Effects {
                     column_area(ui, plan.effects, height, |ui| {
-                        effects_column(ui, clip, plan.effects, false, out);
+                        effects_column(ui, clip, plan.effects, out);
                     });
                     column(ui, plan.last, height, |ui| {
                         last_column(ui, model, clip, plan.last, out);
@@ -784,7 +662,7 @@ pub(super) fn heading_action(
         Vec2::new(width, row.height() + 3.0),
     );
     widgets::ghost_button(ui, area, id, label, ink, false)
-        .on_hover_text(tip)
+        .tip(tip)
         .clicked()
 }
 
@@ -893,7 +771,7 @@ fn clip_column(
                                 Vec2::new(seed_w, ROW),
                                 egui::DragValue::new(&mut seed).speed(1.0).prefix("seed "),
                             )
-                            .on_hover_text("the seed fixes the look; a preset carries it")
+                            .tip("the seed fixes the look; a preset carries it")
                             .changed()
                         {
                             out.push(Command::SetSeed { clip: id, seed });
@@ -908,7 +786,7 @@ fn clip_column(
                             theme::TEXT,
                             widgets::dice_icon,
                         )
-                        .on_hover_text("Roll a new visual seed")
+                        .tip("Roll a new visual seed")
                         .clicked()
                         {
                             out.push(Command::SetSeed {
@@ -929,7 +807,7 @@ fn clip_column(
                         theme::small(),
                         theme::FAINT,
                     );
-                    pal_resp.on_hover_text(format!("Palette {}: {pal_name}", pal_idx + 1));
+                    pal_resp.tip(format!("Palette {}: {pal_name}", pal_idx + 1));
                 }
             },
         );
@@ -952,7 +830,7 @@ fn clip_column(
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("Palette {}: {name}", i + 1));
+                .tip(format!("Palette {}: {name}", i + 1));
             // One chip per palette: its three colours side by side, rounded only at the ends.
             let sw = hit.shrink2(Vec2::new(0.0, 2.0));
             let third = sw.width() / 3.0;
@@ -1082,7 +960,7 @@ fn clip_column(
         );
         if ui
             .add_sized(Vec2::new(save_w, ROW), egui::Button::new("Save"))
-            .on_hover_text("keep this look (visualizer, parameters, seed) in the browser")
+            .tip("keep this look (visualizer, parameters, seed) in the browser")
             .clicked()
         {
             out.push(Command::SavePreset {
@@ -1128,7 +1006,7 @@ fn media_source(
                 if ui
                     .add_sized(Vec2::new(browse_w, 20.0), egui::Button::new("Browse"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(
+                    .tip(
                         "Pick a video or image file (.mp4 / .mov / .mkv / .webm / .png / .jpg / .webp)",
                     )
                     .clicked()
@@ -1160,7 +1038,7 @@ fn media_source(
                     }
                 })
                 .response
-                .on_hover_text("which camera this clip shows");
+                .tip("which camera this clip shows");
         }
         MediaKind::Text => {
             if let Some(words) = widgets::text_field(
@@ -1253,7 +1131,6 @@ fn params_column(
     model: &EditorModel,
     clip: &Clip,
     inline_level_controls: bool,
-    side: bool,
     out: &mut Vec<Command>,
 ) {
     let id = clip.id;
@@ -1425,7 +1302,7 @@ fn params_column(
                     amount: 0.0,
                 });
             }
-            mod_resp.clone().on_hover_text(if mod_on {
+            mod_resp.clone().tip(if mod_on {
                 format!(
                     "Audio mod: {} ({:+.0}%)\nClick to edit source/depth, right-click to clear",
                     pm.source.name(),
@@ -1493,7 +1370,7 @@ fn params_column(
                         .range(0.0..=1.0)
                         .fixed_decimals(2),
                 )
-                .on_hover_text("lowest value at this intensity level");
+                .tip("lowest value at this intensity level");
             let b = ui
                 .add_sized(
                     Vec2::new(cell_w, row_h),
@@ -1502,7 +1379,7 @@ fn params_column(
                         .range(0.0..=1.0)
                         .fixed_decimals(2),
                 )
-                .on_hover_text("highest value at this intensity level");
+                .tip("highest value at this intensity level");
             if a.changed() || b.changed() {
                 out.push(Command::SetRange {
                     clip: id,
@@ -1533,7 +1410,7 @@ fn params_column(
             });
         });
     } else {
-        own_scroll(ui, "params_scroll", side, |ui| {
+        own_scroll(ui, "params_scroll", |ui| {
             for index in 0..param_count {
                 row(ui, index);
             }
@@ -1588,7 +1465,7 @@ fn param_track(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!(
+        .tip(format!(
             "{label}: {readout}  (pos {:.0}% inside {:.2}..{:.2})\nDrag left/right · Shift+drag for fine control · Double-click to reset ({:.0}%)",
             value * 100.0,
             lo_c,
@@ -1657,7 +1534,6 @@ fn effects_column(
     ui: &mut egui::Ui,
     clip: &Clip,
     width: f32,
-    side: bool,
     out: &mut Vec<Command>,
 ) {
     let id = clip.id;
@@ -1684,7 +1560,7 @@ fn effects_column(
     ui.add_space(2.0);
 
     // Framed Ableton device cards for active effects.
-    own_scroll(ui, "effects_scroll", side, |ui| {
+    own_scroll(ui, "effects_scroll", |ui| {
             if clip.effects.is_empty() {
                 let empty =
                     Rect::from_min_size(ui.cursor().min, Vec2::new(width, 42.0));
@@ -1734,7 +1610,7 @@ fn effects_column(
                     if index > 0 {
                         let up = ui
                             .interact(up_rect, ui.scope_id().with(("fx_up", id, index)), Sense::click())
-                            .on_hover_text("Move effect earlier in chain");
+                            .tip("Move effect earlier in chain");
                         widgets::up_icon(
                             ui.painter(),
                             up_rect,
@@ -1755,7 +1631,7 @@ fn effects_column(
                                 ui.scope_id().with(("fx_dn", id, index)),
                                 Sense::click(),
                             )
-                            .on_hover_text("Move effect later in chain");
+                            .tip("Move effect later in chain");
                         widgets::down_icon(
                             ui.painter(),
                             down_rect,
@@ -1785,7 +1661,7 @@ fn effects_column(
 
                 let rm = ui
                     .interact(rm_rect, ui.scope_id().with(("fx_rm", id, index)), Sense::click())
-                    .on_hover_text("Remove effect from chain");
+                    .tip("Remove effect from chain");
                 widgets::close_icon(
                     ui.painter(),
                     rm_rect,
@@ -1820,7 +1696,12 @@ fn effects_column(
                     amount,
                     0.5,
                     accent,
-                    "Wet/dry effect strength",
+                    if slot.kind == mosh_core::EffectKind::Mosh {
+                        "Datamosh strength. Autopilot keeps it at 35% or less between drops and \
+                         turns it up by itself on a drop; Manual and the Arrangement use it as set"
+                    } else {
+                        "Wet/dry effect strength"
+                    },
                 ) {
                     amount = v;
                     changed = true;
@@ -1859,7 +1740,7 @@ fn fx_chip(ui: &mut egui::Ui, rect: Rect, kind: EffectKind, on: bool) -> egui::R
     let response = ui
         .interact(rect, ui.scope_id().with(("fx_chip", kind as u32)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!(
+        .tip(format!(
             "{}: {}",
             widgets::fx_name(kind),
             widgets::fx_description(kind)
@@ -1910,7 +1791,7 @@ fn last_column(
             theme::FAINT,
         );
         ui.interact(title, ui.scope_id().with("clip_tr_default_badge"), Sense::hover())
-            .on_hover_text(
+            .tip(
                 "Inheriting show default transition (set on the Master tab).\nClick any type or drag beats below to override for this clip.",
             );
     } else if session.use_default_transition
@@ -1998,7 +1879,7 @@ fn last_column(
                 for (action, name, about) in FOLLOWS {
                     if ui
                         .selectable_label(clip.follow == action, name)
-                        .on_hover_text(about)
+                        .tip(about)
                         .clicked()
                     {
                         out.push(Command::SetFollow {
@@ -2031,7 +1912,7 @@ fn last_column(
     let mut react = clip.react_to_events;
     if ui
         .checkbox(&mut react, "also on drop / level up")
-        .on_hover_text("fire the follow action on the next downbeat after a drop or a level up")
+        .tip("fire the follow action on the next downbeat after a drop or a level up")
         .changed()
     {
         out.push(Command::SetReactToEvents { clip: id, on: react });
@@ -2053,7 +1934,7 @@ pub(super) fn value_bar(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!(
+        .tip(format!(
             "{tip}\nDrag left/right · Double-click to reset ({:.0}%)",
             default_value * 100.0
         ));
@@ -2087,7 +1968,7 @@ pub(super) fn toggle_button(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip);
+        .tip(tip);
     let fill = if active {
         active_bg
     } else {

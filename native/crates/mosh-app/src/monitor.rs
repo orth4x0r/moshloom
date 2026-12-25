@@ -290,6 +290,8 @@ pub struct StageTarget {
     name: String,
     device_path: Option<String>,
     primary: bool,
+    /// Any display but the primary one will do: nobody has seen the projector yet.
+    any: bool,
     /// Where the display was when the stage was last put on it; `None` until it has been.
     pub shown_at: Option<Area>,
 }
@@ -303,6 +305,7 @@ impl StageTarget {
             name: info.name.clone(),
             device_path: info.device_path.clone(),
             primary: info.primary,
+            any: false,
             shown_at: None,
         })
     }
@@ -314,14 +317,32 @@ impl StageTarget {
             name: display.name.clone(),
             device_path: display.device_path.clone(),
             primary: false,
+            any: false,
             shown_at: None,
         }
+    }
+
+    /// The projector that will be plugged in: whichever display that is not the primary one comes
+    /// first.
+    pub fn any_external() -> StageTarget {
+        StageTarget {
+            name: String::new(),
+            device_path: None,
+            primary: false,
+            any: true,
+            shown_at: None,
+        }
+    }
+
+    /// Whether this still stands for no display in particular.
+    pub fn is_any(&self) -> bool {
+        self.any
     }
 
     /// What to remember of this display for the next run; nothing for the primary one, where the
     /// controls are.
     pub fn to_remember(&self) -> Option<crate::settings::RememberedDisplay> {
-        (!self.primary).then(|| crate::settings::RememberedDisplay {
+        (!self.primary && !self.any).then(|| crate::settings::RememberedDisplay {
             name: self.name.clone(),
             device_path: self.device_path.clone(),
         })
@@ -330,6 +351,9 @@ impl StageTarget {
     /// Whether `monitor` is this display. The device path decides; the output's name only stands
     /// in when the OS did not give a path for one of the two.
     fn is(&self, monitor: &MonitorInfo) -> bool {
+        if self.any {
+            return !monitor.primary;
+        }
         match (&self.device_path, &monitor.device_path) {
             (Some(ours), Some(theirs)) => ours == theirs,
             _ => self.name == monitor.name,
@@ -371,6 +395,21 @@ pub fn follow_target(
         },
         _ => OutputMode::Waiting { monitor_index },
     }
+}
+
+/// The projector among `monitors`: the display that had the stage last time if it is here, else
+/// the first one that is not the primary. `None` with only the computer's own screen.
+pub fn projector(
+    monitors: &[MonitorInfo],
+    remembered: Option<&crate::settings::RememberedDisplay>,
+) -> Option<u32> {
+    let last = remembered.map(StageTarget::remembered);
+    let mut external = monitors.iter().filter(|monitor| !monitor.primary);
+    external
+        .clone()
+        .find(|monitor| last.as_ref().is_some_and(|last| last.is(monitor)))
+        .or_else(|| external.next())
+        .map(|monitor| monitor.index)
 }
 
 /// Whether a fullscreen stage has to be put on its display again: the OS moved the window to
@@ -1509,5 +1548,44 @@ mod tests {
         mix.solo[3] = true;
         mix.clamp_layers(1);
         assert!(!mix.has_solo());
+    }
+
+    /// "Start show" before the projector is plugged in: the stage waits for any display that is
+    /// not the computer's own, and is never put over the controls.
+    #[test]
+    fn a_show_started_without_a_projector_takes_the_first_one_plugged_in() {
+        let panel = MonitorInfo::new(0, r"\\.\DISPLAY1", true, 1920, 1080);
+        let hdmi = MonitorInfo::new(1, r"\\.\DISPLAY2", false, 1920, 1080);
+        let target = StageTarget::any_external();
+        let waiting = OutputMode::Waiting { monitor_index: 1 };
+        let alone = [panel.clone()];
+        assert!(matches!(
+            follow_target(waiting, Some(&target), &alone),
+            OutputMode::Waiting { .. }
+        ));
+        assert_eq!(
+            follow_target(waiting, Some(&target), &[panel, hdmi]),
+            OutputMode::Fullscreen { monitor_index: 1 }
+        );
+        assert_eq!(target.to_remember(), None, "no display in particular to remember");
+    }
+
+    #[test]
+    fn the_projector_is_the_remembered_display_or_the_first_external_one() {
+        let monitors = [
+            MonitorInfo::new(0, r"\\.\DISPLAY1", true, 1920, 1080),
+            MonitorInfo::new(1, r"\\.\DISPLAY2", false, 1920, 1080),
+            MonitorInfo::new(2, r"\\.\DISPLAY3", false, 1280, 720),
+        ];
+        let remembered = |name: &str| crate::settings::RememberedDisplay {
+            name: name.to_owned(),
+            device_path: None,
+        };
+        assert_eq!(projector(&monitors, None), Some(1));
+        assert_eq!(projector(&monitors, Some(&remembered(r"\\.\DISPLAY3"))), Some(2));
+        // Gone, or become the computer's own screen: any other external one will do.
+        assert_eq!(projector(&monitors, Some(&remembered(r"\\.\DISPLAY9"))), Some(1));
+        assert_eq!(projector(&monitors, Some(&remembered(r"\\.\DISPLAY1"))), Some(1));
+        assert_eq!(projector(&monitors[..1], None), None);
     }
 }

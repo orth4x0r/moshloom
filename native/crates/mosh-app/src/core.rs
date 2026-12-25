@@ -1047,6 +1047,8 @@ pub struct Frame {
     pub grid: GridState,
     /// Follow actions and intensity-driven launches are frozen.
     pub locked: bool,
+    /// Autopilot shows a calm scene because nothing is playing.
+    pub resting: bool,
     /// An APC mini is attached.
     pub pads: bool,
     /// Whether manual / tap-tempo BPM override is currently active.
@@ -1619,6 +1621,7 @@ impl AppCore {
             song: self.song,
             grid: self.grid,
             locked: self.show.locked(),
+            resting: self.show.resting(),
             pads: self.controls.has_pads(),
             manual_bpm: self.clock.bpm().is_some(),
             midi_sync,
@@ -2231,6 +2234,8 @@ pub struct Status {
     pub stopping: u8,
     /// Automation is frozen (`ControlEvent::Lock`).
     pub locked: bool,
+    /// Autopilot shows a calm scene because nothing is playing.
+    pub resting: bool,
     /// An APC mini is attached.
     pub pads: bool,
     /// Manual / tap-tempo BPM override is currently active.
@@ -2282,6 +2287,7 @@ impl Status {
             queued: frame.grid.queued,
             stopping: frame.grid.stopping,
             locked: frame.locked,
+            resting: frame.resting,
             pads: frame.pads,
             manual_bpm: frame.manual_bpm,
             midi_sync: frame.midi_sync,

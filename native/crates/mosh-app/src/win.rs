@@ -46,13 +46,14 @@ struct RawRect {
     bottom: i32,
 }
 
-/// `MONITORINFO` (winuser.h).
+/// `MONITORINFOEXW` (winuser.h).
 #[repr(C)]
 struct RawMonitorInfo {
     size: u32,
     monitor: RawRect,
     work: RawRect,
     flags: u32,
+    device: [u16; 32],
 }
 
 /// `DISPLAY_DEVICEW` (wingdi.h).
@@ -476,28 +477,57 @@ fn open_files_dialog(
     }
 }
 
-/// A monitor's work area (the desktop without the taskbar) as `(x, y, width, height)` relative
-/// to the monitor's own top-left corner, or `None` when the system will not say.
+/// What the system says about one display, all of it from the same moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display {
+    /// The output's name (`\\.\DISPLAY2`).
+    pub name: String,
+    /// The computer's own screen, the one with the desktop's origin.
+    pub primary: bool,
+    /// Its place on the desktop.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// The desktop without the taskbar as `(x, y, width, height)`, relative to the display's own
+    /// top-left corner. A window placed against the whole display ends up under the taskbar.
+    pub work: (i32, i32, u32, u32),
+}
+
+/// Look a display up by its handle, or `None` when it is gone.
 ///
-/// winit reports a monitor's size and position but not its work area, and a window placed
-/// against the whole monitor ends up under the taskbar.
-pub fn work_area(hmonitor: isize) -> Option<(i32, i32, u32, u32)> {
+/// One call answers for everything. winit asks the system again for each property and panics when
+/// the display was unplugged in between, which closed the app in the middle of a show.
+pub fn display(hmonitor: isize) -> Option<Display> {
+    const MONITORINFOF_PRIMARY: u32 = 1;
     let mut info = RawMonitorInfo {
         size: std::mem::size_of::<RawMonitorInfo>() as u32,
         monitor: RawRect::default(),
         work: RawRect::default(),
         flags: 0,
+        device: [0; 32],
     };
-    // `info` is a properly sized, writable MONITORINFO; a stale handle makes the call fail,
+    // `info` is a properly sized, writable MONITORINFOEXW; a stale handle makes the call fail,
     // which is the `None` below.
     let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info) };
     if ok == 0 {
         return None;
     }
-    work_in_monitor(
-        (info.monitor.left, info.monitor.top, info.monitor.right, info.monitor.bottom),
+    let screen = (info.monitor.left, info.monitor.top, info.monitor.right, info.monitor.bottom);
+    let work = work_in_monitor(
+        screen,
         (info.work.left, info.work.top, info.work.right, info.work.bottom),
-    )
+    )?;
+    let end = info.device.iter().position(|&c| c == 0).unwrap_or(info.device.len());
+    Some(Display {
+        name: String::from_utf16_lossy(&info.device[..end]),
+        primary: info.flags & MONITORINFOF_PRIMARY != 0,
+        x: screen.0,
+        y: screen.1,
+        width: u32::try_from(screen.2 - screen.0).ok()?,
+        height: u32::try_from(screen.3 - screen.1).ok()?,
+        work,
+    })
 }
 
 /// The device interface path of the monitor on an output (`\\.\DISPLAY2`), or `None` when the
@@ -594,7 +624,7 @@ mod tests {
         );
         assert_eq!(work_in_monitor((0, 0, 1920, 1080), (0, 0, 0, 0)), None);
         // A handle that is not a monitor is refused by the system, not trusted.
-        assert_eq!(work_area(0), None);
+        assert_eq!(display(0), None);
     }
 
     #[test]

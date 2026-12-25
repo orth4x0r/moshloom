@@ -18,6 +18,7 @@
 use egui::{Align2, Pos2, Rect, Sense, StrokeKind, Vec2};
 use mosh_core::EffectKind;
 
+use crate::editor::ui::widgets::Tip;
 use crate::core::SourceKind;
 use crate::editor::model::{ClipSource, Command, EditorModel, catalog, new_clip};
 use crate::editor::theme;
@@ -96,7 +97,7 @@ pub fn draw_rail(
         let response = ui
             .interact(area, ui.scope_id().with(("rail", label)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tip);
+            .tip(tip);
         let painter = ui.painter();
         let fill = if on {
             theme::SELECTED
@@ -185,7 +186,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     false,
                     widgets::close_icon,
                 )
-                .on_hover_text("Clear search filter")
+                .tip("Clear search filter")
                 .clicked()
                 {
                     active_filter.clear();
@@ -357,7 +358,7 @@ fn draw_visuals(
                             add_visualizer_clip(state, model, vis_id, out);
                         }
                     }
-                    response.on_hover_text(
+                    response.tip(
                         "Custom WGSL shader (hot-reloads automatically on save)\nClick + to add clip · Double-click to apply to selected · Drag to slot or lane",
                     );
                 }
@@ -421,8 +422,8 @@ fn draw_visuals(
                 add_visualizer_clip(state, model, entry.id.to_string(), out);
             }
         }
-        response.on_hover_text(
-            "Click + to add clip to Live Deck · Double-click to swap selected clip's visual\nDrag to any slot or timeline lane to place manually",
+        response.tip(
+            "Click + to add clip to the Session · Double-click to swap selected clip's visual\nDrag to any slot or Arrangement lane to place manually",
         );
     }
 
@@ -510,7 +511,7 @@ fn draw_fx(
             widgets::plus_icon(painter, mark, ink);
         }
         if response
-            .on_hover_text(if active {
+            .tip(if active {
                 "click to remove this FX from the selected clip"
             } else {
                 "click to add this FX to the selected clip"
@@ -559,7 +560,7 @@ fn draw_songs(
         "+ Add songs",
         false,
     )
-    .on_hover_text(
+    .tip(
         "Pick songs (.mp3, .wav, .flac, .ogg, .m4a), or drop them anywhere.\nSibling Ableton .asd files auto-lock exact warp markers & BPM.",
     )
     .clicked()
@@ -573,7 +574,7 @@ fn draw_songs(
         "+ .asd warp",
         false,
     )
-    .on_hover_text(
+    .tip(
         "Load an Ableton .asd warp-grid file:\n- Auto-loads its companion audio file when present\n- Attaches live onto the playing song without interrupting playback",
     )
     .clicked()
@@ -631,7 +632,7 @@ fn draw_songs(
         );
 
         let eject_resp = widgets::ghost_button(ui, eject_rect, "song_eject", "Eject", theme::FAINT, true)
-            .on_hover_text("Eject song and return audio input to Tap bridge / System Loopback");
+            .tip("Eject song and return audio input to Tap bridge / System Loopback");
         if eject_resp.clicked() {
             state.actions.push(UiAction::SongEject);
         }
@@ -689,7 +690,7 @@ fn draw_songs(
                 theme::small(),
                 theme::ACCENT,
             );
-            warp_resp.on_hover_text(format!(
+            warp_resp.tip(format!(
                 "Ableton .asd warp grid locked: {asd_bpm:.1} BPM ({markers} warp markers).\nVisuals follow Ableton's exact beat grid & tempo changes.\nClick to load a different .asd file."
             ))
         } else {
@@ -727,7 +728,7 @@ fn draw_songs(
                 theme::small(),
                 if warp_resp.hovered() { theme::ACCENT } else { theme::DIM },
             );
-            warp_resp.on_hover_text(
+            warp_resp.tip(
                 "Attach an Ableton .asd warp file to lock exact beat & tempo changes.\nTip: placing Song.wav.asd beside Song.wav loads it automatically.",
             )
         };
@@ -747,7 +748,7 @@ fn draw_songs(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Click or drag waveform to seek");
+            .tip("Click or drag waveform to seek");
         ui.painter().rect_filled(scrub_hit, 3.0, theme::SLOT);
         let active_col = if playing { theme::ACCENT } else { theme::AMBER };
         if !state.song.peaks.is_empty() {
@@ -825,7 +826,7 @@ fn draw_songs(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-            .on_hover_text("Speaker output volume (drag; double-click for 100%). Visual analysis stays full-scale.");
+            .tip("Speaker output volume (drag; double-click for 100%). Visual analysis stays full-scale.");
         let vol = state.song.volume.clamp(0.0, 1.0);
         widgets::fader_body(
             ui.painter(),
@@ -868,7 +869,7 @@ fn draw_songs(
             if playing { "Pause" } else { "Play" },
             true,
         )
-        .on_hover_text("Play or pause current song")
+        .tip("Play or pause current song")
         .clicked()
         {
             state.actions.push(UiAction::SongTogglePlay);
@@ -880,7 +881,7 @@ fn draw_songs(
             "Next"
         };
         if widgets::ghost_button(ui, next_rect, "song_next", next_label, theme::DIM, false)
-            .on_hover_text(if state.song.queue.is_empty() {
+            .tip(if state.song.queue.is_empty() {
                 "Restart current song from 0:00"
             } else {
                 "Skip to the next song in the Up-Next queue"
@@ -947,7 +948,7 @@ fn draw_songs(
         let clr_resp = ui
             .interact(clr_rect, ui.scope_id().with("song_clear_q"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Clear all queued songs");
+            .tip("Clear all queued songs");
         ui.painter().text(
             clr_rect.center(),
             Align2::CENTER_CENTER,
@@ -981,11 +982,11 @@ fn draw_songs(
             let play_resp = ui
                 .interact(play_rect, ui.scope_id().with(("song_q_play", idx)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Click to play this song right now");
+                .tip("Click to play this song right now");
             let rm_resp = ui
                 .interact(rm_rect, ui.scope_id().with(("song_q_rm", idx)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Remove from Up-Next queue");
+                .tip("Remove from Up-Next queue");
 
             ui.painter().rect_filled(
                 r,
@@ -1071,7 +1072,7 @@ fn draw_presets(
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let save_clicked = ui
                 .add_sized(Vec2::new(save_w, 22.0), egui::Button::new("Save"))
-                .on_hover_text("Save the selected clip's look as a preset (Enter)")
+                .tip("Save the selected clip's look as a preset (Enter)")
                 .clicked();
             if enter || save_clicked {
                 out.push(Command::SavePreset {
@@ -1085,7 +1086,7 @@ fn draw_presets(
 
     let presets = &model.project().presets;
     if presets.is_empty() {
-        hint(ui, "Save a clip's look as a preset above or in the bottom inspector.");
+        hint(ui, "Save a clip's look as a preset above or in the detail view.");
     }
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(filter);
     let mut matched = 0usize;
@@ -1178,7 +1179,7 @@ fn group_heading(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> boo
         theme::FAINT,
     );
     response
-        .on_hover_text(if open {
+        .tip(if open {
             "click to fold this group away"
         } else {
             "click to show this group"
@@ -1238,7 +1239,7 @@ impl Tiles {
         let add = ui
             .interact(add_rect, ui.scope_id().with(("vis_add", visualizer)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Add a clip of it in the next empty slot of the Deck");
+            .tip("Add a clip of it in the next empty slot of the Session");
         if !ui.is_rect_visible(rect) {
             return (response, add.clicked());
         }
@@ -1367,7 +1368,7 @@ fn show_action_btn(
     let resp = ui
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip);
+        .tip(tip);
     ui.painter().rect_filled(
         rect,
         theme::RADIUS,
@@ -1490,7 +1491,7 @@ fn show_file(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: 
                 theme::body(),
                 theme::TEXT,
             );
-            if response.on_hover_text(path.as_str()).clicked() {
+            if response.tip(path.as_str()).clicked() {
                 open = Some(path.clone());
             }
         }
