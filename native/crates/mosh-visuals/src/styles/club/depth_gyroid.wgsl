@@ -48,7 +48,7 @@
   // Lit from the camera and from above; the walls that turn away take the second colour.
   var col = skin * (0.015 + 0.30 * facing * facing * facing) / (1.0 + 0.05 * z * z) * 1.6
     + under * rim * rim * (0.75 + 0.70 * U.mid);
-  col = col + vec3f(1.0, 0.98, 0.95) * 0.45 * smoothstep(0.86, 1.0, dot(n, normalize(vec3f(0.3, 0.7, -0.6))));
+  col = col + mix(under, vec3f(1.0), 0.4) * 0.22 * smoothstep(0.86, 1.0, dot(n, normalize(vec3f(0.3, 0.7, -0.6))));
   // A cut face stays dark, with a bright lip where it meets the surface.
   col = mix(col, skin * 0.05 + under * 0.85 * glow(g, 5.0), cut);
   // Veins: contour lines of the surface's own second field.

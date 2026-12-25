@@ -27,7 +27,7 @@
   let body = smoothstep(mix(0.05, 0.42, P(4)), 1.0, wave);
   let thread = ridge * ridge * ridge * ridge;
 
-  let spread = 0.10 + 0.45 * P(5);
+  let spread = 0.10 + 0.28 * P(5);
   let shift = length(bend) * 0.16;
   var col = tone(0.05 + spread * wave + shift) * body * body * (0.50 + 0.45 * U.bass);
   col = col + tone(0.35 + spread * ridge) * thread * (0.22 + 0.50 * U.mid + 0.20 * U.pulse) * (0.3 + 0.7 * body);

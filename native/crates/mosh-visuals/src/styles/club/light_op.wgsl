@@ -16,18 +16,18 @@ fn lens(q: vec2f, c: vec2f, r: f32) -> f32 {
   let q = up(pos);
   let a = spin(U.T * 0.43);
   let b = spin(U.T * 0.31 + 2.1);
-  let swell = 0.80 + 0.35 * U.bass + 0.22 * U.pulse;
+  let swell = 0.80 + 0.35 * U.bass + 0.12 * U.pulse;
   let l1 = lens(q, vec2f(0.95 * a.x, 0.45 * b.y), 0.85 * swell);
   let l2 = lens(q, vec2f(-0.85 * b.x, 0.50 * a.y), 0.70 * swell);
   let l3 = lens(q, vec2f(0.55 * b.y, -0.55 * a.x), 0.55 * swell);
   let height = l1 + l2 - 0.9 * l3;
 
-  let count = mix(4.5, 13.0, P(1));
+  let count = mix(5.0, 10.5, P(1));
   let lean = turn(q, spin(0.35 * b.x));
   let line = lean.y + 0.10 * sin(q.x * 2.2 + U.T * 0.5);
   let rings = length(q - vec2f(0.25 * a.x, 0.15 * b.x));
   let bulge = (0.15 + 0.60 * P(4)) * height;
-  let phase = (mix(line, rings, smoothstep(0.05, 0.95, P(3))) + bulge) * count - U.T * 0.55;
+  let phase = (mix(line, rings, smoothstep(0.05, 0.95, P(3))) + bulge) * count - U.T * 0.35;
   let edge = clamp(fwidth(phase) * 1.1, 0.004, 0.5);
   let tri = abs(fract(phase) - 0.5) * 2.0;
   let cut = mix(0.34, 0.66, P(5));

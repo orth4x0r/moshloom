@@ -1,5 +1,12 @@
 # ilanaVisual: release notes
 
+## Unreleased
+
+- **Eight new scenes** in two groups of the picture library. Depth, in 3D: Gates, Monoliths, Liquid
+  Metal, Gyroid. Light: Lasers, Rush, Ink, Op.
+- **Scenes no longer jump on every beat late in a set.** Speed was multiplied by the time since the
+  app was opened, so each kick threw the picture further the longer the app had been running.
+
 ## 1.0.0-rc.1 (2026-12-23)
 
 The candidate for 1.0: feature complete for a live show. What it still has to pass before it is

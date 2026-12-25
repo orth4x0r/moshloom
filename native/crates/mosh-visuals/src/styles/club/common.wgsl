@@ -1,9 +1,11 @@
 // Shared by the Depth and Light scenes, after `paint.wgsl`.
 
 // A colour of the clip's palette at full strength: the palette's keys run from near black to near
-// white, and these scenes need its hue as light. `v` in turns, offset by the clip's hue. One fetch.
+// white, and these scenes need its hue as light. `v` in turns, offset by the clip's hue at
+// less than half: the beat rides on Hue too, and a full turn swapped every colour on each kick. One
+// fetch.
 fn tone(v: f32) -> vec3f {
-  let c = lut(v + P(2)) + 0.03;
+  let c = lut(v + 0.4 * P(2)) + 0.03;
   return c / max(c.x, max(c.y, c.z));
 }
 
