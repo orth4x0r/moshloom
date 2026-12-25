@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Effects on the master
+
+- **The Master tab has a device chain**, as Live's Master track does: effects on the whole picture,
+  over every layer. Click one or drag it from the browser. They run from left to right, and the
+  order is what is seen: mirroring a datamosh is not datamoshing a mirror.
+- **Each device has its Mix, and what in the music moves it**: the beat, a band of the sound,
+  loudness, brightness or the attacks, up or down, by as much as wanted. A line on the Mix shows
+  where the music has it.
+- **They play as set.** Autopilot turns a clip's datamosh down between drops; it leaves the
+  master's alone. The Mix can be learned by a MIDI knob. "Datamosh effects: off" turns off the
+  master's too.
+- A Negative or a Strobe that follows the music starts to rise at most every 400 ms, the limit
+  every flash in the app has.
+- Shows saved before this open without devices and look the same.
+- Fixed: on the Master tab, the crossfader, Blackout and Freeze only appeared while Master Opacity
+  was being dragged.
+
 ### Effects land where they are dropped
 
 - **Drag an effect onto a layer's header** and every clip of that layer gets it. On an empty layer

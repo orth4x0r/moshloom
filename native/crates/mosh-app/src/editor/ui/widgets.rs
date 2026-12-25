@@ -704,6 +704,26 @@ fn chevron(painter: &egui::Painter, rect: Rect, color: Color32, down: f32) {
     ));
 }
 
+/// An open arrowhead pointing left, centred in `rect`.
+pub fn left_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    side_chevron(painter, rect, color, -1.0);
+}
+
+/// An open arrowhead pointing right, centred in `rect`.
+pub fn right_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    side_chevron(painter, rect, color, 1.0);
+}
+
+fn side_chevron(painter: &egui::Painter, rect: Rect, color: Color32, right: f32) {
+    let c = icon_center(painter, rect);
+    let r = icon_reach(rect);
+    let tip = r * 0.5 * right;
+    painter.add(Shape::line(
+        vec![c + Vec2::new(-tip, -r), c + Vec2::new(tip, 0.0), c + Vec2::new(-tip, r)],
+        Stroke::new(1.4, color),
+    ));
+}
+
 /// A minus centred in `rect`.
 pub fn minus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = icon_center(painter, rect);

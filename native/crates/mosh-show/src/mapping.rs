@@ -3,7 +3,10 @@
 //! The design's rule is `p[i] = lerp(range.lo, range.hi, base + pulse_depth[level] * beat_pulse)`:
 //! the level picks the range, and the beat moves the value inside it.
 
-use mosh_core::{AnalysisFrame, AudioModSource, Clip, ClipTransform, TransformMotionMode};
+use mosh_core::{
+    AnalysisFrame, AudioModSource, Clip, ClipTransform, EffectSlot, MasterEffect,
+    TransformMotionMode,
+};
 
 /// The web app's beat pulse (`fPulse` in `engine.c`): `exp(-4 * beat_phase)`, 1 on the beat and
 /// down to `exp(-4) = 0.018` just before the next one.
@@ -81,6 +84,27 @@ pub fn resolve_params_modulated(
         *slot = range.lo + (range.hi - range.lo) * position;
     }
     out
+}
+
+/// What the master chain plays this frame, in its order: each device that is on, with what the
+/// music adds to its amount. Devices that end up at 0 stay in, so the chain can tell a pause
+/// between two hits from a device that was taken out.
+pub fn resolve_master_effects(chain: &[MasterEffect], frame: &AnalysisFrame) -> Vec<EffectSlot> {
+    let pulse = beat_pulse(frame.beat_phase);
+    chain
+        .iter()
+        .filter(|device| device.on)
+        .map(|device| {
+            let device = device.sanitized();
+            let signal = sample_mod_source(device.react.source, frame, pulse);
+            let signal = if signal.is_finite() { signal } else { 0.0 };
+            EffectSlot {
+                kind: device.kind,
+                amount: (device.amount + device.react.amount * signal).clamp(0.0, 1.0),
+                param: device.param,
+            }
+        })
+        .collect()
 }
 
 /// Deterministic SplitMix64 hash in `[-1.0, 1.0]` keyed by `(seed, beat, channel)`.

@@ -19,8 +19,8 @@ use std::sync::OnceLock;
 
 use mosh_core::{
     ArrClip, AudioModSource, BlendMode, Clip, ClipId, ClipParams, ControlEvent, EffectKind,
-    EffectSlot, FollowAction, LaunchQuantize, Layer, LayerKind, MidiBinding, ParamMod, ParamRange,
-    Preset, Project, SceneRow, ShowMode, SigChange, SongMarker, Transition, TransitionKind,
+    EffectSlot, FollowAction, LaunchQuantize, Layer, LayerKind, MasterEffect, MidiBinding, ParamMod,
+    ParamRange, Preset, Project, SceneRow, ShowMode, SigChange, SongMarker, Transition, TransitionKind,
 };
 use mosh_visuals::catalog::VisualizerEntry;
 
@@ -264,6 +264,23 @@ pub enum Command {
         amount: f32,
         param: f32,
     },
+    /// Put an effect in the master chain: at `at`, or last.
+    AddMasterEffect {
+        kind: EffectKind,
+        at: Option<usize>,
+    },
+    RemoveMasterEffect(usize),
+    /// Reorder the master chain. The order is the order the effects are applied in.
+    MoveMasterEffect {
+        from: usize,
+        to: usize,
+    },
+    /// Everything about one master device: on, mix, its parameter, how it reacts. The kind of
+    /// `effect` must be the one that is there.
+    SetMasterEffect {
+        index: usize,
+        effect: MasterEffect,
+    },
     /// Store or update a learned MIDI controller binding in the project.
     SetMidiBinding(MidiBinding),
     /// Remove a learned MIDI binding by its `(status, data1)` address.
@@ -496,6 +513,8 @@ pub enum EditorError {
     BadEffect(usize),
     /// The clip already has this effect; the renderer merges duplicates by kind, so one slot each.
     DuplicateEffect(EffectKind),
+    /// The master chain already has this effect.
+    DuplicateMasterEffect(EffectKind),
     /// A session cell that does not exist.
     BadCell {
         layer: usize,
@@ -537,6 +556,9 @@ impl std::fmt::Display for EditorError {
             }
             EditorError::BadEffect(index) => write!(f, "no effect slot {}", index + 1),
             EditorError::DuplicateEffect(kind) => write!(f, "{kind:?} is already on this clip"),
+            EditorError::DuplicateMasterEffect(kind) => {
+                write!(f, "{kind:?} is already on the master")
+            }
             EditorError::BadCell { layer, scene } => {
                 write!(f, "no clip in layer {}, scene {}", layer + 1, scene + 1)
             }
@@ -787,6 +809,19 @@ impl EditorModel {
         }
         slot.opacity = clamped;
         true
+    }
+
+    /// Mirror a live MIDI move of a master device's Mix without polluting undo history.
+    pub fn sync_live_master_effect(&mut self, kind: EffectKind, value: f32) -> bool {
+        let amount = value.clamp(0.0, 1.0);
+        let chain = &mut self.project.master_effects;
+        match chain.iter_mut().find(|device| device.kind == kind) {
+            Some(device) if (device.amount - amount).abs() >= 1e-4 => {
+                device.amount = amount;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn can_redo(&self) -> bool {
@@ -1202,6 +1237,42 @@ impl EditorModel {
                     .ok_or(EditorError::BadEffect(index))?;
                 slot.amount = amount.clamp(0.0, 1.0);
                 slot.param = param.clamp(0.0, 1.0);
+                Ok(EditorOutcome::changed())
+            }
+            Command::AddMasterEffect { kind, at } => {
+                let chain = &mut self.project.master_effects;
+                if chain.iter().any(|device| device.kind == kind) {
+                    return Err(EditorError::DuplicateMasterEffect(kind));
+                }
+                let at = at.unwrap_or(chain.len()).min(chain.len());
+                chain.insert(at, MasterEffect::new(kind));
+                Ok(EditorOutcome::changed())
+            }
+            Command::RemoveMasterEffect(index) => {
+                let chain = &mut self.project.master_effects;
+                if index >= chain.len() {
+                    return Err(EditorError::BadEffect(index));
+                }
+                chain.remove(index);
+                Ok(EditorOutcome::changed())
+            }
+            Command::MoveMasterEffect { from, to } => {
+                let chain = &mut self.project.master_effects;
+                if let Some(&bad) = [from, to].iter().find(|&&index| index >= chain.len()) {
+                    return Err(EditorError::BadEffect(bad));
+                }
+                let device = chain.remove(from);
+                chain.insert(to, device);
+                Ok(EditorOutcome::changed())
+            }
+            Command::SetMasterEffect { index, effect } => {
+                let device = self
+                    .project
+                    .master_effects
+                    .get_mut(index)
+                    .filter(|device| device.kind == effect.kind)
+                    .ok_or(EditorError::BadEffect(index))?;
+                *device = effect.sanitized();
                 Ok(EditorOutcome::changed())
             }
             Command::SetMidiBinding(binding) => {
@@ -2371,6 +2442,7 @@ fn undo_key(command: &Command) -> Option<UndoKey> {
         Command::SetParamMod { clip, index, .. } => (14, *clip, *index as u32),
         Command::SetClipTransform { clip, .. } => (15, *clip, 0),
         Command::SetTransformReact { clip, .. } => (16, *clip, 0),
+        Command::SetMasterEffect { index, .. } => (17, *index as u32, 0),
         _ => return None,
     })
 }

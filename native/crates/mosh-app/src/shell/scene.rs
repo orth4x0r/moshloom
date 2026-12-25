@@ -13,6 +13,7 @@ use mosh_render::{
     OutputImage, Readback, RenderError, StackInput, Stage,
 };
 use mosh_video::hap::HapTextureFormat;
+use mosh_visuals::master::MasterChain;
 use mosh_visuals::stack::{Stack, StackLayer};
 use mosh_visuals::{LayerSlot, Visuals};
 
@@ -47,6 +48,8 @@ pub(super) struct Scene {
     test_card: Option<TestCard>,
     /// Adjustment and Mask layers (`mosh_visuals::stack`): allocates nothing until a show has one.
     stack: Stack,
+    /// The master's devices, applied to `stacked`: allocates nothing until a show has one.
+    master_chain: MasterChain,
     pub(super) slots: Vec<LayerSlot>,
     /// Which slots hold a picture that is playing. A stopped layer's target keeps its last frame,
     /// and that must not stay on the stage; frozen, the stage keeps what was playing.
@@ -102,6 +105,7 @@ impl Scene {
             stacked: None,
             test_card: None,
             stack: Stack::new(),
+            master_chain: MasterChain::new(),
             slots: Vec::with_capacity(layers.len()),
             showing: Vec::new(),
             thumb: None,
@@ -183,6 +187,7 @@ impl Scene {
         self.out = out;
         self.offscreen_out = None;
         self.stacked = None;
+        self.master_chain = MasterChain::new();
         self.test_card = None;
         self.rebuild_slots(layers);
         if let Some(stage) = self.stage.as_mut() {
@@ -507,7 +512,7 @@ pub(super) fn render_frame(
     // Visibility culling: skip scene shaders, fluid, mosh, FX, and media uploads for any layer
     // whose effective opacity is 0 (Master Blackout, Bypass, Solo-muted, Crossfader-faded, or
     // 0% opacity), unless it is tapped as the SelectedClip monitor or masks a visible layer above.
-    let (mut eff_opacities, visible, stacked) = compute_layer_visibility(
+    let (mut eff_opacities, visible, mut stacked) = compute_layer_visibility(
         plan,
         &kinds,
         master_alpha,
@@ -515,6 +520,14 @@ pub(super) fn render_frame(
         layer_mix,
         preview_source_idx,
     );
+    // The master's devices work on the finished picture, so a show that has any composites its
+    // stack first. Without them nothing here changes.
+    let mut master_fx = mosh_show::mapping::resolve_master_effects(&project.master_effects, analysis);
+    if master.mosh_disabled {
+        master_fx.retain(|slot| slot.kind != EffectKind::Mosh);
+    }
+    let master_fx_on = !master_fx.is_empty() && master_alpha > 0.0 && !plan.layers.is_empty();
+    stacked |= master_fx_on;
     if scene.showing.len() < plan.layers.len() {
         scene.showing.resize(plan.layers.len(), false);
     }
@@ -838,11 +851,21 @@ pub(super) fn render_frame(
             )?;
             stack_ms = composed.elapsed().as_secs_f32() * 1_000.0;
             recorder = FrameRecorder::new(gpu);
-            recorded_draws = false;
+            recorded_draws = scene.master_chain.apply(
+                &mut recorder,
+                target,
+                if master_fx_on { &master_fx } else { &[] },
+                analysis,
+                t,
+                flow,
+            )?;
         }
-        recorder.layer(target, BlendMode::Normal, master_alpha);
+        let program = scene.master_chain.output().unwrap_or(target);
+        recorder.layer(program, BlendMode::Normal, master_alpha);
         presented_meta.clear();
         presented_meta.push((None, BlendMode::Normal, master_alpha, ClipTransform::IDENTITY));
+    } else {
+        scene.master_chain.reset();
     }
 
     if test_card {
@@ -936,7 +959,7 @@ pub(super) fn render_frame(
             for (slot_idx, blend, opacity, xform) in &presented_meta {
                 if let Some(t_ref) = match slot_idx {
                     Some(i) => Some(scene.slots[*i].output()),
-                    None => scene.stacked.as_ref(),
+                    None => scene.master_chain.output().or(scene.stacked.as_ref()),
                 } {
                     recorder.layer_transformed(t_ref, *blend, *opacity, *xform);
                 }
@@ -1424,6 +1447,88 @@ mod mosh_disable_tests {
         assert!(brightest([false, true], false) > 100, "plays again");
         assert!(brightest([false, false], true) > 100, "frozen: the picture stays");
         assert_eq!(brightest([false, false], false), 0, "released: black");
+    }
+
+    /// Offscreen, on the real device: a master device changes the whole output, over every layer;
+    /// the datamosh switch, blackout and an empty chain each give what they gave before.
+    #[test]
+    fn master_devices_change_the_whole_output() {
+        use mosh_core::MasterEffect;
+        let (w, h) = (320u32, 180u32);
+        let layers = [mosh_core::Layer::default()];
+        let analysis = AnalysisFrame::default();
+        let plan = RenderPlan {
+            layers: vec![LayerState {
+                layer: 0,
+                clip: None,
+                visualizer: Some("tunnel".into()),
+                params: ClipParams::default(),
+                effects: Vec::new(),
+                transition: None,
+                blend: BlendMode::Normal,
+                opacity: 1.0,
+                seed: 0,
+            }],
+            ..RenderPlan::default()
+        };
+        // The same moment every time, so the pictures differ only by the master.
+        let picture = |chain: &[EffectKind], master: MasterMix| -> Vec<u8> {
+            let mut scene = Scene::new((w, h), &layers).expect("scene");
+            let mut project = crate::core::default_project();
+            project.master_effects = chain
+                .iter()
+                .map(|&kind| MasterEffect { amount: 1.0, param: 0.0, ..MasterEffect::new(kind) })
+                .collect();
+            let mut last = None;
+            for _ in 0..5 {
+                let outcome = render_frame(
+                    &mut scene,
+                    &plan,
+                    &[None],
+                    &analysis,
+                    1.0,
+                    Instant::now(),
+                    &mut VideoBank::default(),
+                    &project,
+                    Pictures { export: true, export_size: (w, h), ..Pictures::default() },
+                    master,
+                    LayerMix::default(),
+                    None,
+                    false,
+                )
+                .expect("frame");
+                last = outcome.preview.or(last);
+            }
+            last.expect("a picture came back").rgba
+        };
+        let mean = |rgba: &[u8]| {
+            let pixels = rgba.as_chunks::<4>().0.iter();
+            let sum: u64 = pixels.flat_map(|p| p[..3].iter().map(|v| u64::from(*v))).sum();
+            sum as f64 / (f64::from(w * h) * 3.0)
+        };
+        let far = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+        let mix = MasterMix::default();
+        let plain = picture(&[], mix);
+        let negative = picture(&[EffectKind::Negative], mix);
+        // The inverse is in linear light, the picture that came back is sRGB.
+        let linear = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let off = plain
+            .iter()
+            .zip(&negative)
+            .enumerate()
+            .filter(|(at, _)| at % 4 != 3)
+            .map(|(_, (a, b))| (linear(*a) + linear(*b) - 1.0).abs())
+            .fold(0.0f32, f32::max);
+        println!("mean {:.1}, negative {:.1}, off by {off}", mean(&plain), mean(&negative));
+        assert!(off < 0.02, "off by {off}");
+
+        let no_mosh = MasterMix { mosh_disabled: true, ..mix };
+        assert!(far(&plain, &picture(&[EffectKind::Mosh], no_mosh)) <= Some(1));
+        let dark = MasterMix { blackout: true, ..mix };
+        assert_eq!(mean(&picture(&[EffectKind::Negative], dark)), 0.0, "blackout is black");
     }
 
     #[test]

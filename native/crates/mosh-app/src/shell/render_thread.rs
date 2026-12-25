@@ -208,6 +208,11 @@ pub enum UserEvent {
         index: usize,
         value: f32,
     },
+    /// Mix of a master device adjusted live by an external MIDI controller.
+    SyncLiveMasterEffect {
+        kind: mosh_core::EffectKind,
+        value: f32,
+    },
     /// Layer opacity adjusted live by an external MIDI controller.
     SyncLiveOpacity {
         layer: usize,
@@ -876,6 +881,11 @@ impl RenderThread {
                             index,
                             value,
                         });
+                    }
+                    ControlEvent::SetMasterEffect { kind, value } => {
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::SyncLiveMasterEffect { kind, value });
                     }
                     ControlEvent::SetOpacity { layer, value } => {
                         let _ = self

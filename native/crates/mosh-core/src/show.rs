@@ -158,6 +158,55 @@ pub struct ParamMod {
     pub amount: f32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One device of the master chain: an effect on the whole picture, after every layer.
+///
+/// The devices run in list order, and each kind is in the chain at most once. Autopilot leaves
+/// them alone: they play as set, plus what `react` adds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterEffect {
+    pub kind: EffectKind,
+    /// Switched off, a device keeps its place and its settings and does nothing.
+    #[serde(default = "default_true")]
+    pub on: bool,
+    pub amount: f32,
+    pub param: f32,
+    /// What in the music moves `amount`, and how far (`-1..=1`: down or up).
+    #[serde(default)]
+    pub react: ParamMod,
+}
+
+impl MasterEffect {
+    /// A device as it is put in the chain. The mosh starts without bloom.
+    pub fn new(kind: EffectKind) -> Self {
+        Self {
+            kind,
+            on: true,
+            amount: 0.5,
+            param: if kind == EffectKind::Mosh { 0.0 } else { 0.5 },
+            react: ParamMod::default(),
+        }
+    }
+
+    /// Every value finite and in its range.
+    pub fn sanitized(self) -> Self {
+        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let depth = self.react.amount;
+        Self {
+            amount: unit(self.amount),
+            param: unit(self.param),
+            react: ParamMod {
+                source: self.react.source,
+                amount: if depth.is_finite() { depth.clamp(-1.0, 1.0) } else { 0.0 },
+            },
+            ..self
+        }
+    }
+}
+
 fn default_transform_scale() -> f32 {
     1.0
 }
@@ -529,6 +578,9 @@ pub struct Project {
     /// Per-layer mixer overrides (bypass, solo, crossfader A/B bus).
     #[serde(default)]
     pub layer_mix: Vec<SavedLayerMix>,
+    /// The master's device chain, in the order it runs. Empty in shows saved before it existed.
+    #[serde(default)]
+    pub master_effects: Vec<MasterEffect>,
 }
 
 impl Default for Project {
@@ -543,6 +595,7 @@ impl Default for Project {
             midi_learn: Vec::new(),
             custom_shaders: Vec::new(),
             layer_mix: Vec::new(),
+            master_effects: Vec::new(),
         }
     }
 }

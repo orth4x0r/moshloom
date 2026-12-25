@@ -32,7 +32,7 @@ const THREE_COLUMNS: f32 = 624.0;
 const ROOMY_ROW: f32 = 24.0;
 
 /// What drives the motion, in the order a hand reaches for them: off, the beat, then the bands.
-const SOURCES: [(AudioModSource, &str, &str); 8] = [
+pub(super) const SOURCES: [(AudioModSource, &str, &str); 8] = [
     (AudioModSource::None, "Off", "No beat motion: the clip stays where Stage Position puts it"),
     (AudioModSource::Beat, "Beat", "The beat clock: one hit per beat, in time with the tempo"),
     (AudioModSource::Low, "Low", "Bass and kick energy"),
@@ -179,7 +179,7 @@ pub(super) fn summary_button(ui: &mut egui::Ui, rect: Rect, clip: &Clip, on: boo
 /// A fader that goes both ways from its centre: `value` in `-1..=1`. Double-click is the centre,
 /// Shift is fine, and the hand snaps to the centre when it is nearly there.
 #[allow(clippy::too_many_arguments)]
-fn bipolar_bar(
+pub(super) fn bipolar_bar(
     ui: &mut egui::Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,

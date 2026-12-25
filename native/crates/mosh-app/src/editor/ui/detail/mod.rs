@@ -22,6 +22,7 @@
 
 mod layer;
 mod master;
+mod master_fx;
 mod motion;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -234,7 +235,7 @@ fn context_tabs(ui: &mut egui::Ui, rect: Rect, state: &mut EditorUi) {
         &[
             "Edit the selected clip, its parameters, device chain, and transition",
             "Edit layer kind, blend mode, opacity, mute, and solo",
-            "The whole stage: datamosh switch, default transition, output routing, recording",
+            "The whole stage: master effects, default transition, output routing, recording",
         ],
     ) {
         state.detail_tab = tabs[index];

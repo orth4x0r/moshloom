@@ -1,5 +1,6 @@
 //! Input from controllers and the Moshloom Control plugin, already decoded.
 
+use crate::show::EffectKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub enum ControlEvent {
     TapTempo,
     /// Live default transition duration in beats (0..=16).
     SetDefaultTransitionBeats(f32),
+    /// Mix of a device in the master chain, 0.0 .. 1.0. Nothing happens while it is not there.
+    SetMasterEffect { kind: EffectKind, value: f32 },
 }
 
 impl ControlEvent {
@@ -61,6 +64,7 @@ impl ControlEvent {
             (E::ToggleSolo(a), E::ToggleSolo(b)) => a == b,
             (E::TapTempo, E::TapTempo) => true,
             (E::SetDefaultTransitionBeats(_), E::SetDefaultTransitionBeats(_)) => true,
+            (E::SetMasterEffect { kind: a, .. }, E::SetMasterEffect { kind: b, .. }) => a == b,
             _ => false,
         }
     }

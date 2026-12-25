@@ -34,6 +34,7 @@ pub mod camera;
 pub mod catalog;
 pub mod effects;
 pub mod fluid;
+pub mod master;
 pub mod mosh;
 pub mod overlay;
 pub mod particles;

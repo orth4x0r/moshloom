@@ -1111,7 +1111,51 @@ fn set_transform_react_sanitizes_coalesces_undo_and_saves_in_presets() {
     assert!(model.clip(clip_id).unwrap().transform_react.is_inactive());
 }
 
+#[test]
+fn the_master_chain_is_built_ordered_and_undone() {
+    use mosh_core::{AudioModSource, ParamMod};
+    let mut model = EditorModel::new(Project::default());
+    let kinds = |model: &EditorModel| -> Vec<EffectKind> {
+        model.project().master_effects.iter().map(|device| device.kind).collect()
+    };
+    let add = |kind, at| Command::AddMasterEffect { kind, at };
+    model.apply(add(EffectKind::Echo, None)).expect("echo");
+    model.apply(add(EffectKind::Fold, None)).expect("fold");
+    model.apply(add(EffectKind::Mosh, Some(0))).expect("mosh first");
+    assert_eq!(kinds(&model), [EffectKind::Mosh, EffectKind::Echo, EffectKind::Fold]);
+    assert_eq!(
+        model.apply(add(EffectKind::Echo, None)),
+        Err(EditorError::DuplicateMasterEffect(EffectKind::Echo))
+    );
+    model.apply(Command::MoveMasterEffect { from: 0, to: 2 }).expect("mosh last");
+    assert_eq!(kinds(&model), [EffectKind::Echo, EffectKind::Fold, EffectKind::Mosh]);
+    assert!(model.apply(Command::MoveMasterEffect { from: 0, to: 3 }).is_err());
 
+    // One drag of a fader is one step back; values stay in their range.
+    let mut effect = model.project().master_effects[2];
+    for step in 0..=20 {
+        effect.amount = step as f32 / 10.0;
+        effect.react = ParamMod { source: AudioModSource::Beat, amount: -3.0 };
+        model.apply(Command::SetMasterEffect { index: 2, effect }).expect("drag");
+    }
+    let set = model.project().master_effects[2];
+    assert_eq!((set.amount, set.react.amount), (1.0, -1.0));
+    assert!(
+        model.apply(Command::SetMasterEffect { index: 0, effect }).is_err(),
+        "an effect set on another kind's place"
+    );
+    model.apply(Command::Undo).expect("undo the drag");
+    assert_eq!(model.project().master_effects[2].amount, 0.5);
+
+    // A knob moves the device it was learned for, wherever it is, and is no step of history.
+    assert!(model.sync_live_master_effect(EffectKind::Echo, 0.8));
+    assert_eq!(model.project().master_effects[0].amount, 0.8);
+    assert!(!model.sync_live_master_effect(EffectKind::Vhs, 0.8), "not on the master");
+
+    model.apply(Command::RemoveMasterEffect(1)).expect("remove");
+    assert_eq!(kinds(&model), [EffectKind::Echo, EffectKind::Mosh]);
+    assert!(model.apply(Command::RemoveMasterEffect(2)).is_err());
+}
 
 /// A new layer over the default show, for the effect drops: layer 3, empty, index 2.
 fn show_with_an_empty_layer() -> EditorModel {

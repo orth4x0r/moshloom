@@ -648,6 +648,12 @@ impl Show {
                 self.project.session.default_transition.beats = beats.clamp(0.0, 64.0);
                 self.project.session.use_default_transition = true;
             }
+            ControlEvent::SetMasterEffect { kind, value } => {
+                let device = self.project.master_effects.iter_mut().find(|fx| fx.kind == kind);
+                if let Some(device) = device {
+                    device.amount = value.clamp(0.0, 1.0);
+                }
+            }
             // Live performance controls handled directly by AppCore / RenderThread.
             ControlEvent::SetCrossfader(_)
             | ControlEvent::SetMasterOpacity(_)

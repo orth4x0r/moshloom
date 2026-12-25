@@ -227,3 +227,26 @@ fn garbage_is_a_parse_error() {
         other => panic!("expected a parse error, got {other:?}"),
     }
 }
+
+/// The master chain is saved with the show, and a show saved before there was one opens without.
+#[test]
+fn the_master_chain_is_saved_and_older_shows_open_without_one() {
+    let mut p = full_project();
+    let path = tmp("before-the-master-chain.ron");
+    mosh_show::io::save(&p, &path).expect("save");
+    let text = std::fs::read_to_string(&path).expect("text");
+    let older: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("master_effects"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(older, text, "the field was there to take out");
+    std::fs::write(&path, older).expect("an older file");
+    assert_eq!(mosh_show::io::load(&path).expect("load"), p);
+
+    let mut device = mosh_core::MasterEffect::new(EffectKind::Mosh);
+    device.react = mosh_core::ParamMod { source: mosh_core::AudioModSource::Low, amount: -0.5 };
+    p.master_effects = vec![device, mosh_core::MasterEffect::new(EffectKind::Echo)];
+    mosh_show::io::save(&p, &path).expect("save");
+    assert_eq!(mosh_show::io::load(&path).expect("load"), p);
+}

@@ -288,3 +288,16 @@ fn list_midi_ports() {
         Err(e) => println!("midi init failed: {e}"),
     }
 }
+
+/// A knob learned for a master device sends that device's Mix, over the knob's whole travel.
+#[test]
+fn a_learned_knob_moves_a_master_device() {
+    use mosh_core::EffectKind;
+    let mix = |kind, value| ControlEvent::SetMasterEffect { kind, value };
+    let mut learn = MidiLearn::default();
+    learn.learn(0xB0, 22, mix(EffectKind::Mosh, 0.5));
+    assert_eq!(learn.map(0xB0, 22, 127), Some(mix(EffectKind::Mosh, 1.0)));
+    assert_eq!(learn.map(0xB0, 22, 0), Some(mix(EffectKind::Mosh, 0.0)));
+    assert!(mix(EffectKind::Mosh, 0.1).same_target(mix(EffectKind::Mosh, 0.9)));
+    assert!(!mix(EffectKind::Mosh, 0.1).same_target(mix(EffectKind::Echo, 0.1)));
+}

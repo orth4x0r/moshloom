@@ -104,6 +104,7 @@ fn is_continuous(event: ControlEvent) -> bool {
             | ControlEvent::SetCrossfader(_)
             | ControlEvent::SetMasterOpacity(_)
             | ControlEvent::SetDefaultTransitionBeats(_)
+            | ControlEvent::SetMasterEffect { .. }
     )
 }
 
@@ -122,6 +123,9 @@ fn with_value(event: ControlEvent, value: u8) -> ControlEvent {
         ControlEvent::SetMasterOpacity(_) => ControlEvent::SetMasterOpacity(unit),
         ControlEvent::SetDefaultTransitionBeats(_) => {
             ControlEvent::SetDefaultTransitionBeats((unit * 16.0 * 4.0).round() / 4.0)
+        }
+        ControlEvent::SetMasterEffect { kind, .. } => {
+            ControlEvent::SetMasterEffect { kind, value: unit }
         }
         discrete => discrete,
     }

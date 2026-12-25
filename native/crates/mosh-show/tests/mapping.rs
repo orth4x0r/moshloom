@@ -323,4 +323,27 @@ fn per_parameter_audio_modulation_routes_bands_and_envelopes() {
     );
 }
 
+/// A master device plays its Mix plus what the music adds, whatever the mode; off, it is gone.
+#[test]
+fn a_master_device_plays_as_set_plus_its_reaction() {
+    use mosh_core::{AnalysisFrame, AudioModSource, EffectKind, MasterEffect, ParamMod};
+    use mosh_show::mapping::resolve_master_effects;
 
+    let mut mosh = MasterEffect::new(EffectKind::Mosh);
+    mosh.amount = 0.9;
+    let mut echo = MasterEffect::new(EffectKind::Echo);
+    echo.amount = 0.2;
+    echo.react = ParamMod { source: AudioModSource::Low, amount: 0.5 };
+    let mut fold = MasterEffect::new(EffectKind::Fold);
+    fold.on = false;
+    let amounts = |chain: &[MasterEffect], low: f32| -> Vec<(EffectKind, f32)> {
+        let frame = AnalysisFrame { bands: [low, 0.0, 0.0], ..AnalysisFrame::default() };
+        let slots = resolve_master_effects(chain, &frame);
+        slots.iter().map(|slot| (slot.kind, (slot.amount * 1000.0).round() / 1000.0)).collect()
+    };
+    let chain = [mosh, fold, echo];
+    assert_eq!(amounts(&chain, 0.0), [(EffectKind::Mosh, 0.9), (EffectKind::Echo, 0.2)]);
+    assert_eq!(amounts(&chain, 1.0), [(EffectKind::Mosh, 0.9), (EffectKind::Echo, 0.7)]);
+    echo.react.amount = -1.0;
+    assert_eq!(amounts(&[echo], 1.0), [(EffectKind::Echo, 0.0)], "never under 0");
+}

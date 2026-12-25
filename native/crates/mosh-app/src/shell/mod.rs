@@ -2055,6 +2055,13 @@ impl ApplicationHandler<UserEvent> for Shell {
                     editor.request_paint(Instant::now());
                 }
             }
+            UserEvent::SyncLiveMasterEffect { kind, value } => {
+                if self.model.sync_live_master_effect(kind, value)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.request_paint(Instant::now());
+                }
+            }
             UserEvent::SyncLiveOpacity { layer, value } => {
                 if self.model.sync_live_opacity(layer, value)
                     && let Some(editor) = self.editor.as_mut()

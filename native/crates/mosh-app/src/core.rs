@@ -1405,7 +1405,9 @@ impl AppCore {
                 | ControlEvent::SetDefaultTransitionBeats(_) => {
                     live_events.push(ev);
                 }
-                ControlEvent::SetParam { .. } | ControlEvent::SetOpacity { .. }
+                ControlEvent::SetParam { .. }
+                | ControlEvent::SetOpacity { .. }
+                | ControlEvent::SetMasterEffect { .. }
                     if idx < external_count =>
                 {
                     // Mirror external MIDI knob/fader moves back to the UI so sliders visibly move.

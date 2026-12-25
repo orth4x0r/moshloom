@@ -1532,7 +1532,7 @@ fn screenshots() {
     std::fs::create_dir_all(&folder).expect("shots folder");
     /// One screenshot: file name, window size, view, browser open, detail open, help open.
     type Shot = (&'static str, (f32, f32), View, bool, bool, bool);
-    let shots: [Shot; 31] = [
+    let shots: [Shot; 33] = [
         ("session-833", (833.0, 827.0), View::Session, true, true, false),
         ("session-833-effects", (833.0, 827.0), View::Session, true, true, false),
         ("browser-packs", (1280.0, 1500.0), View::Session, true, true, false),
@@ -1550,6 +1550,8 @@ fn screenshots() {
         ("session-1280-songs", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-big-preview", (1280.0, 800.0), View::Session, true, true, false),
         ("session-1280-master", (1280.0, 800.0), View::Session, true, true, false),
+        ("session-1920-master", (1920.0, 1080.0), View::Session, true, true, false),
+        ("session-833-master", (833.0, 827.0), View::Session, true, true, false),
         ("session-1280-layer", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280", (1280.0, 800.0), View::Arrangement, true, true, false),
         ("arrangement-1920", (1920.0, 1080.0), View::Arrangement, true, true, false),
@@ -1566,7 +1568,12 @@ fn screenshots() {
         ("session-1280-freeze", (1280.0, 800.0), View::Session, true, true, false),
         ("arrangement-1280-scrolled", (1280.0, 800.0), View::Arrangement, true, true, false),
     ];
+    // `UI_SHOTS=master` draws only the pictures with that in their name.
+    let only = std::env::var("UI_SHOTS").unwrap_or_default();
     for (name, size, view, browser, detail, help) in shots {
+        if !name.contains(&only) {
+            continue;
+        }
         let mut model = demo_project();
         model.apply(Command::SelectView(view)).expect("view");
         model.apply(Command::SetBrowser(browser)).expect("browser");
@@ -1618,6 +1625,16 @@ fn screenshots() {
             harness.state.stage.output_mode = mosh_app::monitor::OutputMode::Off;
         }
         if name.ends_with("-master") {
+            for (at, kind) in [EffectKind::Mosh, EffectKind::Echo].into_iter().enumerate() {
+                model.apply(Command::AddMasterEffect { kind, at: None }).expect("a device");
+                let mut effect = model.project().master_effects[at];
+                effect.on = at == 0;
+                effect.react = mosh_core::ParamMod {
+                    source: mosh_core::AudioModSource::Low,
+                    amount: 0.4,
+                };
+                model.apply(Command::SetMasterEffect { index: at, effect }).expect("reacts");
+            }
             harness.state.detail_tab = mosh_app::editor::ui::DetailTab::Master;
         }
         if name.ends_with("-layer") {
@@ -3452,4 +3469,78 @@ fn the_session_is_walked_with_the_arrow_keys() {
             assert!(out.contains_text("Ctrl+I adds a scene"));
         }
     }
+}
+
+/// The Master tab: click an effect to add it, set its Mix, pick what it reacts to, and drop one
+/// from the browser between two others.
+#[test]
+fn the_master_tab_builds_a_chain() {
+    use mosh_app::editor::ui::{BrowserTab, DetailTab};
+    use mosh_core::AudioModSource;
+
+    let mut model = demo_project();
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.detail_tab = DetailTab::Master;
+    harness.state.browser_tab = BrowserTab::Fx;
+    harness.idle(&model);
+    for (chip, kind) in [("Mosh", EffectKind::Mosh), ("Echo", EffectKind::Echo)] {
+        // The chip of the master, in the detail panel, and not a word of the panels above it.
+        let out = harness.idle(&model);
+        let at = out
+            .texts
+            .iter()
+            .filter(|drawn| drawn.text == chip && drawn.rect.top() > 500.0)
+            .map(|drawn| drawn.rect.center())
+            .next()
+            .unwrap_or_else(|| panic!("{chip} is drawn"));
+        let commands = click(&mut harness, &model, at);
+        assert_eq!(commands, vec![Command::AddMasterEffect { kind, at: None }]);
+        for command in commands {
+            model.apply(command).expect("added");
+        }
+    }
+
+    let words = |harness: &mut Harness, model: &EditorModel, word: &str| -> Vec<Rect> {
+        let out = harness.idle(model);
+        let mut found: Vec<Rect> = out
+            .texts
+            .iter()
+            .filter(|drawn| drawn.text == word && drawn.rect.top() > 500.0)
+            .map(|drawn| drawn.rect)
+            .collect();
+        found.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        found
+    };
+    // The kick moves the first device.
+    let low = words(&mut harness, &model, "Low");
+    assert_eq!(low.len(), 2, "one per device");
+    let commands = click(&mut harness, &model, low[0].center());
+    let [Command::SetMasterEffect { index: 0, effect }] = commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(effect.kind, EffectKind::Mosh);
+    assert_eq!(effect.react.source, AudioModSource::Low);
+    assert!(effect.react.amount > 0.0, "it does something at once");
+    // Its Mix, clicked near the left end.
+    let mix = words(&mut harness, &model, "Mix");
+    let commands = click(&mut harness, &model, mix[0].center());
+    let [Command::SetMasterEffect { index: 0, effect }] = commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert!(effect.amount < 0.3, "{}", effect.amount);
+
+    // From the browser, between the two.
+    let out = harness.idle(&model);
+    let from = out.find_text("Kaleidoscope").expect("in the browser").center();
+    let to = Pos2::new(mix[1].left() - 12.0, mix[1].center().y);
+    let mut commands = Vec::new();
+    commands.extend(harness.pointer(&model, from, None).commands);
+    commands.extend(harness.pointer(&model, from, Some(true)).commands);
+    for step in 1..=5 {
+        let pos = from + (to - from) * (step as f32 / 5.0);
+        commands.extend(harness.pointer(&model, pos, None).commands);
+    }
+    commands.extend(harness.pointer(&model, to, None).commands);
+    commands.extend(harness.pointer(&model, to, Some(false)).commands);
+    assert_eq!(commands, vec![Command::AddMasterEffect { kind: EffectKind::Fold, at: Some(1) }]);
 }

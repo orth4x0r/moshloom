@@ -1,4 +1,4 @@
-//! Context tab 3 of the detail panel, the whole stage: Master Output Mix (when the stage part of the
+//! Context tab 3 of the detail panel, the whole stage: the master's effects, Master Output Mix (when the stage part of the
 //! right column does not show it already), the datamosh switch, Default Transition,
 //! Resolume Stage Routing, MP4 Recording, Spout2 Virtual Output, and Settings shortcut.
 
@@ -25,7 +25,9 @@ pub fn draw(
 
     Sections::show(ui, "detail_master_scroll", |ui, sections| {
 
-                // Column 1: Master Mix controls
+                super::master_fx::draw(ui, sections, state, model, out);
+
+                // Master Mix controls
                 sections.section(ui, 268.0, |ui, width| {
                     heading(ui, "MASTER OUTPUT MIX");
                     let mut changed = false;
@@ -53,6 +55,7 @@ pub fn draw(
                     {
                         state.master.opacity = opacity;
                         changed = true;
+                    }
 
                     ui.add_space(2.0);
                     let (xf_rect, _) =
@@ -133,7 +136,6 @@ pub fn draw(
                     });
 
                     ui.add_space(2.0);
-                    }
                     let (mosh_rect, _) =
                         ui.allocate_exact_size(Vec2::new(width, 21.0), Sense::hover());
                     let mosh_on = !state.master.mosh_disabled;
