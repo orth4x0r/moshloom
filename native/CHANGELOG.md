@@ -5,7 +5,8 @@
 ### New scenes
 
 - **Eight new scenes** in two groups of the picture library. Depth, in 3D: Gates, Monoliths, Liquid
-  Metal, Gyroid. Light: Lasers, Rush, Ink, Op.
+  Metal, Gyroid. Light: Lasers, Rush, Ink, Op. The default show, which Autopilot plays, has them in
+  its 24 rows; a show already saved keeps its own grid.
 - **Scenes no longer jump on every beat late in a set.** Speed was multiplied by the time since the
   app was opened, so each kick threw the picture further the longer the app had been running.
 

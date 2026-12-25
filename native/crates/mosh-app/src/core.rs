@@ -1882,32 +1882,41 @@ fn crossed_bar(prev: Option<&mosh_core::AnalysisFrame>, f: &mosh_core::AnalysisF
 }
 
 /// The project the app runs with when it is started without one: an empty show in Autopilot over
-/// a 16-scene grid, so pressing play on nothing still draws something. Twelve web scenes and four
-/// abstract style scenes; the retro web scenes (`catalog::LEGACY`) are left out.
+/// a 24-scene grid, so pressing play on nothing still draws something. Twelve web scenes and twelve
+/// style scenes; the retro web scenes (`catalog::LEGACY`) are left out.
 ///
 /// Every scene clip carries a light datamosh, and the drops a heavy one. The
 /// amounts are in `SCENE_MOSH` and about four clips in five enter on a Datamosh (`default_transition`).
 pub fn default_project() -> Project {
-    const SCENES: [&str; 16] = [
-        "tunnel",
-        "loom",
-        "numogram",
-        "flesh",
-        "rotor",
-        "moire",
-        "spectrum",
-        "cells",
-        "aura-mesh",
-        "vortex",
-        "kaleido",
-        "reaction",
-        "contour-field",
-        "glass-refract",
-        "silk-ribbon",
-        "swarm",
+    // What each row plays on the bottom layer and, added over it, on the top one; and its palette.
+    // The Depth and Light scenes are paired by hand with a mostly black picture: anything fuller
+    // added over real perspective hides it.
+    const ROWS: [(&str, &str, u16); 24] = [
+        ("tunnel", "moire", 0),
+        ("loom", "spectrum", 3),
+        ("depth_liquid", "light_ink", 5),
+        ("numogram", "cells", 5),
+        ("flesh", "aura-mesh", 1),
+        ("depth_gates", "light_rush", 6),
+        ("rotor", "vortex", 6),
+        ("moire", "kaleido", 2),
+        ("light_op", "depth_liquid", 1),
+        ("spectrum", "reaction", 4),
+        ("cells", "contour-field", 7),
+        ("light_lasers", "depth_gates", 3),
+        ("aura-mesh", "glass-refract", 1),
+        ("vortex", "silk-ribbon", 4),
+        ("depth_gyroid", "light_ink", 3),
+        ("kaleido", "swarm", 6),
+        ("reaction", "tunnel", 2),
+        ("light_rush", "light_lasers", 4),
+        ("contour-field", "loom", 5),
+        ("glass-refract", "numogram", 0),
+        ("depth_monolith", "light_lasers", 4),
+        ("silk-ribbon", "flesh", 7),
+        ("swarm", "rotor", 3),
+        ("light_ink", "depth_liquid", 2),
     ];
-
-    const SCENE_PALETTES: [u16; 16] = [0, 3, 5, 1, 6, 2, 4, 7, 1, 4, 6, 2, 5, 0, 7, 3];
 
     let layers = vec![
         Layer::default(),
@@ -1934,14 +1943,13 @@ pub fn default_project() -> Project {
         amount: 0.20,
     };
 
-    let mut clips = Vec::with_capacity(SCENES.len() * layers.len());
-    let mut scenes = Vec::with_capacity(SCENES.len());
-    for (row, _scene) in SCENES.iter().enumerate() {
+    let mut clips = Vec::with_capacity(ROWS.len() * layers.len());
+    let mut scenes = Vec::with_capacity(ROWS.len());
+    for (row, &(bottom, top, base_pal)) in ROWS.iter().enumerate() {
         let mut cells = Vec::with_capacity(layers.len());
         for layer in 0..layers.len() {
             let id = (row * layers.len() + layer) as u32 + 1;
-            let visualizer = SCENES[(row + layer * 5) % SCENES.len()];
-            let base_pal = SCENE_PALETTES[row];
+            let visualizer = if layer == 0 { bottom } else { top };
             let palette = if layer == 0 {
                 base_pal
             } else {
@@ -1974,7 +1982,7 @@ pub fn default_project() -> Project {
                     palette,
                     ..ClipParams::default()
                 },
-                ranges: default_clip_ranges(row, layer),
+                ranges: default_clip_ranges(row, layer, visualizer),
                 pulse_depth,
                 param_mods: default_mods,
                 effects: vec![EffectSlot {
@@ -2043,6 +2051,14 @@ const SCENE_MOSH: &[(&str, f32, f32)] = &[
     ("glass-refract", 0.15, 1.0),
     ("silk-ribbon", 0.35, 4.0),
     ("swarm", 0.40, 4.0),
+    ("light_ink", 0.20, 4.0),
+    ("depth_gyroid", 0.15, 2.0),
+    ("depth_liquid", 0.15, 2.0),
+    ("light_op", 0.15, 1.0),
+    ("depth_monolith", 0.15, 2.0),
+    ("depth_gates", 0.20, 2.0),
+    ("light_lasers", 0.20, 1.0),
+    ("light_rush", 0.30, 2.0),
 ];
 
 /// The mosh the default show puts on `visualizer`, as `(amount, transition beats)`.
@@ -2062,7 +2078,7 @@ fn default_mosh(visualizer: &str) -> (f32, f32) {
 }
 
 /// How a default clip enters: a Datamosh on four grid rows in five, a Cut on the fifth
-/// (rows 4, 9 and 14 of the sixteen scene rows), which is the web app's `R()<.2?0:2` without the
+/// (rows 4, 9, 14 and 19), which is the web app's `R()<.2?0:2` without the
 /// random draw.
 fn default_transition(row: usize, visualizer: &str) -> Transition {
     if row % 5 == 4 {
@@ -2076,7 +2092,12 @@ fn default_transition(row: usize, visualizer: &str) -> Transition {
 }
 
 /// Four escalating `[lo..hi]` intensity brackets so Level 1 stays restrained and Level 4 hits peak.
-fn default_clip_ranges(row: usize, layer: usize) -> [[ParamRange; 8]; 4] {
+///
+/// `p3` of a classic scene is a choice of three variants, not an amount: it gets one value, so the
+/// beat pulse, which moves every parameter inside its range, cannot flip the picture on each hit.
+fn default_clip_ranges(row: usize, layer: usize, visualizer: &str) -> [[ParamRange; 8]; 4] {
+    let classic = mosh_shaders::VISUALIZERS.iter().any(|info| info.id == visualizer);
+    let variant = ((row % 3) as f32 + 0.5) / 3.0;
     const TIERS: [(f32, f32); 4] = [
         (0.14, 0.46),
         (0.24, 0.64),
@@ -2089,7 +2110,11 @@ fn default_clip_ranges(row: usize, layer: usize) -> [[ParamRange; 8]; 4] {
             let spread = ((row + param_idx) % 3) as f32 * 0.02;
             let lo = (base_lo + spread).clamp(0.05, 0.80);
             let hi = (base_hi + (layer as f32) * 0.05 + spread).clamp(lo + 0.15, 0.98);
-            *slot = ParamRange { lo, hi };
+            *slot = if classic && param_idx == 3 {
+                ParamRange { lo: variant, hi: variant }
+            } else {
+                ParamRange { lo, hi }
+            };
         }
     }
     out

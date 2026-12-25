@@ -158,7 +158,7 @@ fn starts_with_no_plugin_and_no_monitor() {
         assert_eq!(frame.source, SourceKind::Loopback);
         assert_eq!(frame.analysis.source, TransportSource::None);
         assert_eq!(frame.mode, ShowMode::Autopilot);
-        // The default project is a two-layer 16-scene grid, so every frame has a full plan.
+        // The default project is a two-layer 24-scene grid, so every frame has a full plan.
         assert_eq!(frame.plan.layers.len(), 2);
         assert!(frame.plan.layers.iter().all(|layer| layer.blend != mosh_core::BlendMode::LumaKey));
     }
@@ -375,12 +375,12 @@ fn monitor_choice() {
 
 // The params of a default clip are the identity range, so the default project draws as authored.
 #[test]
-fn default_project_is_a_sixteen_scene_grid() {
+fn default_project_is_a_twenty_four_scene_grid() {
     let project = default_project();
     assert_eq!(project.mode, ShowMode::Autopilot);
-    assert_eq!(project.session.scenes.len(), 16);
+    assert_eq!(project.session.scenes.len(), 24);
     assert_eq!(project.session.layers.len(), 2);
-    assert_eq!(project.clips.len(), 32);
+    assert_eq!(project.clips.len(), 48);
     assert!(project.session.scenes.iter().all(|scene| scene.cells.len() == 2));
     let range: ParamRange = ParamRange::default();
     assert_eq!(range.lo, 0.0);
@@ -432,6 +432,16 @@ fn every_default_scene_has_an_energy() {
     let calm = energies.iter().filter(|&&e| e <= mosh_show::energy::REST_ENERGY).count();
     let peak = energies.iter().filter(|&&e| e >= 0.70).count();
     assert!(calm >= 4 && peak >= 4, "{calm} calm and {peak} peak cells");
+}
+
+// The pulse moves every parameter inside its range, and p3 picks a classic scene's variant.
+#[test]
+fn a_beat_never_flips_the_variant_of_a_default_classic_scene() {
+    for clip in default_project().clips {
+        if mosh_shaders::VISUALIZERS.iter().any(|info| info.id == clip.visualizer) {
+            assert!(clip.ranges.iter().all(|level| level[3].lo == level[3].hi), "{}", clip.name);
+        }
+    }
 }
 
 // About four clips in five enter with a Datamosh, as the web app's `R()<.2?0:2` does, with a
