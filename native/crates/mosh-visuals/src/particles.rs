@@ -317,6 +317,16 @@ impl Particles {
         })
     }
 
+    /// Follow a new internal size. The trails are that size, so every layer starts over on its next
+    /// draw; the caller makes sure the GPU is done with them.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if size != (self.width, self.height) {
+            (self.width, self.height) = size;
+            self.layers.clear();
+        }
+    }
+
     /// Step `layer`'s particles once and draw them into `dst`.
     pub fn draw(
         &mut self,

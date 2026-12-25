@@ -2474,6 +2474,60 @@ mod tests {
         );
     }
 
+    /// Opening the stage on a display of another size used to compile every shader again while the
+    /// picture stood still. The visuals now follow the size, and what is drawn after it is the
+    /// same picture that visuals built for that size draw.
+    #[test]
+    fn a_new_stage_size_keeps_the_visuals_and_their_picture() {
+        let layers = [Layer::default()];
+        let small = (256, 144);
+        let large = (512, 288);
+        // Not waited for: a resize has to be safe with this frame still on the GPU.
+        let submit = |scene: &mut Scene, visualizer: &str, t: f32| {
+            let state = LayerState {
+                layer: 0,
+                clip: Some(1),
+                visualizer: Some(visualizer.to_string()),
+                params: ClipParams::default(),
+                effects: Vec::new(),
+                transition: None,
+                blend: BlendMode::Normal,
+                opacity: 1.0,
+                seed: 0,
+            };
+            let gpu = scene.gpu.as_ref().expect("device");
+            let visuals = scene.visuals.as_mut().expect("visuals");
+            let mut recorder = FrameRecorder::new(gpu);
+            visuals
+                .draw_layer(&mut recorder, &mut scene.slots[0], &state, &AnalysisFrame::default(), t)
+                .expect("draw layer");
+            recorder.submit();
+        };
+        let picture = |scene: &Scene| -> Vec<u8> {
+            scene.gpu.as_ref().expect("device").read_back(scene.slots[0].output())
+        };
+        for visualizer in ["tunnel", "particles", "fluid"] {
+            let mut fresh = Scene::new(large, &layers).expect("scene");
+            submit(&mut fresh, visualizer, 0.5);
+            let expected = picture(&fresh);
+
+            let mut scene = Scene::new(small, &layers).expect("scene");
+            let started = std::time::Instant::now();
+            assert!(!scene.rescale(large, &layers).expect("rescale"), "nothing was rebuilt");
+            println!("{visualizer}: rescale took {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+            submit(&mut scene, visualizer, 0.5);
+            assert!(picture(&scene) == expected, "{visualizer} differs after a resize");
+
+            submit(&mut scene, visualizer, 1.0);
+            scene.rescale(small, &layers).expect("rescale");
+            submit(&mut scene, visualizer, 1.5);
+            scene.rebuild_slots(&layers);
+            submit(&mut scene, visualizer, 2.0);
+            let messages = scene.gpu.as_ref().expect("device").validation_messages();
+            assert!(messages.is_empty(), "{messages:?}");
+        }
+    }
+
     #[test]
     fn autosave_guard_refuses_deleting_saved_destination_and_recovery_clears_path() {
         use std::path::{Path, PathBuf};

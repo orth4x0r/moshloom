@@ -131,6 +131,15 @@ impl Visuals {
         })
     }
 
+    /// The layers' internal size changed (another display, a resized window). Every pipeline, the
+    /// text sheets, the open camera and the custom scenes stay: only the particles' trails are
+    /// that size, and the other passes follow the target they draw into.
+    pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
+        gpu.wait_idle();
+        self.fluid.resize(width, height);
+        self.particles.resize(width, height);
+    }
+
     /// Draw one layer for this frame. `t` is seconds since the app started (for animation that
     /// does not follow the beat). Video for overlay clips is supplied through `self.overlay`.
     pub fn draw_layer(

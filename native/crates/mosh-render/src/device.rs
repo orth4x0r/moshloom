@@ -602,6 +602,16 @@ impl Gpu {
         &self.adapter_name
     }
 
+    /// Waits until the GPU has finished every frame submitted so far.
+    ///
+    /// Targets and pipelines are destroyed the moment they are dropped, so anything the last two
+    /// frames may still be reading needs this first. Costs up to two frames: for a change of
+    /// size or scale, never for every frame.
+    pub fn wait_idle(&self) {
+        // A lost device has nothing left to wait for, and the next submission reports it.
+        let _ = unsafe { self.dev.device_wait_idle() };
+    }
+
     /// True when the device has `textureCompressionBC` and this renderer enabled it, so
     /// block-compressed (HAP) textures can be created and sampled.
     pub fn texture_compression_bc(&self) -> bool {

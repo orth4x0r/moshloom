@@ -135,6 +135,9 @@ impl Scene {
             Some(gpu) => gpu,
             None => return,
         };
+        // The last frames may still be reading these targets, and this also runs under load, when
+        // the adaptive scale steps down.
+        gpu.wait_idle();
         self.slots.clear();
         for (index, layer) in layers.iter().enumerate() {
             let (w, h) = internal_size(self.out, layer.internal_scale);
@@ -158,20 +161,25 @@ impl Scene {
     /// Resize the layer stack. The device and the window survive; only targets are rebuilt.
     /// Returns `true` when `Visuals` was freshly created (requiring custom shaders to be recompiled).
     pub(super) fn rescale(&mut self, out: (u32, u32), layers: &[Layer]) -> Result<bool, RenderError> {
-        let gpu = self.gpu()?;
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| RenderError::Stage("no device".into()))?;
         let (w, h) = internal_size(out, 0.5);
-        // The visuals (every pipeline, the fluid and mosh targets) are rebuilt only when their
-        // size changes. Starting up used to build them twice (once for the window's size, once
-        // more when the swapchain reported the same size), which was most of the first second.
+        // The targets dropped below may still be in a frame the GPU is drawing.
+        gpu.wait_idle();
+        // Building the visuals compiles every shader, so a new size (the projector, a resized
+        // window) resizes the ones there are instead of holding the stage still meanwhile.
         let mut rebuilt_visuals = false;
-        if self.visuals.is_none() || self.visuals_size != (w, h) {
-            // Build the new visuals before dropping the old ones: if this fails the old scene
-            // is still intact and the next frame can try again.
-            let visuals = Visuals::new(gpu, w, h)?;
-            self.visuals = Some(visuals);
-            self.visuals_size = (w, h);
-            rebuilt_visuals = true;
+        match self.visuals.as_mut() {
+            Some(visuals) if self.visuals_size != (w, h) => visuals.resize(gpu, w, h),
+            Some(_) => {}
+            None => {
+                self.visuals = Some(Visuals::new(gpu, w, h)?);
+                rebuilt_visuals = true;
+            }
         }
+        self.visuals_size = (w, h);
         self.out = out;
         self.offscreen_out = None;
         self.stacked = None;
@@ -201,6 +209,15 @@ impl Scene {
 
     pub(super) fn detach_stage(&mut self) {
         self.stage = None;
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        // Everything here is destroyed as it is dropped, before the device gets to wait for it.
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.wait_idle();
+        }
     }
 }
 

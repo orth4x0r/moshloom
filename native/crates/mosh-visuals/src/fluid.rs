@@ -316,6 +316,12 @@ impl FluidVisualizer {
         })
     }
 
+    /// Follow a new internal size: the simulation runs on its own grid, so nothing is rebuilt.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+    }
+
     /// Step the simulation once and draw the dye into `dst`.
     pub fn draw(
         &mut self,
