@@ -335,6 +335,8 @@ pub struct EditorUi {
     /// The field being typed in.
     pub draft: Option<widgets::TextDraft>,
     pub thumbs: Thumbs,
+    /// The name in the top bar, uploaded the first time it is drawn (see [`EditorUi::wordmark`]).
+    pub wordmark: Option<egui::TextureHandle>,
     /// The live preview of the stage and its aspect (width / height).
     pub preview: Option<(egui::TextureHandle, f32)>,
     /// The performer's choice for the preview (`P`, or a click on it). `None` is default: on.
@@ -508,6 +510,7 @@ impl Default for EditorUi {
             marker_drag: None,
             draft: None,
             thumbs: Thumbs::default(),
+            wordmark: None,
             preview: None,
             preview_on: None,
             preview_shown: false,
@@ -577,6 +580,18 @@ impl Default for EditorUi {
 }
 
 impl EditorUi {
+    /// The picture of the program's name. It is drawn far smaller than it is kept, so it needs
+    /// mipmaps to stay clean.
+    pub(crate) fn wordmark(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.wordmark
+            .get_or_insert_with(|| {
+                let options =
+                    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                ctx.load_texture("wordmark", crate::icon::wordmark(), options)
+            })
+            .clone()
+    }
+
     /// Show a new preview frame.
     pub fn set_preview(&mut self, ctx: &egui::Context, picture: Picture) {
         let aspect = picture.width as f32 / picture.height.max(1) as f32;

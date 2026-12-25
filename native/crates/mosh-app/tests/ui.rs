@@ -573,8 +573,8 @@ fn the_help_menu_opens_the_log_folder() {
     let model = demo_project();
     let mut harness = Harness::new((1600.0, 900.0));
     harness.idle(&model);
-    // The menu is one button at the left of the top bar; Help is a submenu of it.
-    for label in ["ilanaVisual", "Help", "Open log folder"] {
+    // The menu is one button at the left of the top bar, with the show's name; Help is a submenu.
+    for label in ["new show", "Help", "Open log folder"] {
         click_text(&mut harness, &model, label);
         harness.idle(&model);
     }

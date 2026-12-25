@@ -309,13 +309,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 Pos2::new(menu.right() - 4.0, menu.top() + bottom),
             )
         };
-        clipped_text(
-            &painter,
-            line(3.0, 21.0),
-            Align2::LEFT_CENTER,
-            "ilanaVisual",
-            theme::strong(),
-            theme::TEXT,
+        let logo = state.wordmark(ui.ctx());
+        let row = line(3.0, 21.0);
+        let size = logo.size_vec2() * (row.width() / logo.size_vec2().x);
+        painter.image(
+            logo.id(),
+            Rect::from_min_size(Pos2::new(row.left(), row.center().y - size.y / 2.0), size),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            egui::Color32::WHITE,
         );
         let mut name = line(21.0, 36.0);
         if modified {

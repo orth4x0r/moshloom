@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### New icon and logo
+
+- The V of Visual with the dot of the i above it, which is also someone dancing with their arms up:
+  on the program, the windows and the taskbar, and in the name in the top bar. The icon has its own
+  drawing for the smallest sizes. The originals are SVGs in `assets/brand`;
+  `scripts/make_brand.py` makes the rest from them.
+
 ### The window works like Ableton Live
 
 - **Start show**, at the right of the top bar, is the only button a show needs: Autopilot on, the
