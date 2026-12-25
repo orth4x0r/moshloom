@@ -40,7 +40,7 @@ fn backdrop(q: vec2f, t: f32, hue: f32) -> vec3f {
   let hue = P(2);
   let grow = 1.0 + 0.10 * U.pulse + 0.08 * clamp(nrg, 0.0, 1.3);
   let r = (0.20 + 0.14 * P(1)) * grow;
-  let ang = t * (0.16 + 0.30 * clamp(U.bass, 0.0, 1.0));
+  let ang = t * 0.28 + 0.35 * clamp(U.bass, 0.0, 1.0);
   let ca = cos(ang);
   let sa = sin(ang);
   let breath = 0.5 + 0.5 * sin(t * 0.7);

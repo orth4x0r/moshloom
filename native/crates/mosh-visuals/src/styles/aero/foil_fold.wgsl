@@ -25,11 +25,11 @@
   // --- the sheet: one warped coordinate per crease family, `warp` making the folds flow.
   let warp = (melt_field(q * 0.75, t * 1.2) - 0.5) * (0.5 + 0.9 * nrg);
   // Family one, steep.
-  let u1 = (q.x * 1.05 + q.y * 0.30 + warp * 0.60 + t * 0.12) * 0.62 * scale;
+  let u1 = (q.x * 1.05 + q.y * 0.30 + warp * 0.60) * 0.62 * scale + t * 0.073;
   let f1 = abs(fract(u1) - 0.5) * 2.0;
   let s1 = select(-1.0, 1.0, fract(u1) > 0.5);
   // Family two, shallow and crossing.
-  let u2 = (q.y * 0.85 - q.x * 0.25 + warp * 0.42 - t * 0.09) * 0.47 * scale;
+  let u2 = (q.y * 0.85 - q.x * 0.25 + warp * 0.42) * 0.47 * scale - t * 0.041;
   let f2 = abs(fract(u2) - 0.5) * 2.0;
   let s2 = select(-1.0, 1.0, fract(u2) > 0.5);
 

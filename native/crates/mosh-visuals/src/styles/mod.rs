@@ -6,17 +6,19 @@
 //! | Sigil + Smear | `cyber` | S-cyber |
 //! | Chrome + Glass + Aura + Fold | `aero` | S-aero |
 //! | Hyper + Wave | `novel` | S-novel |
+//! | Depth + Light | `club` | S-club |
 //!
-//! Twenty-two abstract and mathematical scenes in eight packs. The palette is contemporary abstract
+//! Thirty abstract and mathematical scenes in ten packs. The palette is contemporary abstract
 //! digital art — chrome sigil linework, liquid metal, iridescent foil, gradient meshes, glass
 //! dispersion, silk, topographic contours, sorted streaks, plus non-Euclidean Poincaré / Kleinian
 //! geometry, 4D Hopf fibrations, spectral Chladni cymatics, aperiodic quasicrystals, and analytical
 //! curl tensor streamlines — and there is deliberately nothing retro-literal in here: no synthwave
 //! grid or sun, no CRT, no scanlines, no VHS, no glyph rain, no pixel font, no hills, globes or skies.
 //! The look is carried by `paint.wgsl` (shared chrome, iridescence, grain and the highlight shoulder)
-//! and by the per-scene bodies; `tests/styles_cyber.rs`, `tests/styles_aero.rs`, and
-//! `tests/styles_novel.rs` hold all packs to lit, beat-reactive, unclipped pixels and to the 0.5 ms
-//! budget.
+//! and by the per-scene bodies; `tests/styles_cyber.rs`, `tests/styles_aero.rs`,
+//! `tests/styles_novel.rs` and `tests/styles_club.rs` hold all packs to lit, beat-reactive, unclipped
+//! pixels and to their time
+//! budget (0.5 ms, or 1 ms for the ray-marched Depth pack).
 //!
 //! A style scene's `body` is WGSL written on top of [`prelude`]: the native scene prelude
 //! (`scenes/prelude.wgsl`: `U`, `lut`, `mel`, `melh`, `XY`, `h1`, `h2`, the five inputs palT,
@@ -27,6 +29,7 @@
 //! `text`, `particles`); `tests/styles.rs` checks this and compiles every body.
 
 pub mod aero;
+pub mod club;
 pub mod cyber;
 pub mod novel;
 
@@ -37,7 +40,8 @@ pub struct StyleScene {
     pub id: &'static str,
     /// Display name.
     pub name: &'static str,
-    /// Pack name shown in the browser ("Sigil", "Smear", "Chrome", "Glass", "Aura", "Fold", "Hyper", "Wave").
+    /// Pack name shown in the browser ("Sigil", "Smear", "Chrome", "Glass", "Aura", "Fold", "Hyper", "Wave",
+    /// "Depth", "Light").
     pub pack: &'static str,
     /// What `p0..p7` mean for this scene (shown in the clip editor).
     pub params: [&'static str; 8],
@@ -51,6 +55,7 @@ pub fn all() -> impl Iterator<Item = &'static StyleScene> {
         .iter()
         .chain(aero::SCENES.iter())
         .chain(novel::SCENES.iter())
+        .chain(club::SCENES.iter())
 }
 
 /// The prelude a style body is compiled on: the scene prelude with `p0..p7` readable.

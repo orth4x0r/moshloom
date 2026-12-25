@@ -76,7 +76,7 @@ fn reflect_env(n: vec3f) -> vec3f {
   let gloss = P(7);
   let nrg = energy();
   let grow = 1.0 + 0.12 * U.pulse + 0.10 * clamp(nrg, 0.0, 1.0);
-  let ang = t * (0.22 + 0.5 * flow);
+  let ang = t * 0.47 + 1.4 * flow;
   let ca = cos(ang);
   let sa = sin(ang);
   let breath = sin(t * 0.5);

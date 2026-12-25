@@ -83,3 +83,93 @@ fn style_scenes_draw_with_the_default_palette() {
         .expect("draw");
     gpu.wait_frame(rec.submit());
 }
+
+/// The level, the bands and the kick move every control all night. A scene that multiplies its clock
+/// by one of them looks right in the first minute, and an hour later is thrown across the picture on
+/// every beat. The same small move must change the picture about as much late as early.
+#[test]
+fn an_hour_in_the_music_does_not_throw_the_picture() {
+    use mosh_core::{AnalysisFrame, ClipParams};
+    use mosh_render::{FrameRecorder, Gpu, GpuPreference, LayerTarget};
+    use mosh_visuals::scenes::Scenes;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Nudge {
+        Control(usize),
+        Bass,
+        Mid,
+        Beat,
+    }
+    const NUDGES: [Nudge; 9] = [
+        Nudge::Control(1),
+        Nudge::Control(3),
+        Nudge::Control(4),
+        Nudge::Control(5),
+        Nudge::Control(6),
+        Nudge::Control(7),
+        Nudge::Bass,
+        Nudge::Mid,
+        Nudge::Beat,
+    ];
+
+    let gpu = Gpu::new(GpuPreference::Integrated).expect("a Vulkan device");
+    let mut scenes = Scenes::new(&gpu).expect("scenes");
+    let dst = LayerTarget::new(&gpu, 160, 90);
+    let mut shot = |id: &str, clock: f32, ppq: f64, nudge: Option<Nudge>| -> Vec<u8> {
+        let mut params = ClipParams {
+            p: [0.65, 0.55, 0.12, 0.45, 0.60, 0.65, 0.60, 0.35],
+            palette: 3,
+            seed: 7,
+        };
+        let mut frame = AnalysisFrame {
+            ppq,
+            beat_phase: 0.4,
+            playing: true,
+            tempo_bpm: 120.0,
+            bands: [0.5, 0.4, 0.33],
+            mel: [0.4; 24],
+            ..AnalysisFrame::default()
+        };
+        match nudge {
+            Some(Nudge::Control(index)) => params.p[index] += 0.03,
+            Some(Nudge::Bass) => frame.bands[0] += 0.03,
+            Some(Nudge::Mid) => frame.bands[1] += 0.03,
+            Some(Nudge::Beat) => frame.beat_phase -= 0.01,
+            None => {}
+        }
+        let mut rec = FrameRecorder::new(&gpu);
+        scenes
+            .draw_clocked(&mut rec, &dst, id, &frame, &params, clock, clock)
+            .unwrap_or_else(|error| panic!("draw {id}: {error}"));
+        gpu.wait_frame(rec.submit());
+        gpu.read_back(&dst)
+    };
+
+    let mut thrown = Vec::new();
+    for scene in styles::all() {
+        // The most a nudge changes a pixel channel on average, over several moments: a scene is not
+        // equally busy at all of them.
+        let mut worst = |start: f32, ppq: f64| -> [f32; NUDGES.len()] {
+            let mut out = [0.0f32; NUDGES.len()];
+            for moment in 0..4 {
+                let clock = start + moment as f32 * 1.7;
+                let before = shot(scene.id, clock, ppq, None);
+                for (slot, nudge) in out.iter_mut().zip(NUDGES) {
+                    let after = shot(scene.id, clock, ppq, Some(nudge));
+                    let sum: u64 =
+                        before.iter().zip(&after).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+                    *slot = slot.max(sum as f32 / before.len() as f32);
+                }
+            }
+            out
+        };
+        let early = worst(3.0, 8.0);
+        let late = worst(3_600.0, 7_200.0);
+        for ((early, late), nudge) in early.iter().zip(late).zip(NUDGES) {
+            if late > early * 2.0 + 1.0 {
+                thrown.push(format!("{} {nudge:?}: {early:.1} early, {late:.1} late", scene.id));
+            }
+        }
+    }
+    assert!(thrown.is_empty(), "thrown by the music an hour in:\n{}", thrown.join("\n"));
+}
