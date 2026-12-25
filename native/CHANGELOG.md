@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Effects land where they are dropped
+
+- **Drag an effect onto a layer's header** and every clip of that layer gets it. On an empty layer
+  it becomes an Adjustment layer with that effect in every scene, so one drop of Datamosh on the
+  top layer moshes all the layers below it, starting with the scene that is playing.
+- **An empty slot or lane of an Adjustment layer takes an effect too**: it makes a clip that is only
+  that effect. Where an effect has no picture to work on, the status line says where to drop it.
+- Dropping an effect a clip already has is no longer an error: one turned down to zero comes back up,
+  and otherwise the status line says it is there.
+
 ### New icon and logo
 
 - A V made of clips in the Session's grid; the lit one is the dot of the i. It is on the program,

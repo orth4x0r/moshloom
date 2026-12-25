@@ -558,6 +558,32 @@ fn layer_identity(
         state.confirm_delete_layer = Some(index);
     }
 
+    // An effect dropped anywhere on the header, its buttons included, is for the whole layer. The
+    // buttons lie over the header's own click area, so the pointer is tested against the rect.
+    if ui.rect_contains_pointer(rect)
+        && let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
+        && let DragPayload::Effect(kind) = payload.as_ref()
+    {
+        if model.layer_takes_effect(index) {
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS,
+                Stroke::new(2.0, theme::PURPLE),
+                StrokeKind::Inside,
+            );
+        }
+        if ui.input(|input| input.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            state.selected_layer = index;
+            state.selected_empty_cell = None;
+            state.detail_tab = DetailTab::Clip;
+            out.push(Command::DropEffectOnLayer {
+                layer: index,
+                kind: *kind,
+            });
+        }
+    }
+
     header.context_menu(|ui| {
         if ui.button(format!("Inspect Layer {}", index + 1)).clicked() {
             state.selected_layer = index;
@@ -1150,7 +1176,9 @@ fn slot(
     );
     let clip = clip.and_then(|id| model.clip(id));
     let dropping = response.dnd_hover_payload::<DragPayload>().is_some_and(|p| {
-        clip.is_some() || !matches!(p.as_ref(), DragPayload::Effect(_))
+        clip.is_some()
+            || !matches!(p.as_ref(), DragPayload::Effect(_))
+            || model.takes_effect_clip(layer)
     });
     // A narrow column cuts a long name short: the whole of it is one hover away.
     let response = match clip {
@@ -1290,7 +1318,7 @@ fn slot(
                 }
             }
         });
-        drop_on(&response, state, layer, scene, None, out);
+        drop_on(&response, state, layer, scene, out);
         return;
     };
 
@@ -1310,12 +1338,18 @@ fn slot(
 
     // The clip's picture fills its slot. At rest it is held back a little, so that what plays is
     // the brightest thing in the grid.
-    let texture = state.thumbs.get(
-        ui.ctx(),
-        clip_slot(clip.id),
-        &clip.visualizer,
-        &thumb_params(clip),
-    );
+    // On an Adjustment layer there is none: only the clip's effects are used.
+    let adjusts = kind == LayerKind::Adjustment;
+    let texture = if adjusts {
+        None
+    } else {
+        state.thumbs.get(
+            ui.ctx(),
+            clip_slot(clip.id),
+            &clip.visualizer,
+            &thumb_params(clip),
+        )
+    };
     match texture {
         Some(texture) => {
             let tint = if live || hot || selected { 255 } else { 176 };
@@ -1334,7 +1368,10 @@ fn slot(
             painter.rect_filled(
                 rect,
                 theme::RADIUS,
-                theme::dimmed(theme::clip_color(&clip.visualizer), keep),
+                theme::dimmed(
+                    if adjusts { theme::PURPLE } else { theme::clip_color(&clip.visualizer) },
+                    keep,
+                ),
             );
         }
     }
@@ -1401,6 +1438,8 @@ fn slot(
             None => "queued".to_string(),
         };
         queued_label.as_str()
+    } else if adjusts {
+        "effects"
     } else {
         crate::editor::model::catalog_entry(&clip.visualizer)
             .map_or(clip.visualizer.as_str(), |entry| entry.name)
@@ -1497,7 +1536,7 @@ fn slot(
         if response.drag_started() {
             response.dnd_set_drag_payload(DragPayload::Cell { layer, scene });
         }
-        drop_on(&response, state, layer, scene, Some(clip.id), out);
+        drop_on(&response, state, layer, scene, out);
         response.context_menu(|ui| {
             if ui.button("Launch Clip").clicked() {
                 out.push(Command::Launch { layer, scene });
@@ -1565,7 +1604,6 @@ fn drop_on(
     state: &mut EditorUi,
     layer: usize,
     scene: usize,
-    clip_id: Option<mosh_core::ClipId>,
     out: &mut Vec<Command>,
 ) {
     let Some(payload) = response.dnd_release_payload::<DragPayload>() else {
@@ -1593,10 +1631,14 @@ fn drop_on(
             }
         }
         DragPayload::Effect(kind) => {
-            if let Some(clip) = clip_id {
-                out.push(Command::SelectClip(Some(clip)));
-                out.push(Command::AddEffect { clip, kind: *kind });
-            }
+            state.selected_empty_cell = None;
+            state.selected_layer = layer;
+            state.detail_tab = DetailTab::Clip;
+            out.push(Command::DropEffectOnSlot {
+                layer,
+                scene,
+                kind: *kind,
+            });
         }
     }
 }

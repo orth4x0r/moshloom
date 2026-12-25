@@ -1112,3 +1112,97 @@ fn set_transform_react_sanitizes_coalesces_undo_and_saves_in_presets() {
 }
 
 
+
+/// A new layer over the default show, for the effect drops: layer 3, empty, index 2.
+fn show_with_an_empty_layer() -> EditorModel {
+    let mut model = EditorModel::new(default_project());
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    model.apply(Command::AddLayer).expect("add layer");
+    model
+}
+
+#[test]
+fn an_effect_on_an_empty_layers_header_covers_every_scene_and_starts_at_once() {
+    let kind = EffectKind::Mosh;
+    let mut model = show_with_an_empty_layer();
+    let before = model.project().clone();
+    let mut status = Status::default();
+    status.playing[0] = before.session.scenes[4].cells[0];
+    status.scene[0] = Some(4);
+    model.set_status(status);
+
+    let outcome = model.apply(Command::DropEffectOnLayer { layer: 2, kind }).expect("drop");
+    assert_eq!(outcome.launch, Some(ControlEvent::LaunchClip { layer: 2, scene: 4 }));
+    let grid = &model.project().session;
+    assert_eq!(grid.layers[2].kind, LayerKind::Adjustment);
+    assert_eq!((grid.layers[2].blend, grid.layers[2].opacity), (BlendMode::Normal, 1.0));
+    let id = grid.scenes[0].cells[2].expect("a clip");
+    assert!(grid.scenes.iter().all(|row| row.cells[2] == Some(id)), "one clip in every scene");
+    let clip = model.clip(id).expect("clip");
+    assert_eq!(clip.name, "Datamosh");
+    assert_eq!(clip.effects, [EffectSlot { kind, amount: 0.5, param: 0.0 }]);
+
+    // A second effect stacks on that same clip, and each drop is one undo step.
+    model
+        .apply(Command::DropEffectOnLayer { layer: 2, kind: EffectKind::Echo })
+        .expect("second drop");
+    assert_eq!(model.clip(id).expect("clip").effects.len(), 2);
+    model.apply(Command::Undo).expect("undo");
+    model.apply(Command::Undo).expect("undo");
+    assert_eq!(*model.project(), before);
+}
+
+#[test]
+fn an_effect_on_a_full_layers_header_goes_on_all_its_clips() {
+    let mut model = EditorModel::new(default_project());
+    let kind = EffectKind::Vhs;
+    let outcome = model.apply(Command::DropEffectOnLayer { layer: 1, kind }).expect("drop");
+    assert!(outcome.project_changed && outcome.launch.is_none());
+    for row in &model.project().session.scenes {
+        let clip = model.clip(row.cells[1].expect("filled")).expect("clip");
+        assert_eq!(clip.effects.iter().filter(|slot| slot.kind == kind).count(), 1);
+    }
+    // Again: nothing to add, and nothing that was set is touched.
+    let outcome = model.apply(Command::DropEffectOnLayer { layer: 1, kind }).expect("again");
+    assert!(!outcome.project_changed);
+    assert!(model.message().is_some_and(|text| text.contains("already")));
+}
+
+#[test]
+fn an_effect_on_an_empty_slot_or_lane() {
+    let kind = EffectKind::Mosh;
+    let mut model = show_with_an_empty_layer();
+    model.apply(Command::DropEffectOnSlot { layer: 2, scene: 1, kind }).expect("slot");
+    let grid = &model.project().session;
+    assert_eq!(grid.layers[2].kind, LayerKind::Adjustment);
+    assert_eq!(grid.scenes.iter().filter(|row| row.cells[2].is_some()).count(), 1);
+
+    // On an empty lane: four bars from the bar line under the pointer.
+    let mut model = show_with_an_empty_layer();
+    model
+        .apply(Command::DropEffectOnLane { lane: 2, ppq: 9.0, snap: true, kind })
+        .expect("lane");
+    let block = lane(&model, 2)[0];
+    assert_eq!((block.start_ppq, block.end_ppq), (8.0, 24.0));
+
+    // That block is not in the Session, where the layer is still empty: the header fills it there.
+    model.apply(Command::DropEffectOnLayer { layer: 2, kind }).expect("header");
+    assert!(model.project().session.scenes.iter().all(|row| row.cells[2].is_some()));
+    assert_eq!(lane(&model, 2).len(), 1);
+
+    // A layer of pictures has no picture in its empty slot: it says so and changes nothing.
+    let mut model = show_with_an_empty_layer();
+    model.apply(Command::ClearCell { layer: 1, scene: 0 }).expect("clear");
+    let before = model.project().clone();
+    let outcome = model.apply(Command::DropEffectOnSlot { layer: 1, scene: 0, kind }).expect("drop");
+    assert!(!outcome.project_changed);
+    assert_eq!(*model.project(), before);
+    assert!(model.message().is_some_and(|text| text.contains("needs a picture")));
+
+    // An effect turned down to nothing comes back up when it is dropped again.
+    let clip = model.project().session.scenes[1].cells[1].expect("clip");
+    let index = model.clip(clip).unwrap().effects.iter().position(|s| s.kind == kind).expect("mosh");
+    model.apply(Command::SetEffect { clip, index, amount: 0.0, param: 0.0 }).expect("down");
+    model.apply(Command::DropEffectOnSlot { layer: 1, scene: 1, kind }).expect("drop");
+    assert_eq!(model.clip(clip).unwrap().effects[index].amount, 0.5);
+}

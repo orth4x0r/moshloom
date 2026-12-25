@@ -742,6 +742,83 @@ fn a_visualizer_dragged_from_the_browser_becomes_a_clip() {
     );
 }
 
+/// Drag Datamosh, the first row of the FX browser, to `to`; the commands of the whole gesture.
+fn drag_datamosh(harness: &mut Harness, model: &EditorModel, to: Pos2) -> Vec<Command> {
+    harness.state.browser_tab = mosh_app::editor::ui::BrowserTab::Fx;
+    harness.idle(model);
+    let from = harness
+        .idle(model)
+        .texts
+        .iter()
+        .find(|item| item.text == "Datamosh" && item.rect.left() < theme::RAIL + 60.0)
+        .expect("the Datamosh row")
+        .rect
+        .center();
+    let mut commands = harness.pointer(model, from, None).commands;
+    commands.extend(harness.pointer(model, from, Some(true)).commands);
+    for step in 1..=5 {
+        let pos = from + (to - from) * (step as f32 / 5.0);
+        commands.extend(harness.pointer(model, pos, None).commands);
+    }
+    commands.extend(harness.pointer(model, to, Some(false)).commands);
+    commands
+}
+
+/// An effect lands wherever it is dropped: a clip, an empty slot of an Adjustment layer, a layer
+/// header (on its bare parts and on its buttons), and the empty part of a lane.
+#[test]
+fn an_effect_dragged_from_the_browser_lands_on_slots_headers_and_lanes() {
+    let kind = EffectKind::Mosh;
+    let mut model = demo_project();
+    model.apply(Command::SelectView(View::Session)).expect("session");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.idle(&model);
+    harness.idle(&model);
+
+    for (layer, scene) in [(0, 0), (2, 0)] {
+        let slot = slot_rect(&harness, layer, scene).center();
+        assert_eq!(
+            drag_datamosh(&mut harness, &model, slot),
+            vec![Command::DropEffectOnSlot { layer, scene, kind }]
+        );
+    }
+    model
+        .apply(Command::DropEffectOnSlot { layer: 2, scene: 0, kind })
+        .expect("the drop applies");
+    let id = model.project().session.scenes[0].cells[2].expect("a clip in the empty slot");
+    assert_eq!(model.clip(id).expect("clip").effects.len(), 1);
+
+    let header = *harness.state.header_probe.iter().find(|h| h.layer == 2).expect("header");
+    for at in [header.planned.badge.center(), header.planned.kind.center(), header.column.min + Vec2::new(2.0, 4.0)] {
+        assert_eq!(
+            drag_datamosh(&mut harness, &model, at),
+            vec![Command::DropEffectOnLayer { layer: 2, kind }],
+            "dropped at {at:?}"
+        );
+    }
+
+    model.apply(Command::SelectView(View::Arrangement)).expect("arrangement");
+    let mut harness = Harness::new((1280.0, 800.0));
+    harness.state.follow = false;
+    harness.idle(&model);
+    // Lane 3, the Adjustment layer, in its empty first bar.
+    let lane = Pos2::new(LEFT + 178.0 + 14.0 * 2.0, theme::TOP_BAR + 44.0 + harness.state.lane_h * 2.5);
+    let commands = drag_datamosh(&mut harness, &model, lane);
+    assert!(
+        matches!(commands[..], [Command::DropEffectOnLane { lane: 2, .. }]),
+        "{commands:?}"
+    );
+    let blocks = model.project().arrangement.lanes[2].len();
+    model.apply(commands[0].clone()).expect("the drop applies");
+    assert_eq!(model.project().arrangement.lanes[2].len(), blocks + 1);
+
+    let header = *harness.state.header_probe.iter().find(|h| h.layer == 2).expect("header");
+    assert_eq!(
+        drag_datamosh(&mut harness, &model, header.planned.badge.center()),
+        vec![Command::DropEffectOnLayer { layer: 2, kind }]
+    );
+}
+
 /// A layer header's controls stay inside their column and off each other, with any number of
 /// layers, in both views, at the sizes the window is actually used at. 833 points wide is the
 /// control window on the reference laptop (58% of a 2560 px panel at 175%), where the first

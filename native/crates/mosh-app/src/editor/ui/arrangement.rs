@@ -821,7 +821,23 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 {
                     let ppq = axis.ppq(pos.x).max(0.0);
                     match payload.as_ref() {
-                        DragPayload::Source(..) => {
+                        DragPayload::Effect(_) if hit_span(spans, ppq, edge).is_some() => {
+                            if let Some((index, _)) = hit_span(spans, ppq, edge) {
+                                let span = spans[index];
+                                let target = Rect::from_min_max(
+                                    Pos2::new(axis.x(span.start_ppq), body.top() + 3.0),
+                                    Pos2::new(axis.x(span.end_ppq) - 1.0, body.bottom() - 3.0),
+                                );
+                                painter.rect_stroke(
+                                    target,
+                                    theme::RADIUS,
+                                    Stroke::new(2.0, theme::PURPLE),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        DragPayload::Effect(_) if !model.takes_effect_clip(lane) => {}
+                        DragPayload::Source(..) | DragPayload::Effect(_) => {
                             let start = if snap {
                                 ppq_at_bar(sig_map, bars_at(sig_map, ppq).floor())
                             } else {
@@ -843,21 +859,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                                 Stroke::new(1.5, theme::ACCENT),
                                 StrokeKind::Inside,
                             );
-                        }
-                        DragPayload::Effect(_) => {
-                            if let Some((index, _)) = hit_span(spans, ppq, edge) {
-                                let span = spans[index];
-                                let target = Rect::from_min_max(
-                                    Pos2::new(axis.x(span.start_ppq), body.top() + 3.0),
-                                    Pos2::new(axis.x(span.end_ppq) - 1.0, body.bottom() - 3.0),
-                                );
-                                painter.rect_stroke(
-                                    target,
-                                    theme::RADIUS,
-                                    Stroke::new(2.0, theme::PURPLE),
-                                    StrokeKind::Inside,
-                                );
-                            }
                         }
                         DragPayload::Cell { .. } => {}
                     }
@@ -882,12 +883,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                             });
                         }
                         DragPayload::Effect(kind) => {
-                            if let Some((index, _)) = hit_span(spans, ppq, edge) {
-                                let clip = spans[index].clip;
-                                state.selected_layer = lane;
-                                out.push(Command::SelectSpan(SpanRef { lane, index }));
-                                out.push(Command::AddEffect { clip, kind: *kind });
-                            }
+                            state.selected_layer = lane;
+                            out.push(Command::DropEffectOnLane {
+                                lane,
+                                ppq,
+                                snap,
+                                kind: *kind,
+                            });
                         }
                         DragPayload::Cell { .. } => {}
                     }

@@ -444,10 +444,10 @@ fn draw_fx(
 ) {
     let selected = model.selected_clip();
     if selected.is_none() {
-        hint(ui, "Drag any FX card onto a Session slot, or select a clip first.");
+        hint(ui, "Drag any FX onto a clip, a slot or a layer header, or select a clip first.");
         ui.add_space(4.0);
     } else {
-        hint(ui, "Click to switch on the selected clip, or drag onto any slot.");
+        hint(ui, "Click to switch on the selected clip, or drag onto any clip or layer.");
         ui.add_space(4.0);
     }
     let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(filter);

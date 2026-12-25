@@ -25,6 +25,7 @@ use mosh_core::{
 use mosh_visuals::catalog::VisualizerEntry;
 
 use crate::core::Status;
+use crate::editor::ui::widgets::fx_name;
 
 /// The most layers a project can hold: the compositor's one-pass stack, and the APC mini's
 /// eight pad columns.
@@ -224,6 +225,27 @@ pub enum Command {
     },
     AddEffect {
         clip: ClipId,
+        kind: EffectKind,
+    },
+    /// An effect was dropped on a session slot. The clip in it gets the effect. An empty slot
+    /// of an Adjustment layer gets a clip that is only that effect, and so does one of a layer
+    /// with nothing in it yet, which becomes an Adjustment layer.
+    DropEffectOnSlot {
+        layer: usize,
+        scene: usize,
+        kind: EffectKind,
+    },
+    /// An effect was dropped on a lane of the arrangement: as on a slot, at `ppq`.
+    DropEffectOnLane {
+        lane: usize,
+        ppq: f64,
+        snap: bool,
+        kind: EffectKind,
+    },
+    /// An effect was dropped on a layer's header: every clip of the layer gets it. A layer with
+    /// no clips gets one that is only that effect, in every scene (or along the arrangement).
+    DropEffectOnLayer {
+        layer: usize,
         kind: EffectKind,
     },
     RemoveEffect {
@@ -1029,12 +1051,121 @@ impl EditorModel {
                 if clip.effects.iter().any(|slot| slot.kind == kind) {
                     return Err(EditorError::DuplicateEffect(kind));
                 }
-                clip.effects.push(EffectSlot {
-                    kind,
-                    amount: 0.5,
-                    param: if kind == EffectKind::Mosh { 0.0 } else { 0.5 },
-                });
+                clip.effects.push(new_effect(kind));
                 Ok(EditorOutcome::changed())
+            }
+            Command::DropEffectOnSlot { layer, scene, kind } => {
+                self.check_slot(layer, scene)?;
+                let there = self.project.session.scenes[scene].cells[layer];
+                if there.is_none() && !self.takes_effect_clip(layer) {
+                    self.note_no_picture(layer, kind);
+                    return Ok(EditorOutcome::default());
+                }
+                self.selected_scene = Some(scene);
+                self.selected_span = None;
+                if let Some(clip) = there {
+                    return self.put_effect(&[clip], kind);
+                }
+                self.make_adjustment(layer, kind)?;
+                let clip = self.add_effect_clip(kind);
+                self.project.session.scenes[scene].cells[layer] = Some(clip);
+                self.selected = Some(clip);
+                Ok(EditorOutcome {
+                    launch: self.launch_beside_playing(layer, Some(scene)),
+                    ..EditorOutcome::changed()
+                })
+            }
+            Command::DropEffectOnLane {
+                lane,
+                ppq,
+                snap,
+                kind,
+            } => {
+                if lane >= self.lane_count() {
+                    return Err(EditorError::BadLane(lane));
+                }
+                let under = self.project.arrangement.lanes.get(lane).and_then(|spans| {
+                    spans
+                        .iter()
+                        .position(|span| span.start_ppq <= ppq && ppq < span.end_ppq)
+                        .map(|index| (index, spans[index].clip))
+                });
+                if let Some((index, clip)) = under {
+                    self.selected_span = Some(SpanRef { lane, index });
+                    return self.put_effect(&[clip], kind);
+                }
+                if !self.takes_effect_clip(lane) {
+                    self.note_no_picture(lane, kind);
+                    return Ok(EditorOutcome::default());
+                }
+                self.make_adjustment(lane, kind)?;
+                let sig_map = &self.project.arrangement.sig_map;
+                let start = if snap {
+                    ppq_at_bar(sig_map, bars_at(sig_map, ppq.max(0.0)).floor())
+                } else {
+                    ppq.max(0.0)
+                };
+                let end = start + bar_len_at(sig_map, start) * 4.0;
+                self.place_effect_clip(lane, kind, start, end);
+                Ok(EditorOutcome::changed())
+            }
+            Command::DropEffectOnLayer { layer, kind } => {
+                self.layer_mut(layer)?;
+                let mut clips = self.layer_clips(layer);
+                if self.project.session.layers[layer].kind == LayerKind::Adjustment {
+                    // Only what this view shows: with nothing here, a block in the other view
+                    // must not swallow the drop.
+                    let arranged = self.view == View::Arrangement;
+                    let project = &self.project;
+                    clips.retain(|id| {
+                        if arranged {
+                            let lane = project.arrangement.lanes.get(layer);
+                            lane.into_iter().flatten().any(|span| span.clip == *id)
+                        } else {
+                            let mut rows = project.session.scenes.iter();
+                            rows.any(|row| row.cells.get(layer) == Some(&Some(*id)))
+                        }
+                    });
+                }
+                if !clips.is_empty() {
+                    if !self.selected.is_some_and(|id| clips.contains(&id)) {
+                        self.selected_span = None;
+                    }
+                    return self.put_effect(&clips, kind);
+                }
+                if !self.takes_effect_clip(layer) {
+                    self.note_no_picture(layer, kind);
+                    return Ok(EditorOutcome::default());
+                }
+                self.make_adjustment(layer, kind)?;
+                if self.view == View::Arrangement {
+                    let end = self
+                        .project
+                        .arrangement
+                        .lanes
+                        .iter()
+                        .flatten()
+                        .map(|span| span.end_ppq)
+                        .fold(bar_len_at(&self.project.arrangement.sig_map, 0.0) * 4.0, f64::max);
+                    self.place_effect_clip(layer, kind, 0.0, end);
+                    return Ok(EditorOutcome::changed());
+                }
+                // The same clip in every scene, so that it stays on whichever one plays, and one
+                // slider changes it for all of them.
+                if self.project.session.scenes.is_empty() {
+                    self.apply_command(Command::AddScene)?;
+                }
+                let clip = self.add_effect_clip(kind);
+                for scene in 0..self.project.session.scenes.len() {
+                    self.check_slot(layer, scene)?;
+                    self.project.session.scenes[scene].cells[layer] = Some(clip);
+                }
+                self.selected = Some(clip);
+                self.selected_span = None;
+                Ok(EditorOutcome {
+                    launch: self.launch_beside_playing(layer, None),
+                    ..EditorOutcome::changed()
+                })
             }
             Command::RemoveEffect { clip, index } => {
                 let clip = self.clip_mut(clip)?;
@@ -1859,6 +1990,154 @@ impl EditorModel {
             .map_or(1, |id| id + 1)
     }
 
+    /// The clips of a layer, each once: its session column, then its lane.
+    fn layer_clips(&self, layer: usize) -> Vec<ClipId> {
+        let cells = self
+            .project
+            .session
+            .scenes
+            .iter()
+            .filter_map(|row| row.cells.get(layer).copied().flatten());
+        let spans = self.project.arrangement.lanes.get(layer).into_iter().flatten();
+        let mut clips = Vec::new();
+        for id in cells.chain(spans.map(|span| span.clip)) {
+            if !clips.contains(&id) && self.clip(id).is_some() {
+                clips.push(id);
+            }
+        }
+        clips
+    }
+
+    /// Can an empty place on this layer hold a clip that is only an effect? An Adjustment layer
+    /// can. A visualizer layer with nothing in it can become one, when there is a layer under it
+    /// to work on.
+    pub fn takes_effect_clip(&self, layer: usize) -> bool {
+        self.project.session.layers.get(layer).is_some_and(|info| match info.kind {
+            LayerKind::Adjustment => true,
+            LayerKind::Visualizer => layer > 0 && self.layer_clips(layer).is_empty(),
+            LayerKind::Overlay | LayerKind::Mask => false,
+        })
+    }
+
+    /// Does an effect dropped on this layer's header have somewhere to go?
+    pub fn layer_takes_effect(&self, layer: usize) -> bool {
+        self.takes_effect_clip(layer)
+            || (layer < self.project.session.layers.len() && !self.layer_clips(layer).is_empty())
+    }
+
+    /// Make sure `layer` is an Adjustment layer, and say what the drop did.
+    fn make_adjustment(&mut self, layer: usize, kind: EffectKind) -> Result<(), EditorError> {
+        let name = fx_name(kind);
+        let info = self.layer_mut(layer)?;
+        let changed = info.kind != LayerKind::Adjustment;
+        if changed {
+            info.kind = LayerKind::Adjustment;
+            info.blend = BlendMode::Normal;
+            info.opacity = 1.0;
+        }
+        let number = layer + 1;
+        self.note(if layer == 0 {
+            format!("{name} is on Layer 1, which has no layer below it to work on")
+        } else if changed {
+            format!("Layer {number} is now an Adjustment layer: {name} on every layer below it")
+        } else {
+            format!("{name} on every layer below Layer {number}")
+        });
+        Ok(())
+    }
+
+    fn note_no_picture(&mut self, layer: usize, kind: EffectKind) {
+        self.note_with(
+            NoteSeverity::Warn,
+            format!(
+                "{} needs a picture there: drop it on a clip of Layer {}, or on an Adjustment layer",
+                fx_name(kind),
+                layer + 1
+            ),
+        );
+    }
+
+    /// A clip that is only an effect, for an Adjustment layer: its picture is never drawn.
+    fn add_effect_clip(&mut self, kind: EffectKind) -> ClipId {
+        let mut clip = new_clip(self.next_clip_id(), "tunnel");
+        clip.name = fx_name(kind).to_string();
+        clip.effects = vec![new_effect(kind)];
+        clip.transition_in = Transition::default();
+        let id = clip.id;
+        self.project.clips.push(clip);
+        id
+    }
+
+    /// A block that is only an effect, on `lane`.
+    fn place_effect_clip(&mut self, lane: usize, kind: EffectKind, start_ppq: f64, end_ppq: f64) {
+        let clip = self.add_effect_clip(kind);
+        self.ensure_lanes();
+        let index = place_span(
+            &mut self.project.arrangement.lanes[lane],
+            ArrClip {
+                clip,
+                start_ppq,
+                end_ppq,
+            },
+        );
+        self.drop_orphans();
+        self.selected = Some(clip);
+        self.selected_span = Some(SpanRef { lane, index });
+    }
+
+    /// Put an effect on clips that do not have it, and select the first. One that is there but
+    /// turned down to nothing comes back up; one that is audible stays as it was set.
+    fn put_effect(
+        &mut self,
+        clips: &[ClipId],
+        kind: EffectKind,
+    ) -> Result<EditorOutcome, EditorError> {
+        let mut changed = 0usize;
+        for &id in clips {
+            let clip = self.clip_mut(id)?;
+            match clip.effects.iter_mut().find(|slot| slot.kind == kind) {
+                Some(slot) if slot.amount > 0.0 => continue,
+                Some(slot) => slot.amount = new_effect(kind).amount,
+                None => clip.effects.push(new_effect(kind)),
+            }
+            changed += 1;
+        }
+        if !self.selected.is_some_and(|id| clips.contains(&id)) {
+            self.selected = clips.first().copied();
+        }
+        let name = fx_name(kind);
+        let target = match clips {
+            [id] => self.clip(*id).map_or_else(String::new, |clip| format!("'{}'", clip.name)),
+            _ => format!("the {} clips of this layer", clips.len()),
+        };
+        if changed == 0 {
+            self.note(format!("{name} is already on {target}: set how much in the clip's devices"));
+            return Ok(EditorOutcome::default());
+        }
+        self.note(format!("{name} on {target}"));
+        Ok(EditorOutcome::changed())
+    }
+
+    /// The launch that makes a new effect clip work at once: when the other layers are playing a
+    /// scene, this layer is not playing, and the clip is in that scene (`only`: the one scene it
+    /// is in; `None`: it is in all of them).
+    fn launch_beside_playing(&self, layer: usize, only: Option<usize>) -> Option<ControlEvent> {
+        if self.view == View::Arrangement || self.status.playing.get(layer)?.is_some() {
+            return None;
+        }
+        let scene = self
+            .status
+            .playing
+            .iter()
+            .zip(&self.status.scene)
+            .filter(|(playing, _)| playing.is_some())
+            .filter_map(|(_, scene)| scene.map(usize::from))
+            .find(|&scene| {
+                scene < self.project.session.scenes.len() && only.is_none_or(|only| only == scene)
+            })?;
+        Some(ControlEvent::LaunchClip { layer, scene })
+    }
+
     /// The clip a source names, creating it when the source is a visualizer or a preset.
     fn resolve_source(&mut self, source: ClipSource) -> Result<ClipId, EditorError> {
         match source {
@@ -2114,6 +2393,15 @@ fn default_media(visualizer: &str) -> Option<String> {
 /// neutral at 0, where a drawn scene's start in the middle.
 fn shows_a_picture(visualizer: &str) -> bool {
     matches!(visualizer, "overlay" | "camera")
+}
+
+/// An effect as it comes out of the browser: halfway up.
+fn new_effect(kind: EffectKind) -> EffectSlot {
+    EffectSlot {
+        kind,
+        amount: 0.5,
+        param: if kind == EffectKind::Mosh { 0.0 } else { 0.5 },
+    }
 }
 
 /// A fresh clip of `visualizer`: the look in the middle of its range, a light beat pulse, and a
