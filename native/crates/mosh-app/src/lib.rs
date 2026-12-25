@@ -12,6 +12,7 @@
 //! | [`monitor`] | which monitor the stage takes and where both windows go, from whatever monitors exist |
 //! | [`preview`] | the stage preview and clip thumbnails: sizes, rate, the offscreen readbacks |
 //! | [`shell`] | the winit event loop, the two windows and the render thread |
+pub mod background;
 pub mod budget;
 pub mod core;
 pub mod editor;

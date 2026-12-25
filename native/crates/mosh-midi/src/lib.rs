@@ -223,17 +223,6 @@ impl Controller {
         &self.port_name
     }
 
-    /// Checks whether this controller's MIDI input port is still enumerated by the OS
-    /// (used to detect USB unplug/replug without blocking).
-    pub fn is_port_present(&self) -> bool {
-        if self.port_name.is_empty() {
-            return true;
-        }
-        port_names()
-            .map(|names| names.iter().any(|n| n == &self.port_name))
-            .unwrap_or(false)
-    }
-
     /// Every control event received since the last call.
     pub fn poll(&mut self) -> Vec<ControlEvent> {
         let mut events = Vec::new();

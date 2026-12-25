@@ -103,6 +103,17 @@ enum LayerTexture {
     Hap(Box<HapTexture>),
 }
 
+impl LayerTexture {
+    fn is_pending(&self) -> bool {
+        match self {
+            LayerTexture::Bgra(video) => video.is_pending(),
+            LayerTexture::Hap(hap) => {
+                hap.color.is_pending() || hap.alpha.as_ref().is_some_and(VideoTexture::is_pending)
+            }
+        }
+    }
+}
+
 struct HapTexture {
     color: VideoTexture,
     alpha: Option<VideoTexture>,
@@ -117,6 +128,8 @@ struct OverlaySlot {
     active: bool,
     /// Set by `set_frame`/`set_hap_frame` and consumed by `clear_if_stale` / `draw_transformed`.
     fresh: bool,
+    /// Which picture the texture holds (see [`OverlayLayer::keep_frame`]).
+    picture: Option<u64>,
 }
 
 impl OverlaySlot {
@@ -125,6 +138,7 @@ impl OverlaySlot {
             texture,
             active: true,
             fresh: true,
+            picture: None,
         }
     }
 }
@@ -186,6 +200,40 @@ impl OverlayLayer {
         }
     }
 
+    /// Show the picture `layer` already holds, when that is `picture`. Returns `false` when it holds
+    /// another one, which then has to be handed over ([`Self::set_frame`], [`Self::set_hap_frame`])
+    /// and named with [`Self::name_frame`].
+    ///
+    /// A photo is one picture for as long as it plays and a 30 fps video changes on every second
+    /// frame of the stage: without this they are copied to the GPU again on each of them.
+    pub fn keep_frame(&mut self, layer: usize, picture: u64) -> bool {
+        let Some(Some(slot)) = self.layers.get_mut(layer) else {
+            return false;
+        };
+        // A copy that no frame has taken yet belongs to one frame's staging buffer: hand it over
+        // again, for the frame being drawn now.
+        if slot.picture != Some(picture) || slot.texture.is_pending() {
+            return false;
+        }
+        slot.active = true;
+        slot.fresh = true;
+        true
+    }
+
+    /// Say which picture was just handed over for `layer`.
+    pub fn name_frame(&mut self, layer: usize, picture: u64) {
+        if let Some(Some(slot)) = self.layers.get_mut(layer) {
+            slot.picture = Some(picture);
+        }
+    }
+
+    /// A frame was lost, and maybe the copies in it: every picture has to be handed over again.
+    pub fn forget_frames(&mut self) {
+        for slot in self.layers.iter_mut().flatten() {
+            slot.picture = None;
+        }
+    }
+
     /// Hand over this frame's video picture for `layer` (BGRA8, `width * height * 4` bytes,
     /// rows tightly packed). Called by the app before `Visuals::draw_layer`.
     ///
@@ -225,6 +273,7 @@ impl OverlayLayer {
         let LayerTexture::Bgra(video) = &mut slot.texture else {
             unreachable!("the texture was created as Bgra just above");
         };
+        slot.picture = None;
         video.upload(gpu, width, height, bgra)?;
         slot.active = true;
         slot.fresh = true;
@@ -296,6 +345,7 @@ impl OverlayLayer {
         let LayerTexture::Hap(hap) = &mut slot.texture else {
             unreachable!("the textures were created as Hap just above");
         };
+        slot.picture = None;
         hap.color.upload_plane(gpu, format, width, height, data)?;
         match (alpha, hap.alpha.as_mut()) {
             (Some(data), Some(texture)) => {

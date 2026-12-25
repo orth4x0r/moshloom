@@ -32,6 +32,7 @@ use mosh_core::{
 use mosh_ipc::IpcReader;
 use mosh_show::Show;
 
+use crate::background::{Background, drop_later};
 use crate::house::HouseClock;
 use crate::monitor::{MonitorInfo, StagePlacement};
 
@@ -127,10 +128,6 @@ pub trait ControlSource: Send {
     /// Friendly OS port name if this is a hardware MIDI controller.
     fn port_name(&self) -> Option<&str> {
         None
-    }
-    /// False if a USB MIDI port has been unplugged since it was opened.
-    fn is_alive(&self) -> bool {
-        true
     }
     /// Latest incoming MIDI Clock (`0xF8`) sync snapshot, if active on this source.
     fn midi_clock(&self, _now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
@@ -333,14 +330,13 @@ impl ControlSource for ApcInput {
         (!name.is_empty()).then_some(name)
     }
 
-    fn is_alive(&self) -> bool {
-        self.controller.is_port_present()
-    }
-
     fn midi_clock(&self, now: Instant) -> Option<mosh_midi::MidiClockSnapshot> {
         self.controller.midi_clock(now)
     }
 }
+
+/// Opens a capture endpoint; a function so that a test can stand in for a slow device.
+type OpenCapture = fn(CaptureKind, Option<&str>) -> Option<Box<dyn AudioSource>>;
 
 /// The audio inputs, with the built-in song player and loopback/line-in fallback policy.
 pub struct InputMux {
@@ -357,6 +353,9 @@ pub struct InputMux {
     /// The shell's mux opens its sources itself; a test's mux is handed them.
     auto_open: bool,
     capture_cfg: AudioCaptureConfig,
+    open_capture: OpenCapture,
+    /// The capture being opened: WASAPI takes its time, and the stage must not wait for it.
+    opening: Background<Option<Box<dyn AudioSource>>>,
     plugin_retry_at: Option<Instant>,
     loopback_retry_at: Option<Instant>,
     fallbacks: u32,
@@ -379,6 +378,11 @@ impl InputMux {
             grace: PLUGIN_GRACE,
             auto_open: false,
             capture_cfg: AudioCaptureConfig::default(),
+            open_capture: |kind, device| {
+                let input = LoopbackInput::open_with(kind, device)?;
+                Some(Box::new(input))
+            },
+            opening: Background::default(),
             plugin_retry_at: None,
             loopback_retry_at: None,
             fallbacks: 0,
@@ -393,13 +397,22 @@ impl InputMux {
             || self.capture_cfg.allow_plugin != cfg.allow_plugin;
         self.capture_cfg = cfg;
         if device_changed && self.auto_open {
-            self.loopback = None;
+            self.opening.cancel();
+            self.close_loopback();
             self.loopback_retry_at = None;
             if !self.capture_cfg.allow_plugin {
                 self.plugin = None;
                 self.plugin_dead_since = None;
             }
         }
+    }
+
+    /// Let the capture go without waiting for its thread to stop.
+    fn close_loopback(&mut self) {
+        if let Some(loopback) = self.loopback.take() {
+            drop_later(loopback);
+        }
+        self.loopback_scratch.clear();
     }
 
     pub fn audio_gain(&self) -> f32 {
@@ -525,8 +538,7 @@ impl InputMux {
             {
                 // Release WASAPI capture once Ableton Tap has streamed cleanly so the OS audio
                 // engine is not kept awake redundantly on battery.
-                self.loopback = None;
-                self.loopback_scratch.clear();
+                self.close_loopback();
                 self.loopback_retry_at = None;
             }
         } else {
@@ -546,17 +558,21 @@ impl InputMux {
         }
 
         // The fallback is opened on demand: the app must not touch the output device while the
-        // plugin is working, and opening WASAPI takes a moment.
+        // plugin is working. It starts as soon as the plugin goes quiet, not when the grace period
+        // is over, so the sound is there when the switch comes.
+        if let Some(opened) = self.opening.take() {
+            self.loopback = opened;
+        }
         if self.loopback.is_none()
             && self.auto_open
-            && kind != SourceKind::Plugin
+            && !(kind == SourceKind::Plugin && plugin_alive)
+            && !self.opening.running()
             && retry_due(&mut self.loopback_retry_at, now)
         {
-            self.loopback = LoopbackInput::open_with(
-                self.capture_cfg.kind,
-                self.capture_cfg.device.as_deref(),
-            )
-            .map(|input| Box::new(input) as Box<dyn AudioSource>);
+            let open = self.open_capture;
+            let (capture, device) = (self.capture_cfg.kind, self.capture_cfg.device.clone());
+            self.opening
+                .start("mosh-audio-open", move || open(capture, device.as_deref()));
         }
         let loopback_alive = match self.loopback.as_mut() {
             Some(capture) => {
@@ -568,8 +584,7 @@ impl InputMux {
         if kind == SourceKind::Loopback && !loopback_alive {
             // The capture thread died (endpoint removed, device reset): drop the handle so the
             // next fallback opens a fresh one instead of polling a corpse every frame.
-            self.loopback = None;
-            self.loopback_scratch.clear();
+            self.close_loopback();
         }
 
         match kind {
@@ -713,10 +728,10 @@ fn retry_due(stamp: &mut Option<Instant>, now: Instant) -> bool {
 }
 
 /// Which hardware MIDI port to open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortChoice<'a> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PortChoice {
     /// The port the performer picked.
-    Named(&'a str),
+    Named(String),
     /// An APC mini, or else whatever is there: this show has a use for it.
     Any,
     /// An APC mini only. A Windows MIDI port has one owner, so any other port the app took would
@@ -724,9 +739,9 @@ enum PortChoice<'a> {
     ApcOnly,
 }
 
-fn port_choice(preferred: Option<&str>, has_bindings: bool, learning: bool) -> PortChoice<'_> {
+fn port_choice(preferred: Option<&str>, has_bindings: bool, learning: bool) -> PortChoice {
     match preferred {
-        Some(name) if !name.trim().is_empty() => PortChoice::Named(name),
+        Some(name) if !name.trim().is_empty() => PortChoice::Named(name.to_string()),
         _ if has_bindings || learning => PortChoice::Any,
         _ => PortChoice::ApcOnly,
     }
@@ -738,6 +753,11 @@ pub struct Controls {
     auto_open: bool,
     retry_at: Option<Instant>,
     health_check_at: Option<Instant>,
+    /// The controller being looked for, and what it was looked for as. Asking Windows for its MIDI
+    /// ports is slow with some drivers, and it is asked again for as long as there is none.
+    opening: Background<(PortChoice, Option<ApcInput>)>,
+    /// The ports there are now, for the hot-plug check.
+    listing: Background<Option<Vec<String>>>,
     preferred_port: Option<String>,
     bindings: Vec<MidiBinding>,
     /// MIDI Learn is waiting for a message.
@@ -752,6 +772,8 @@ impl Controls {
             auto_open: false,
             retry_at: None,
             health_check_at: None,
+            opening: Background::default(),
+            listing: Background::default(),
             preferred_port: None,
             bindings: Vec::new(),
             learning: false,
@@ -774,6 +796,7 @@ impl Controls {
         }
         self.preferred_port = port;
         if self.auto_open {
+            self.opening.cancel();
             self.sources.retain(|s| s.label() != "apc");
             self.retry_at = None;
             self.try_open_controls();
@@ -796,11 +819,18 @@ impl Controls {
         }
     }
 
+    fn port_choice(&self) -> PortChoice {
+        port_choice(
+            self.preferred_port.as_deref(),
+            !self.bindings.is_empty(),
+            self.learning,
+        )
+    }
+
     /// The show got or lost its use for a port that is not an APC mini: give back one it no longer
     /// needs, and look for one it does without waiting for the next retry.
     fn port_need_changed(&mut self) {
-        let has_bindings = !self.bindings.is_empty();
-        match port_choice(self.preferred_port.as_deref(), has_bindings, self.learning) {
+        match self.port_choice() {
             PortChoice::ApcOnly if self.auto_open => self
                 .sources
                 .retain(|s| s.label() != "apc" || s.is_pad_controller()),
@@ -826,24 +856,14 @@ impl Controls {
             self.learning = arm_target.is_some();
             self.port_need_changed();
         }
-        // Periodic USB MIDI hot-plug check: drop unplugged controllers so they auto-reopen on replug.
-        if self.auto_open
-            && self
-                .health_check_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
-        {
-            self.health_check_at = Some(now);
-            let before = self.sources.len();
-            self.sources.retain(|s| s.is_alive());
-            if self.sources.len() < before {
-                self.retry_at = None;
+        if self.auto_open {
+            self.take_controller();
+            self.check_unplugged(now);
+            if retry_due(&mut self.retry_at, now)
+                && (self.sources.len() < 2 || self.missing("apc") || self.missing("control"))
+            {
+                self.try_open_controls();
             }
-        }
-        if self.auto_open
-            && retry_due(&mut self.retry_at, now)
-            && (self.sources.len() < 2 || self.missing("apc") || self.missing("control"))
-        {
-            self.try_open_controls();
         }
         let mut learned = None;
         for source in &mut self.sources {
@@ -885,18 +905,60 @@ impl Controls {
             self.sources.push(Box::new(input));
         }
         if self.missing("apc") {
-            let has_bindings = !self.bindings.is_empty();
-            let opened = match port_choice(self.preferred_port.as_deref(), has_bindings, self.learning) {
-                PortChoice::Named(name) => ApcInput::open_port(name),
-                PortChoice::Any => ApcInput::open(),
-                PortChoice::ApcOnly => ApcInput::open_apc(),
-            };
-            if let Some(mut input) = opened {
-                if !self.bindings.is_empty() {
-                    input.set_midi_learn(&self.bindings);
-                }
-                self.sources.push(Box::new(input));
+            let choice = self.port_choice();
+            self.opening.start("mosh-midi-open", move || {
+                let input = match &choice {
+                    PortChoice::Named(name) => ApcInput::open_port(name),
+                    PortChoice::Any => ApcInput::open(),
+                    PortChoice::ApcOnly => ApcInput::open_apc(),
+                };
+                (choice, input)
+            });
+        }
+    }
+
+    /// Attach the controller that was looked for, if there is one and it is still the right one.
+    fn take_controller(&mut self) {
+        let Some((choice, input)) = self.opening.take() else {
+            return;
+        };
+        if choice != self.port_choice() {
+            // The show needs another port than when this one was asked for: look again now.
+            self.retry_at = None;
+            if let Some(input) = input {
+                drop_later(input);
             }
+            return;
+        }
+        if let Some(mut input) = input {
+            if !self.bindings.is_empty() {
+                input.set_midi_learn(&self.bindings);
+            }
+            self.sources.push(Box::new(input));
+        }
+    }
+
+    /// USB MIDI hot-plug: let an unplugged controller go, so that it is found again when it is
+    /// back.
+    fn check_unplugged(&mut self, now: Instant) {
+        if let Some(Some(ports)) = self.listing.take() {
+            let before = self.sources.len();
+            self.sources.retain(|source| {
+                source
+                    .port_name()
+                    .is_none_or(|name| ports.iter().any(|port| port == name))
+            });
+            if self.sources.len() < before {
+                self.retry_at = None;
+            }
+        }
+        let due = self
+            .health_check_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2));
+        if due && self.connected_port().is_some() {
+            self.health_check_at = Some(now);
+            self.listing
+                .start("mosh-midi-ports", || mosh_midi::port_names().ok());
         }
     }
 }
@@ -2391,7 +2453,60 @@ mod tests {
         assert_eq!(port_choice(Some("  "), false, false), PortChoice::ApcOnly);
         assert_eq!(port_choice(None, true, false), PortChoice::Any);
         assert_eq!(port_choice(None, false, true), PortChoice::Any);
-        assert_eq!(port_choice(Some("loopMIDI"), false, false), PortChoice::Named("loopMIDI"));
+        assert_eq!(port_choice(Some("loopMIDI"), false, false), PortChoice::Named("loopMIDI".to_string()));
+    }
+
+    struct Tone;
+
+    impl AudioSource for Tone {
+        fn poll(&mut self, out: &mut Vec<AudioBlock>) -> bool {
+            out.push(AudioBlock {
+                transport: None,
+                sample_rate: 48_000,
+                channels: 1,
+                samples: vec![0.5; 256],
+            });
+            true
+        }
+
+        fn label(&self) -> &'static str {
+            "tone"
+        }
+    }
+
+    /// Live goes away and Windows takes 300 ms to open the output: the frames go on meanwhile.
+    #[test]
+    fn a_slow_capture_device_does_not_hold_a_frame() {
+        let mut mux = InputMux::new(None, None);
+        mux.auto_open = true;
+        mux.capture_cfg.allow_plugin = false;
+        mux.open_capture = |_, _| {
+            std::thread::sleep(Duration::from_millis(300));
+            Some(Box::new(Tone))
+        };
+        let started = Instant::now();
+        let (mut slowest, mut out) = (Duration::ZERO, Vec::new());
+        while mux.active() != SourceKind::Loopback {
+            assert!(started.elapsed() < Duration::from_secs(5), "never opened");
+            let frame = Instant::now();
+            mux.poll(frame, &mut out);
+            slowest = slowest.max(frame.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!out.is_empty() || mux.poll(Instant::now(), &mut out) == SourceKind::Loopback);
+        assert!(slowest < Duration::from_millis(100), "a frame waited {slowest:?}");
+    }
+
+    #[test]
+    fn a_controller_found_for_another_need_is_not_kept() {
+        let mut controls = Controls::new(Vec::new());
+        controls.auto_open = true;
+        controls.retry_at = Some(Instant::now());
+        controls.opening.start("test", || (PortChoice::Any, None));
+        while controls.opening.running() {
+            controls.take_controller();
+        }
+        assert_eq!(controls.retry_at, None, "looks again at once");
     }
 
     #[test]

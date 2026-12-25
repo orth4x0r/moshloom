@@ -1076,7 +1076,12 @@ impl RenderThread {
                             self.send_thumb(key, None);
                         }
                     }
-                    Err(error) => self.recover(&error),
+                    Err(error) => {
+                        if let Some(visuals) = scene.visuals.as_mut() {
+                            visuals.overlay.forget_frames();
+                        }
+                        self.recover(&error);
+                    }
                 }
             }
             for key in self.thumb_queue.lost() {

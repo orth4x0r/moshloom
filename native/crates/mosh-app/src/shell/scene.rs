@@ -245,22 +245,64 @@ struct VideoEntry {
     player: mosh_video::VideoPlayer,
     last_t_s: Option<f64>,
     accum_s: f64,
+    /// The bank's frame it was last asked for in.
+    used: u64,
 }
+
+/// What clips that are not playing may keep in memory. A clip that comes back is there at once
+/// while it is kept, and is opened again (a few frames without it) when it was not.
+const IDLE_MEDIA_BYTES: usize = 512 << 20;
 
 /// Video for overlay layers, opened on first use and reloaded if a clip's path changes.
 #[derive(Default)]
 pub(super) struct VideoBank {
     sources: BTreeMap<u32, VideoEntry>,
     failed: BTreeMap<u32, String>,
+    frame: u64,
+}
+
+/// Which idle clips to let go, `(id, last used, bytes)`, longest unused first, so that the rest
+/// fits in `budget`.
+fn clips_to_release(mut idle: Vec<(u32, u64, usize)>, budget: usize) -> Vec<u32> {
+    let mut held: usize = idle.iter().map(|clip| clip.2).sum();
+    idle.sort_by_key(|clip| clip.1);
+    let mut release = Vec::new();
+    for (id, _, bytes) in idle {
+        if held <= budget {
+            break;
+        }
+        held -= bytes;
+        release.push(id);
+    }
+    release
 }
 
 impl VideoBank {
+    /// A new frame starts: clips that stopped playing beyond what may be kept are closed. Without
+    /// this, a show with many photos or videos holds every one it has played so far.
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+        // Not every frame: nothing here is urgent.
+        if !self.frame.is_multiple_of(64) {
+            return;
+        }
+        let idle = self
+            .sources
+            .iter()
+            .filter(|(_, entry)| entry.used + 2 < self.frame)
+            .map(|(id, entry)| (*id, entry.used, entry.player.idle_bytes()))
+            .collect();
+        for id in clips_to_release(idle, IDLE_MEDIA_BYTES) {
+            self.sources.remove(&id);
+        }
+    }
+
     fn frame_for_params(
         &mut self,
         clip: &Clip,
         t_s: f64,
         params: &mosh_core::ClipParams,
-    ) -> Option<&mosh_video::VideoFrame> {
+    ) -> Option<(&mosh_video::VideoFrame, u64)> {
         let path = clip.video.as_ref()?;
         if path.trim().is_empty() {
             return None;
@@ -286,6 +328,7 @@ impl VideoBank {
                             player,
                             last_t_s: None,
                             accum_s: 0.0,
+                            used: self.frame,
                         },
                     );
                 }
@@ -314,7 +357,9 @@ impl VideoBank {
             entry.accum_s += dt * speed;
         }
         entry.last_t_s = Some(t_s);
-        entry.player.frame_at(entry.accum_s, ping_pong)
+        entry.used = self.frame;
+        entry.player.frame_at(entry.accum_s, ping_pong)?;
+        entry.player.current()
     }
 
     /// Release decoders for clips that were removed or pointed to a different file.
@@ -386,6 +431,8 @@ pub(super) fn render_frame(
     let Some(gpu) = scene.gpu.as_ref() else {
         return Err(RenderError::Stage("no device".into()));
     };
+
+    videos.begin_frame();
 
     // The test card takes the place of every layer: the show goes on underneath, undrawn.
     let test_card = master.test_card && !master.blackout;
@@ -1197,10 +1244,13 @@ fn stage_overlay_clip(
     time_s: f64,
     params: &mosh_core::ClipParams,
 ) -> Result<(), RenderError> {
-    let Some(video) = videos.frame_for_params(clip, time_s, params) else {
+    let Some((video, picture)) = videos.frame_for_params(clip, time_s, params) else {
         overlay.clear_layer(layer);
         return Ok(());
     };
+    if overlay.keep_frame(layer, picture) {
+        return Ok(());
+    }
     match video.hap() {
         Some(hap) => {
             let Some(format) = hap.format.map(block_format) else {
@@ -1218,6 +1268,7 @@ fn stage_overlay_clip(
             overlay.set_frame(gpu, layer, video.w, video.h, &video.bgra)?;
         }
     }
+    overlay.name_frame(layer, picture);
     Ok(())
 }
 
@@ -1243,6 +1294,20 @@ pub(super) fn effective_layer_state(state: &LayerState, mosh_disabled: bool) -> 
         tr.kind = TransitionKind::Crossfade;
     }
     Cow::Owned(clean)
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn idle_media_is_released_longest_unused_first_and_only_over_the_budget() {
+        let idle = vec![(1, 50, 400), (2, 10, 400), (3, 30, 400)];
+        assert!(clips_to_release(idle.clone(), 1200).is_empty());
+        assert_eq!(clips_to_release(idle.clone(), 1199), [2]);
+        assert_eq!(clips_to_release(idle.clone(), 400), [2, 3]);
+        assert_eq!(clips_to_release(idle, 0), [2, 3, 1]);
+    }
 }
 
 #[cfg(test)]

@@ -657,3 +657,46 @@ fn overlay_preserves_bgra_alpha_channel() {
     assert_pixel(right, [255, 0, 0, 255], 2, "opaque red half");
     assert_no_validation_messages(&gpu);
 }
+
+/// A photo, or a video slower than the stage, is copied to the GPU once per picture and not once
+/// per frame; anything that may have lost or replaced the copy asks for it again.
+#[test]
+fn a_picture_is_handed_over_once() {
+    let gpu = gpu();
+    let (w, h) = (64u32, 36u32);
+    let mut overlay = OverlayLayer::new(&gpu).expect("overlay layer");
+    let target = LayerTarget::new(&gpu, w, h);
+    let draw = |overlay: &mut OverlayLayer| {
+        let mut recorder = FrameRecorder::new(&gpu);
+        overlay.draw(&mut recorder, 0, &target).expect("draw");
+        gpu.wait_frame(recorder.submit());
+        gpu.read_back(&target)
+    };
+
+    assert!(!overlay.keep_frame(0, 7), "nothing there yet");
+    overlay.set_frame(&gpu, 0, w, h, &checkerboard(w, h)).expect("set");
+    overlay.name_frame(0, 7);
+    assert!(!overlay.keep_frame(0, 7), "the copy is still waiting for a frame");
+    let first = draw(&mut overlay);
+
+    // The same picture on the next frames: kept, and the same pixels. Also after a stop.
+    for _ in 0..3 {
+        assert!(overlay.keep_frame(0, 7));
+        assert!(draw(&mut overlay) == first);
+    }
+    overlay.clear_layer(0);
+    assert!(draw(&mut overlay) != first, "stopped");
+    assert!(overlay.keep_frame(0, 7));
+    assert!(draw(&mut overlay) == first, "back");
+
+    // Another picture, one nobody named, and a lost frame.
+    assert!(!overlay.keep_frame(0, 8));
+    overlay.set_frame(&gpu, 0, w, h, &bands(w, h)).expect("set");
+    assert!(draw(&mut overlay) != first);
+    assert!(!overlay.keep_frame(0, 7), "the texture holds another picture now");
+    overlay.name_frame(0, 8);
+    assert!(overlay.keep_frame(0, 8));
+    overlay.forget_frames();
+    assert!(!overlay.keep_frame(0, 8));
+    assert_no_validation_messages(&gpu);
+}

@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ const AHEAD_BYTES: usize = 72 << 20;
 const AHEAD_FRAMES: std::ops::RangeInclusive<usize> = 3..=8;
 /// The coarsest a reverse gets: one frame kept out of this many.
 const MAX_STRIDE: usize = 6;
+/// Pictures' worth of memory an idle H.264 decoder keeps for its references, about.
+const DECODER_PICTURES: usize = 6;
 /// A clip nobody asked for in this long gives its decoded pictures back.
 const IDLE_RELEASE: Duration = Duration::from_secs(2);
 /// Pause after a decode error, so a broken file does not spin the thread.
@@ -75,7 +78,12 @@ impl Shared {
 pub struct VideoPlayer {
     shared: Arc<Shared>,
     current: Option<Arc<VideoFrame>>,
+    /// Names `current`: see [`Self::current`].
+    picture: u64,
 }
+
+/// The last name given to a picture, by any player.
+static PICTURES: AtomicU64 = AtomicU64::new(0);
 
 impl VideoPlayer {
     /// Starts opening `path` in the background and returns at once. A file that cannot be opened
@@ -91,6 +99,7 @@ impl VideoPlayer {
         Ok(Self {
             shared,
             current: None,
+            picture: 0,
         })
     }
 
@@ -116,10 +125,30 @@ impl VideoPlayer {
             let due = state.queue.pop_front();
             let shown = std::mem::replace(&mut self.current, due.map(|due| due.frame));
             state.spent.extend(shown);
+            self.picture = PICTURES.fetch_add(1, Ordering::Relaxed) + 1;
         }
         drop(state);
         self.shared.wake.notify_one();
         self.current.as_deref()
+    }
+
+    /// The picture [`Self::frame_at`] returned last, and a number that no other picture of any
+    /// player has: the same number means the same pixels.
+    pub fn current(&self) -> Option<(&VideoFrame, u64)> {
+        Some((self.current.as_deref()?, self.picture))
+    }
+
+    /// Roughly what the clip holds in memory while it is not playing: its last picture, and for a
+    /// video what the decoder keeps to go on from there.
+    pub fn idle_bytes(&self) -> usize {
+        let Some(frame) = self.current.as_ref() else {
+            return 0;
+        };
+        if let Some(hap) = frame.hap.as_ref() {
+            return hap.data.len();
+        }
+        let still = self.shared.lock().still;
+        frame.bgra.len() * if still { 1 } else { 1 + DECODER_PICTURES }
     }
 
     /// An error since the last call, if any.

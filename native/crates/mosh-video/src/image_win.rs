@@ -8,7 +8,7 @@ use std::path::Path;
 use windows::Win32::Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -18,6 +18,22 @@ use windows::core::{HSTRING, Interface};
 use crate::{VideoError, VideoInfo};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
+/// The longest side a picture is kept at. A 48-megapixel phone photo is 195 MB as pixels, and as
+/// much three times over on the GPU, for a stage that shows two of them.
+const MAX_KEPT_DIM: u32 = 3_840;
+
+/// The size a `w` x `h` picture is kept at: the same shape, no side longer than [`MAX_KEPT_DIM`].
+fn kept_size(w: u32, h: u32) -> (u32, u32) {
+    let longest = w.max(h);
+    if longest <= MAX_KEPT_DIM {
+        return (w, h);
+    }
+    let scale = |side: u32| {
+        let scaled = u64::from(side) * u64::from(MAX_KEPT_DIM) + u64::from(longest) / 2;
+        ((scaled / u64::from(longest)) as u32).max(1)
+    };
+    (scale(w), scale(h))
+}
 
 const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico",
@@ -93,6 +109,22 @@ pub(crate) fn load_image_bgra(path: &Path) -> Result<(VideoInfo, Vec<u8>), Video
         )));
     }
 
+    // Scaled down after the conversion, so that every format goes through the same path.
+    let (kept_w, kept_h) = kept_size(w, h);
+    let mut pixels: IWICBitmapSource = converter
+        .cast()
+        .map_err(|e| VideoError::Decode(format!("{}: IWICBitmapSource: {e}", path.display())))?;
+    if (kept_w, kept_h) != (w, h) {
+        let scaler = unsafe { factory.CreateBitmapScaler() }
+            .map_err(|e| VideoError::Backend(format!("WIC scaler: {e}")))?;
+        unsafe { scaler.Initialize(&pixels, kept_w, kept_h, WICBitmapInterpolationModeFant) }
+            .map_err(|e| VideoError::Decode(format!("{}: scale down: {e}", path.display())))?;
+        pixels = scaler
+            .cast()
+            .map_err(|e| VideoError::Decode(format!("{}: IWICBitmapSource: {e}", path.display())))?;
+        (w, h) = (kept_w, kept_h);
+    }
+
     let stride = w
         .checked_mul(4)
         .ok_or_else(|| VideoError::Unsupported("image stride overflow".into()))?;
@@ -100,7 +132,7 @@ pub(crate) fn load_image_bgra(path: &Path) -> Result<(VideoInfo, Vec<u8>), Video
         .checked_mul(h as usize)
         .ok_or_else(|| VideoError::Unsupported("image size overflow".into()))?;
     let mut bgra = vec![0u8; total];
-    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut bgra) }
+    unsafe { pixels.CopyPixels(std::ptr::null(), stride, &mut bgra) }
         .map_err(|e| VideoError::Decode(format!("{}: CopyPixels: {e}", path.display())))?;
 
     Ok((
@@ -116,7 +148,7 @@ pub(crate) fn load_image_bgra(path: &Path) -> Result<(VideoInfo, Vec<u8>), Video
 
 #[cfg(test)]
 mod tests {
-    use super::is_image_path;
+    use super::{is_image_path, kept_size};
     use crate::VideoSource;
     use std::path::Path;
 
@@ -176,6 +208,15 @@ mod tests {
         push_png_chunk(&mut png, b"IDAT", &zlib);
         push_png_chunk(&mut png, b"IEND", &[]);
         png
+    }
+
+    #[test]
+    fn only_pictures_larger_than_4k_are_scaled_down_and_keep_their_shape() {
+        assert_eq!(kept_size(1920, 1080), (1920, 1080));
+        assert_eq!(kept_size(3840, 2160), (3840, 2160));
+        assert_eq!(kept_size(8064, 6048), (3840, 2880));
+        assert_eq!(kept_size(6048, 8064), (2880, 3840));
+        assert_eq!(kept_size(16_384, 1), (3840, 1));
     }
 
     #[test]
