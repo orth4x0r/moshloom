@@ -52,6 +52,8 @@
   next four. This also applies to saved shows, except to videos, photos and the camera. A scene with Mosh at 0 stays
   clean. Session and Arrangement play the amount as it is set.
 - Autopilot picks scenes by how energetic they are, not by how much datamosh they have.
+- Of the scenes that fit the moment it takes the one that has been off the longest, so a set goes
+  round all of them. Some never came up in two hours.
 
 ## 1.0.0-rc.1 (2026-12-23)
 

@@ -511,4 +511,13 @@ fn a_two_hour_set() {
         }
     }
     assert!(song > 35, "{song} songs");
+
+    // Every scene had its turn on the lowest layer.
+    let project = default_project();
+    for clip in project.session.scenes.iter().filter_map(|row| row.cells[0]) {
+        let on = set.shots.iter().filter(|s| s.clip == Some(clip)).count();
+        let share = 100.0 * on as f64 / set.shots.len() as f64;
+        println!("clip {clip}: {share:.1}%");
+        assert!(share > 0.5, "clip {clip} was on {share:.1}% of the set");
+    }
 }

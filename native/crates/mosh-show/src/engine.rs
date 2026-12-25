@@ -61,6 +61,9 @@ const MOSH_DROP_FADE_BEATS: f64 = 16.0;
 /// raises the level for the next bars too, and each step used to replace the drop's scene.
 const LEVEL_COOLDOWN_BARS: u32 = 4;
 
+/// Autopilot would rather leave the energy it is after than show one of its last scenes again.
+const RECENT_SCENES: usize = 6;
+
 /// What a queued launch will do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -228,7 +231,7 @@ pub struct Show {
     /// A strobe transition asked for a full-frame flash this frame.
     flash: bool,
     /// Ring buffer of recently played Autopilot scenes (oldest first, max 6) to avoid repeats.
-    recent_scenes: Vec<usize>,
+    played_scenes: Vec<usize>,
     /// Musical intent of the most recent automated Autopilot launch.
     last_auto_kind: Option<AutoLaunchKind>,
     /// Dynamic accent multiplier (`0.0` at Level 1/Breakdown .. `1.0` at Peak/Drop) for secondary layers.
@@ -268,7 +271,7 @@ impl Show {
             song: None,
             scene: None,
             flash: false,
-            recent_scenes: Vec::new(),
+            played_scenes: Vec::new(),
             last_auto_kind: None,
             accent_gain: 0.0,
             build_tension: 0.0,
@@ -459,7 +462,7 @@ impl Show {
         if self.scene.is_some_and(|s| s >= scene_count) {
             self.scene = None;
         }
-        self.recent_scenes.retain(|&s| s < scene_count);
+        self.played_scenes.retain(|&s| s < scene_count);
         let max_songs = project.arrangement.songs.len().max(scene_count);
         if self.song.is_some_and(|s| s >= max_songs) {
             self.song = None;
@@ -768,8 +771,8 @@ impl Show {
             self.launch_cell(layer, scene, manual, level, auto_kind);
         }
         self.scene = Some(scene);
+        self.record_scene(scene);
         if auto_kind.is_some() {
-            self.record_recent_scene(scene);
             self.last_auto_kind = auto_kind;
             self.bars_since_switch = Some(0);
         } else {
@@ -777,12 +780,9 @@ impl Show {
         }
     }
 
-    fn record_recent_scene(&mut self, scene: usize) {
-        self.recent_scenes.retain(|&s| s != scene);
-        self.recent_scenes.push(scene);
-        while self.recent_scenes.len() > 6 {
-            self.recent_scenes.remove(0);
-        }
+    fn record_scene(&mut self, scene: usize) {
+        self.played_scenes.retain(|&s| s != scene);
+        self.played_scenes.push(scene);
     }
 
     /// Point a layer at a clip. Procedural clips (and automated Autopilot scene launches) draw a
@@ -921,9 +921,6 @@ impl Show {
         let level_event = LaunchQuantize::Bar;
         match self.mode {
             ShowMode::Autopilot => {
-                if events.contains(EventFlags::SONG_START) {
-                    self.recent_scenes.clear();
-                }
                 let bars_playing = self.layers.first().map_or(0, |l| l.bars_playing);
                 let cooled_down = self
                     .bars_since_switch
@@ -1032,8 +1029,8 @@ impl Show {
         }
     }
 
-    /// Pick the next Autopilot scene matching `kind` and `level`, skipping up to 6 recent scenes
-    /// to prevent repetitive ping-pong while scanning deterministically from the current row.
+    /// Pick the next Autopilot scene for `kind` and `level`: among those with the right energy, the one
+    /// that has been off the longest. Scenes never shown come first, in grid order from this row.
     fn pick_autopilot_scene(&mut self, kind: AutoLaunchKind, level: u8) -> Option<usize> {
         let grid = &self.project.session;
         let Some(current) = self.scene else {
@@ -1056,49 +1053,42 @@ impl Show {
             return session::next_scene_with_content(grid, current);
         }
 
-        // 1. Fresh (non-recent) scene inside the target musical energy window.
-        if let Some(&scene) = ordered_other.iter().find(|&&s| {
-            !self.recent_scenes.contains(&s) && {
-                let e = self.scene_energy(s);
-                e >= lo && e <= hi
-            }
-        }) {
-            return Some(scene);
-        }
-        // 2. The two ways to compromise: a repeat that fits, or a fresh scene that is as close as
-        //    there is.
-        let repeat = self
-            .recent_scenes
-            .iter()
-            .copied()
-            .find(|&s| ordered_other.contains(&s) && {
-                let e = self.scene_energy(s);
-                e >= lo && e <= hi
-            });
+        // When each scene was last on: `None` (never) sorts first, then the longest ago.
+        let last_on = |s: usize| self.played_scenes.iter().position(|&played| played == s);
+        let recent = &self.played_scenes[self.played_scenes.len().saturating_sub(RECENT_SCENES)..];
         let distance = |s: usize| {
             let e = self.scene_energy(s);
             (lo - e).max(e - hi).max(0.0)
         };
-        let closest = |scenes: &mut dyn Iterator<Item = usize>| {
-            scenes.min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
-        };
-        if kind.wants_exact_energy() {
-            if kind == AutoLaunchKind::Rest && repeat.is_none() && distance(current) <= 0.0 {
-                // The only calm scene there is, and it is on.
-                return None;
-            }
-            return repeat.or_else(|| closest(&mut ordered_other.iter().copied()));
-        }
-        let fresh =
-            closest(&mut ordered_other.iter().copied().filter(|s| !self.recent_scenes.contains(s)));
-        if let Some(scene) = fresh.or(repeat) {
-            return Some(scene);
-        }
-        self.recent_scenes
+
+        // 1. Of the scenes that fit the moment, the one that has been off the longest, so a set
+        //    goes round all of them and not only the ones that follow each other in the grid.
+        let fitting = ordered_other
             .iter()
             .copied()
-            .find(|s| ordered_other.contains(s))
-            .or_else(|| ordered_other.first().copied())
+            .filter(|&s| distance(s) <= 0.0)
+            .min_by_key(|&s| last_on(s));
+        if let Some(scene) = fitting
+            && (kind.wants_exact_energy() || !recent.contains(&scene))
+        {
+            return Some(scene);
+        }
+        if kind == AutoLaunchKind::Rest && distance(current) <= 0.0 {
+            // The only calm scene there is, and it is on.
+            return None;
+        }
+        // 2. Everything that fits was on a moment ago (or nothing fits): the closest of the others.
+        let closest = |scenes: &mut dyn Iterator<Item = usize>| {
+            scenes.min_by(|&a, &b| {
+                distance(a).total_cmp(&distance(b)).then(last_on(a).cmp(&last_on(b)))
+            })
+        };
+        if kind.wants_exact_energy() {
+            return closest(&mut ordered_other.iter().copied());
+        }
+        closest(&mut ordered_other.iter().copied().filter(|s| !recent.contains(s)))
+            .or(fitting)
+            .or_else(|| ordered_other.iter().copied().min_by_key(|&s| last_on(s)))
     }
 
     fn scene_energy(&self, scene: usize) -> f32 {
@@ -1187,7 +1177,6 @@ impl Show {
 
     /// The sound is back: a scene for the start of a song, on the next beat.
     fn wake(&mut self, f: &AnalysisFrame, bar_len: f64, boundary: Boundary, level: u8) {
-        self.recent_scenes.clear();
         if let Some(scene) = self.pick_autopilot_scene(AutoLaunchKind::SongStart, level) {
             self.queue_with_kind(
                 Action::Scene(scene),

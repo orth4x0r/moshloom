@@ -1143,3 +1143,59 @@ fn paused_song_zeroes_reactive_audio_and_enters_low_power_idle() {
     );
 }
 
+
+/// Every scene of the default grid gets its turn in a set, not only the ones that follow each
+/// other in the grid (light_rush, kaleido and three more never came up in two hours).
+#[test]
+fn autopilot_goes_round_every_scene() {
+    let project = default_project();
+    let scenes = project.session.scenes.len();
+    let mut show = mosh_show::Show::new(project);
+    let mut bars_on = vec![0u32; scenes];
+    // (level, bars, event on the first one): twenty songs, one after the other.
+    let song = [
+        (1, 8, EventFlags::SONG_START),
+        (2, 16, EventFlags::LEVEL_UP),
+        (3, 8, EventFlags::LEVEL_UP),
+        (4, 16, EventFlags::DROP),
+        (1, 12, EventFlags::BREAKDOWN),
+        (4, 16, EventFlags::DROP),
+        (2, 8, EventFlags::LEVEL_DOWN),
+    ];
+    let mut bar = 0i64;
+    for _ in 0..20 {
+        for (level, bars, event) in song {
+            for i in 0..bars {
+                let mut events = EventFlags::BAR | EventFlags::BEAT;
+                if i == 0 {
+                    events |= event;
+                }
+                if bar % 8 == 0 {
+                    events |= EventFlags::PHRASE;
+                }
+                let frame = mosh_core::AnalysisFrame {
+                    time_s: bar as f64 * 2.0,
+                    ppq: bar as f64 * 4.0,
+                    beat_index: bar * 4,
+                    bar_index: bar,
+                    tempo_bpm: 120.0,
+                    playing: true,
+                    source: TransportSource::Plugin,
+                    loudness_db: -12.0,
+                    level,
+                    events,
+                    ..mosh_core::AnalysisFrame::default()
+                };
+                let clip = show.update(&frame, &[]).layers[0].clip;
+                let row = show.project().session.scenes.iter().position(|s| s.cells[0] == clip);
+                bars_on[row.expect("a scene is on")] += 1;
+                bar += 1;
+            }
+        }
+    }
+    let total: u32 = bars_on.iter().sum();
+    for (row, &on) in bars_on.iter().enumerate() {
+        let share = 100.0 * f64::from(on) / f64::from(total);
+        assert!((1.0..=10.0).contains(&share), "scene {} is on {share:.1}%: {bars_on:?}", row + 1);
+    }
+}
