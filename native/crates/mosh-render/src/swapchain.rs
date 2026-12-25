@@ -319,7 +319,7 @@ impl Stage {
                 .clone()
                 .map(RenderError::Stage)
                 .unwrap_or(RenderError::SurfaceUnsupported);
-            stage.destroy();
+            // `stage` frees everything as it drops here.
             return Err(error);
         }
         Ok(stage)
@@ -328,6 +328,17 @@ impl Stage {
     /// Which monitor the stage intends to cover (the app places the window).
     pub fn monitor(&self) -> Option<MonitorId> {
         self.monitor
+    }
+
+    /// The window covers another monitor now, or none. The surface belongs to the window, so it
+    /// stays; follow with [`Self::resize`].
+    pub fn set_monitor(&mut self, monitor: Option<MonitorId>) {
+        self.monitor = monitor;
+    }
+
+    /// True when this stage presents into `window`.
+    pub fn is_on(&self, window: RawWindowHandle) -> bool {
+        matches!(window, RawWindowHandle::Win32(handle) if handle.hwnd.get() == self.hwnd)
     }
 
     /// The swapchain size in pixels.
@@ -921,13 +932,15 @@ impl Stage {
         self.preview = None;
         self.capture = None;
         unsafe {
-            for semaphore in self.image_available {
+            for semaphore in &mut self.image_available {
+                let semaphore = std::mem::replace(semaphore, vk::Semaphore::null());
                 if semaphore != vk::Semaphore::null() {
                     self.device.destroy_semaphore(semaphore, None);
                 }
             }
             if self.cmd_pool != vk::CommandPool::null() {
                 self.device.destroy_command_pool(self.cmd_pool, None);
+                self.cmd_pool = vk::CommandPool::null();
             }
             if self.surface != vk::SurfaceKHR::null() {
                 self.surface_loader.destroy_surface(self.surface, None);

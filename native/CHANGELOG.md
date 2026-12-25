@@ -60,6 +60,9 @@
 - **Changing the stage size no longer cuts the picture.** The scenes were
   all built again, about 0.4 s in the cloud test, and old images could be freed while the GPU was
   still using them, which could crash the app. Now it takes 1 to 3 ms and the picture goes on.
+- **Switching the stage between a window and fullscreen no longer closes the app.** On AMD the
+  driver refused a second surface on the same window, and the app then freed the failed stage
+  twice. The surface now stays with its window and only its size changes.
 - **Losing the plugin no longer holds a frame.** The sound card and the MIDI controller are opened
   and closed in the background.
 - **Photos go to the GPU once,** not on every frame: with one 12 MP photo the render thread went

@@ -2517,6 +2517,16 @@ mod tests {
     /// same picture that visuals built for that size draw.
     #[test]
     fn a_new_stage_size_keeps_the_visuals_and_their_picture() {
+        // Unoptimised, on Windows, this needs more than the 2 MB of a test's thread.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(check_a_new_stage_size)
+            .expect("thread")
+            .join()
+            .expect("the check passes");
+    }
+
+    fn check_a_new_stage_size() {
         let layers = [Layer::default()];
         let small = (256, 144);
         let large = (512, 288);

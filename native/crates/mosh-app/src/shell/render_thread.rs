@@ -515,7 +515,7 @@ impl RenderThread {
                 let effective = self.effective_layers();
                 let result = match self.scene.as_mut() {
                     Some(scene) => scene
-                        .attach_stage(handle, self.monitor)
+                        .move_stage(handle, self.monitor)
                         .and_then(|()| scene.rescale(self.size, &effective)),
                     None => Ok(false),
                 };

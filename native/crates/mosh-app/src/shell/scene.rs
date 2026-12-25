@@ -207,6 +207,19 @@ impl Scene {
         Ok(())
     }
 
+    /// Follow the stage window to fullscreen, to a window or to another monitor. While the window
+    /// is the same one its surface stays, and the `rescale` that follows sizes the swapchain: the
+    /// AMD driver refuses a new surface on a window that has just gone fullscreen.
+    pub(super) fn move_stage(&mut self, handle: WindowHandle, monitor: Option<u32>) -> Result<(), RenderError> {
+        match (self.stage.as_mut(), handle.raw()) {
+            (Some(stage), Some(raw)) if stage.is_on(raw) => {
+                stage.set_monitor(monitor.map(mosh_render::MonitorId));
+                Ok(())
+            }
+            _ => self.attach_stage(handle, monitor),
+        }
+    }
+
     pub(super) fn detach_stage(&mut self) {
         self.stage = None;
     }
