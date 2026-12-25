@@ -55,6 +55,19 @@
 - Of the scenes that fit the moment it takes the one that has been off the longest, so a set goes
   round all of them. Some never came up in two hours.
 
+### Lighter, and no hitches
+
+- **Changing the stage size no longer cuts the picture.** The scenes were
+  all built again, about 0.4 s in the cloud test, and old images could be freed while the GPU was
+  still using them, which could crash the app. Now it takes 1 to 3 ms and the picture goes on.
+- **Losing the plugin no longer holds a frame.** The sound card and the MIDI controller are opened
+  and closed in the background.
+- **Photos go to the GPU once,** not on every frame: with one 12 MP photo the render thread went
+  from 48% to 5% of a core. Photos are kept at 3840 pixels at most.
+- **Shows with many videos or photos no longer keep them all in memory.** Past 512 MB the ones not
+  used for longest are let go, and opened again when they are needed.
+- **The control window is not painted while another window, such as Live, hides all of it.**
+
 ## 1.0.0-rc.1 (2026-12-23)
 
 The candidate for 1.0: feature complete for a live show. What it still has to pass before it is
