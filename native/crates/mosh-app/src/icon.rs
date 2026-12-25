@@ -4,8 +4,8 @@
 const ICON_SIZE: u32 = 64;
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
 
-/// The name as it is written in the logo, for a dark ground.
-const WORDMARK_SIZE: [usize; 2] = [376, 48];
+/// The logo without its tile: the pads and the name, for a dark ground.
+const WORDMARK_SIZE: [usize; 2] = [338, 48];
 const WORDMARK_RGBA: &[u8] = include_bytes!("../../../assets/wordmark.rgba");
 
 /// The picture of the name in the top bar.
