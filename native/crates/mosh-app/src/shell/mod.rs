@@ -50,6 +50,8 @@ const MONITOR_CHECK: Duration = Duration::from_secs(2);
 /// The render thread reports several times a second; after this long without a word the picture
 /// is not moving any more.
 const STALLED_AFTER: Duration = Duration::from_secs(4);
+/// How soon the control window shows again when the window in front of it goes away.
+const COVERED_CHECK: Duration = Duration::from_millis(200);
 const POWER_CHECK: Duration = Duration::from_secs(10);
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const OFFSCREEN_SIZE: (u32, u32) = (1280, 720);
@@ -105,7 +107,9 @@ struct Shell {
     startup_songs: Vec<PathBuf>,
     started: bool,
     control_focused: bool,
-    control_occluded: bool,
+    /// Other windows hide all of the control window: it paints nothing and asks for no preview.
+    control_covered: bool,
+    next_covered_check: Instant,
     on_battery: bool,
     battery_percent: Option<u8>,
     integrated_gpu: bool,
@@ -216,7 +220,8 @@ impl Shell {
             startup_songs,
             started: false,
             control_focused: true,
-            control_occluded: false,
+            control_covered: false,
+            next_covered_check: Instant::now(),
             on_battery,
             battery_percent: ps.percent,
             integrated_gpu: false,
@@ -403,7 +408,7 @@ impl Shell {
 
     /// Paint the control window if it asked for a frame, and apply what the performer did.
     fn paint_editor(&mut self, now: Instant) {
-        if !self.editor.as_ref().is_some_and(|e| e.wants_paint(now)) {
+        if self.control_covered || !self.editor.as_ref().is_some_and(|e| e.wants_paint(now)) {
             return;
         }
         let primary_idx = self
@@ -905,7 +910,7 @@ impl Shell {
             .editor
             .as_ref()
             .is_some_and(|editor| !editor.is_hidden())
-            && !self.control_occluded;
+            && !self.control_covered;
         let wanted = visible && self.editor_ui.wants_preview();
         if wanted != self.preview_sent {
             self.preview_sent = wanted;
@@ -922,6 +927,37 @@ impl Shell {
         if target_w != self.preview_width_sent {
             self.preview_width_sent = target_w;
             self.send(Command::SetPreviewWidth(target_w));
+        }
+    }
+
+    /// See whether Live, or anything else, hides the control window. During a set on one laptop it
+    /// is behind Live for hours, and painting it is work nobody sees.
+    fn check_covered(&mut self, now: Instant) {
+        if now < self.next_covered_check {
+            return;
+        }
+        self.next_covered_check = now + COVERED_CHECK;
+        // The window with the keyboard is in front.
+        let covered = !self.control_focused
+            && self.editor.as_ref().is_some_and(|editor| {
+                editor
+                    .window()
+                    .window_handle()
+                    .ok()
+                    .and_then(|handle| WindowHandle::from_raw(handle.as_raw()))
+                    .is_some_and(|handle| crate::win::is_covered(handle.hwnd))
+            });
+        self.set_control_covered(covered);
+    }
+
+    fn set_control_covered(&mut self, covered: bool) {
+        if self.control_covered == covered {
+            return;
+        }
+        self.control_covered = covered;
+        self.sync_preview();
+        if !covered && let Some(editor) = self.editor.as_mut() {
+            editor.request_paint(Instant::now());
         }
     }
 
@@ -1875,10 +1911,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::Focused(focused) if is_control => {
                 self.control_focused = focused;
-                self.sync_preview();
-            }
-            WindowEvent::Occluded(occluded) if is_control => {
-                self.control_occluded = occluded;
+                if focused {
+                    self.set_control_covered(false);
+                }
                 self.sync_preview();
             }
             WindowEvent::HoveredFile(path) if is_control && !self.editor_ui.controls_locked => {
@@ -1935,7 +1970,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     .editor
                     .as_ref()
                     .is_some_and(|editor| !editor.is_hidden())
-                    && !self.control_occluded;
+                    && !self.control_covered;
                 let min_interval = if !self.control_focused {
                     Duration::from_millis(400)
                 } else {
@@ -2193,6 +2228,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
         }
+        self.check_covered(now);
         self.paint_editor(now);
         if self.pending_exit {
             event_loop.exit();
@@ -2207,7 +2243,9 @@ impl ApplicationHandler<UserEvent> for Shell {
         if let Some(dirty_at) = self.settings_dirty_at {
             next = next.min(dirty_at + SETTINGS_SAVE_DEBOUNCE);
         }
-        if let Some(editor) = self.editor.as_ref()
+        if self.control_covered {
+            next = next.min(self.next_covered_check);
+        } else if let Some(editor) = self.editor.as_ref()
             && let Some(at) = editor.next_paint_at()
         {
             next = next.min(at);

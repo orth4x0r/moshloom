@@ -78,6 +78,19 @@ unsafe extern "system" {
     ) -> i32;
     fn GetForegroundWindow() -> isize;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn WindowFromPoint(point: RawPoint) -> isize;
+    fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+    fn GetWindowRect(hwnd: isize, rect: *mut RawRect) -> i32;
+    fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+    fn IsWindowEnabled(hwnd: isize) -> i32;
+}
+
+/// `POINT` (windef.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawPoint {
+    x: i32,
+    y: i32,
 }
 
 /// `SYSTEM_POWER_STATUS` (winbase.h).
@@ -559,6 +572,43 @@ pub fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() }
 }
 
+/// Whether other windows hide all of `hwnd`: Live maximised over the controls, say.
+///
+/// Windows has no message for this (winit's `Occluded` never comes), so it asks which window is at
+/// a grid of points. When in doubt the answer is no: a window that may be see-through hides
+/// nothing.
+pub fn is_covered(hwnd: isize) -> bool {
+    const GA_ROOT: u32 = 2;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_LAYERED: i32 = 0x0008_0000;
+    let mut rect = RawRect::default();
+    // `rect` is writable, and every call takes a stale handle and says so in its result. A
+    // disabled window (behind its own dialog) is one `WindowFromPoint` does not report.
+    if unsafe { GetWindowRect(hwnd, &mut rect) == 0 || IsWindowEnabled(hwnd) == 0 } {
+        return false;
+    }
+    grid_points((rect.left, rect.top, rect.right, rect.bottom)).all(|(x, y)| {
+        let at = unsafe { GetAncestor(WindowFromPoint(RawPoint { x, y }), GA_ROOT) };
+        // Nothing there: that part of the window is off the screens.
+        at != hwnd && (at == 0 || unsafe { GetWindowLongW(at, GWL_EXSTYLE) } & WS_EX_LAYERED == 0)
+    })
+}
+
+/// Points over a rectangle, close enough together that a strip of it left in view has one: 12 x 8,
+/// starting 12 pixels inside the edges (a maximised window's edges are off the screen).
+fn grid_points(rect: (i32, i32, i32, i32)) -> impl Iterator<Item = (i32, i32)> {
+    const INSET: i32 = 12;
+    const COLUMNS: i32 = 12;
+    const ROWS: i32 = 8;
+    let (left, top) = (rect.0 + INSET, rect.1 + INSET);
+    let width = (rect.2 - rect.0 - 2 * INSET).max(0);
+    let height = (rect.3 - rect.1 - 2 * INSET).max(0);
+    (0..COLUMNS * ROWS).map(move |i| {
+        let (column, row) = (i % COLUMNS, i / COLUMNS);
+        (left + width * column / (COLUMNS - 1), top + height * row / (ROWS - 1))
+    })
+}
+
 /// Give the keyboard back to a window that had it before one of ours took it.
 pub fn restore_foreground(hwnd: isize) {
     if hwnd != 0 && hwnd != foreground_window() {
@@ -583,6 +633,20 @@ fn work_in_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_points_reach_every_side_of_a_window_and_stay_inside() {
+        let points: Vec<_> = grid_points((-8, -8, 1928, 1048)).collect();
+        assert_eq!(points.len(), 96);
+        assert_eq!((points[0], points[95]), ((4, 4), (1916, 1036)));
+        // Too small to have an inside: still points, never a panic.
+        assert!(grid_points((0, 0, 10, 10)).all(|point| point == (12, 12)));
+    }
+
+    #[test]
+    fn a_window_that_is_gone_is_not_covered() {
+        assert!(!is_covered(0));
+    }
 
     #[test]
     fn a_win32_handle_survives_the_trip_to_the_render_thread() {
