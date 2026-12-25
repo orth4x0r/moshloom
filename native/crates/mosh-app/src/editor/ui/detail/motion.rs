@@ -17,6 +17,7 @@
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use mosh_core::{AudioModSource, Clip, ClipTransform, TransformMotionMode, TransformReact};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::detail::{
@@ -98,28 +99,13 @@ pub(super) fn draw(
     }
 }
 
-/// The Motion page of the side column: the same three sections, one under the other.
-pub(super) fn draw_side(
-    ui: &mut egui::Ui,
-    model: &EditorModel,
-    clip: &Clip,
-    width: f32,
-    out: &mut Vec<Command>,
-) {
-    position_section(ui, clip, width, true, out);
-    ui.add_space(8.0);
-    drive_section(ui, model, clip, width, true, out);
-    ui.add_space(8.0);
-    depth_section(ui, clip, width, ROOMY_ROW, out);
-}
-
 /// One line in the clip column that says where the clip sits and whether it moves; a click opens
 /// (or leaves) the Motion face. Returns whether it was clicked.
 pub(super) fn summary_button(ui: &mut egui::Ui, rect: Rect, clip: &Clip, on: bool) -> bool {
     let response = ui
         .interact(rect, ui.scope_id().with("stage_summary"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(
+        .tip(
             "Stage position and beat motion of this clip.\nClick for the Motion controls, or drag the clip in the Stage Preview",
         );
     let fill = if on {
@@ -206,7 +192,7 @@ fn bipolar_bar(
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!(
+        .tip(format!(
             "{tip}\nDrag left/right · Shift+drag for fine control · Double-click to centre"
         ));
     let painter = ui.painter();
@@ -357,7 +343,7 @@ fn position_section(
                     .fixed_decimals(0)
                     .suffix(unit),
             )
-            .on_hover_text(format!("{tip}\nDrag, or double-click to type an exact value"))
+            .tip(format!("{tip}\nDrag, or double-click to type an exact value"))
             .changed();
     }
     if changed {
@@ -423,7 +409,7 @@ fn drive_section(
         let response = ui
             .interact(rect, ui.scope_id().with(("stage_motion_src", id, index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("Driven by: {}\n{tip}", source.name()));
+            .tip(format!("Driven by: {}\n{tip}", source.name()));
         let on = motion.source == source;
         let off_chip = source == AudioModSource::None;
         let fill = match (on, response.hovered()) {

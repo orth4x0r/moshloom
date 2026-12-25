@@ -1,6 +1,6 @@
 //! The show lock: the control window keeps drawing the running show and takes no input.
 //!
-//! Perform mode only hides panels; a stray click there still launches a clip. While the lock is on
+//! The show view and closed panels only hide controls; a stray click there still launches a clip. While the lock is on
 //! the strip at the bottom is all that answers: Blackout, Freeze, and an Unlock that has to be
 //! held. MIDI hardware is not part of the window and keeps working.
 //!
@@ -9,6 +9,7 @@
 use egui::{Align2, Key, Rect, Sense};
 
 use super::{EditorUi, UiAction, monitor, widgets};
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel, NoteSeverity};
 use crate::editor::theme;
 
@@ -126,7 +127,7 @@ pub(super) fn bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) 
     let response = ui
         .interact(unlock, ui.scope_id().with("unlock_hold"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Hold for a second to unlock the controls (or press Ctrl+Shift+L)");
+        .tip("Hold for a second to unlock the controls (or press Ctrl+Shift+L)");
     if response.is_pointer_button_down_on() {
         let since = *state.unlock_held_since.get_or_insert(now);
         if now - since >= UNLOCK_HOLD {
@@ -155,32 +156,7 @@ pub(super) fn bar(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel) 
 
     let freeze = place(rect.right() - pad - 72.0, 72.0);
     let blackout = place(freeze.left() - theme::GAP - 72.0, 72.0);
-    if monitor::pill_toggle(
-        ui,
-        blackout,
-        "lock_blackout",
-        "Blackout",
-        state.master.blackout,
-        theme::DANGER,
-        theme::TEXT,
-        "Black out the stage (Shift+B)",
-    ) {
-        state.master.blackout = !state.master.blackout;
-        state.actions.push(UiAction::SetMasterMix(state.master));
-    }
-    if monitor::pill_toggle(
-        ui,
-        freeze,
-        "lock_freeze",
-        "Freeze",
-        state.master.hold,
-        theme::AMBER,
-        theme::ON_ACCENT,
-        "Hold the current frame on the stage (Shift+H)",
-    ) {
-        state.master.hold = !state.master.hold;
-        state.actions.push(UiAction::SetMasterMix(state.master));
-    }
+    monitor::emergency(ui, state, blackout, freeze, "lock");
 
     // What needs the performer (a lost display, a lost GPU) still reaches them.
     let message = Rect::from_min_max(

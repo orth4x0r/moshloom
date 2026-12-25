@@ -19,6 +19,7 @@
 use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
 use mosh_core::{BlendMode, ControlEvent, LaunchQuantize, Layer, LayerKind};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS, bar_len_at};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
@@ -298,7 +299,7 @@ fn opacity_bar(
     };
     let response = ui
         .interact(rect, ui.scope_id().with(("opacity", layer)), Sense::click_and_drag())
-        .on_hover_text(tip);
+        .tip(tip);
     let painter = ui.painter();
     let hot = response.hovered() || response.dragged();
     widgets::fader_body(
@@ -467,7 +468,7 @@ fn layer_identity(
     let badge_resp = ui
         .interact(rects.badge, ui.scope_id().with(("layer_badge", index)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Click to inspect Layer {}", index + 1));
+        .tip(format!("Click to inspect Layer {}", index + 1));
     if badge_resp.clicked() {
         state.selected_layer = index;
         state.detail_tab = DetailTab::Layer;
@@ -513,7 +514,7 @@ fn layer_identity(
             for kind in widgets::LAYER_KINDS {
                 if ui
                     .selectable_label(layer.kind == kind, widgets::kind_label(kind))
-                    .on_hover_text(widgets::kind_tip(kind))
+                    .tip(widgets::kind_tip(kind))
                     .clicked()
                 {
                     out.push(Command::SetLayerKind { layer: index, kind });
@@ -534,7 +535,7 @@ fn layer_identity(
         } else {
             egui::CursorIcon::Default
         })
-        .on_hover_text(if can_delete {
+        .tip(if can_delete {
             format!("Delete Layer {}… (asks for confirmation)", index + 1)
         } else {
             "Cannot delete the last remaining layer".to_string()
@@ -669,7 +670,7 @@ fn layer_mix(
         ink,
         widgets::stop_icon,
     )
-    .on_hover_text("Stop this layer at the next launch point")
+    .tip("Stop this layer at the next launch point")
     .clicked()
     {
         state.selected_layer = index;
@@ -696,7 +697,7 @@ fn picker(
             .selected_text(label.to_string())
             .show_ui(ui, |ui| list(ui))
             .response
-            .on_hover_text(tip)
+            .tip(tip)
             .rect
     })
     .inner
@@ -866,7 +867,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                         out.push(Command::SelectScene(scene));
                     }
                     response
-                        .on_hover_text("Launch every clip in this row (right-click: rename, duplicate, delete)")
+                        .tip("Launch every clip in this row (right-click: rename, duplicate, delete)")
                         .context_menu(|ui| {
                             ui.label("Scene Name");
                             if let Some(name) = widgets::text_field(
@@ -903,7 +904,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.painter().text(
                         Pos2::new(rect.left() + 8.0, y + 6.0),
                         Align2::LEFT_TOP,
-                        "Drag a visual from the library onto a slot to make a clip.",
+                        "Drag a visual from the browser onto a slot to make a clip.",
                         theme::body(),
                         theme::DIM,
                     );
@@ -925,7 +926,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     ui.painter().text(
         Pos2::new(scenes_x + 8.0, head_bar.center().y),
         Align2::LEFT_CENTER,
-        if narrow { "SCENES 1–9" } else { "SCENES · KEYS 1–9" },
+        if narrow { "MASTER" } else { "MASTER · SCENES" },
         theme::tiny(),
         theme::FAINT,
     );
@@ -948,7 +949,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 theme::DIM,
                 widgets::plus_icon,
             )
-            .on_hover_text("add a layer on top")
+            .tip("add a layer on top")
             .clicked()
             {
                 out.push(Command::AddLayer);
@@ -1102,7 +1103,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         "Stop all",
         false,
     )
-    .on_hover_text("stop every layer (0)")
+    .tip("stop every layer (0)")
     .clicked()
     {
         for layer in 0..layers {
@@ -1116,7 +1117,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         "+ Scene",
         false,
     )
-    .on_hover_text("add a scene row")
+    .tip("add a scene row")
     .clicked()
     {
         out.push(Command::AddScene);
@@ -1153,7 +1154,7 @@ fn slot(
     });
     // A narrow column cuts a long name short: the whole of it is one hover away.
     let response = match clip {
-        Some(clip) => response.on_hover_text(format!(
+        Some(clip) => response.tip(format!(
             "{}\n{}",
             clip.name,
             crate::editor::model::catalog_entry(&clip.visualizer)
@@ -1216,8 +1217,8 @@ fn slot(
         }
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(
-                "Empty slot — click to select it for the library's + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
+            .tip(
+                "Empty slot — click to select it for the browser's + or Ctrl+V · double-click to add · drag a Visual/FX here · right-click to pick",
             );
         if response.double_clicked() {
             let is_overlay = model
@@ -1541,7 +1542,7 @@ fn mix_pill(
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip);
+        .tip(tip);
     let fill = if active {
         active_bg
     } else {

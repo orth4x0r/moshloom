@@ -1,22 +1,23 @@
 //! The one bar at the top: where the show is and what it is doing, readable from a step back.
 //!
-//! The menu and the show's name, then the three workspaces (Deck, Timeline, Perform), then, in
-//! the order the questions come during a rehearsal: what drives the show, is Live connected, how fast, where, which song, how loud does the analysis
-//! think it is, did it just see a build or a drop, and is the frame inside its budget. The
-//! output sits at the right end.
+//! In Live's order: the menu, tempo, launch quantize and position; then what drives the stage,
+//! what it hears (source and song) and what it makes of it (energy, builds and drops); and at the
+//! right end the view, the output and `Start show`.
 //!
 //! What fits is decided by [`top_bar_plan`], a pure function of the width: a narrow window drops
 //! the frame times, the song, the help button and the long labels, and never overlaps.
 
 use egui::{Align2, Pos2, Rect, Vec2};
-use mosh_core::ShowMode;
+use mosh_core::{LaunchQuantize, ShowMode};
 
+use crate::editor::ui::widgets::Tip;
 use crate::budget::{CPU_MS_PER_FRAME, GPU_MS_PER_FRAME};
 use crate::core::{SourceKind, TempoSource};
 use crate::editor::model::{Command, EditorModel, View, bar_len_at};
+use crate::editor::readiness;
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, caption, clipped_text};
-use crate::editor::ui::{EditorUi, UiAction};
+use crate::editor::ui::{EditorUi, QUANTIZES, UiAction, quantize_label, show_view};
 use crate::monitor::OutputMode;
 use crate::preview::fit;
 
@@ -25,16 +26,18 @@ const MENU_COMPACT: f32 = 32.0;
 const POSITION: f32 = 56.0;
 const FRAME: f32 = 62.0;
 const PREVIEW: f32 = 86.0;
-const STAGE: f32 = 84.0;
+const QUANTIZE: f32 = 70.0;
 const HELP: f32 = 26.0;
 
 /// What the top bar shows at a given width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TopBarPlan {
-    /// The `?` button (`F1`, `?` and the Help menu open the same list).
+    /// The `?` button (`F1` and the Help menu open the same list).
     pub help: bool,
-    /// Short labels on the view switch, the mode switch and the lamps.
+    /// Short labels on every switch, and launch quantize left to the status bar.
     pub compact: bool,
+    /// The program's and the show's name beside the menu button (the window's title has both).
+    pub name: bool,
     /// The song name's width; 0 hides it.
     pub song: f32,
     pub frame: bool,
@@ -46,19 +49,19 @@ pub struct TopBarPlan {
 impl TopBarPlan {
     /// The menu button, with the program's and the show's name where there is room.
     fn menu(self) -> f32 {
-        if self.compact { MENU_COMPACT } else { MENU }
+        if self.name { MENU } else { MENU_COMPACT }
     }
 
     fn view(self) -> f32 {
-        if self.compact { 3.0 * 38.0 } else { 3.0 * 64.0 }
+        2.0 * if self.compact { 38.0 } else { 62.0 }
     }
 
     fn mode(self) -> f32 {
-        if self.compact { 3.0 * 34.0 } else { 3.0 * 53.0 }
+        3.0 * if self.compact { 33.0 } else { 60.0 }
     }
 
     fn lamps(self) -> f32 {
-        if self.compact { 3.0 * 26.0 } else { 3.0 * 42.0 }
+        3.0 * if self.compact { 26.0 } else { 36.0 }
     }
 
     fn source(self) -> f32 {
@@ -67,35 +70,47 @@ impl TopBarPlan {
 
     /// Tempo readout (`{:.1}`) plus `÷2`, `×2`, `Tap`, and source pill above.
     fn tempo(self) -> f32 {
-        if self.compact { 112.0 } else { 126.0 }
+        if self.compact { 110.0 } else { 126.0 }
     }
 
     fn intensity(self) -> f32 {
-        if self.compact { 76.0 } else { 96.0 }
+        if self.compact { 62.0 } else { 84.0 }
+    }
+
+    fn stage(self) -> f32 {
+        if self.compact { 70.0 } else { 84.0 }
+    }
+
+    /// The `Start show` button.
+    fn start(self) -> f32 {
+        if self.compact { 50.0 } else { 100.0 }
     }
 
     /// The gap between groups.
     fn pad(self) -> f32 {
-        if self.compact { 7.0 } else { 11.0 }
+        if self.compact { 6.0 } else { 11.0 }
     }
 }
 
-/// Decide what fits in `width`: the essentials always (menu, workspaces, mode, source, tempo,
-/// position, intensity, lamps, output), then full labels, the song, the preview, the help button
-/// and the frame times as room allows.
+/// Decide what fits in `width`: the essentials always, then full labels, the song, the names, the
+/// help button, the preview and the frame times as room allows.
 pub fn top_bar_plan(width: f32) -> TopBarPlan {
     let total = |plan: TopBarPlan| {
         let mut items = vec![
             plan.menu(),
-            plan.view(),
-            plan.mode(),
-            plan.source(),
             plan.tempo(),
             POSITION,
+            plan.mode(),
+            plan.source(),
             plan.intensity(),
             plan.lamps(),
-            STAGE,
+            plan.view(),
+            plan.stage(),
+            plan.start(),
         ];
+        if !plan.compact {
+            items.push(QUANTIZE);
+        }
         if plan.help {
             items.push(HELP);
         }
@@ -113,15 +128,17 @@ pub fn top_bar_plan(width: f32) -> TopBarPlan {
     let mut plan = TopBarPlan {
         help: false,
         compact: true,
+        name: false,
         song: 0.0,
         frame: false,
         preview: false,
         used: 0.0,
     };
-    // Each step is kept only if the bar still fits with it. The song comes before the frame times.
-    let steps: [fn(&mut TopBarPlan); 5] = [
+    // Each step is kept only if the bar still fits with it.
+    let steps: [fn(&mut TopBarPlan); 6] = [
         |plan| plan.compact = false,
-        |plan| plan.song = 96.0,
+        |plan| plan.song = 72.0,
+        |plan| plan.name = true,
         |plan| plan.help = true,
         |plan| plan.preview = true,
         |plan| plan.frame = true,
@@ -135,10 +152,89 @@ pub fn top_bar_plan(width: f32) -> TopBarPlan {
     }
     // Whatever is left over goes to the song name, which is the one thing that can be long.
     if plan.song > 0.0 {
-        plan.song = (plan.song + (width - total(plan))).clamp(96.0, 220.0);
+        plan.song = (plan.song + (width - total(plan))).clamp(72.0, 220.0);
     }
     plan.used = total(plan);
     plan
+}
+
+/// `Start show`: the one button between opening the app and playing. Its mark says how the show
+/// stands already. Once started, it goes back to the show view.
+fn start_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    compact: bool,
+    state: &mut EditorUi,
+    model: &EditorModel,
+    out: &mut Vec<Command>,
+) {
+    let now = ui.input(|input| input.time);
+    let checks = show_view::checks(state, model, now);
+    let started = state.show_started_at.is_some();
+    let mut tip = if started {
+        "Back to the show view, with the controls locked.".to_string()
+    } else {
+        "Start show: turns Autopilot on, puts the stage on the projector and locks the controls."
+            .to_string()
+    };
+    for check in &checks {
+        tip.push_str(&format!("\n{}: {}", check.name, check.title));
+    }
+    let response = ui
+        .interact(rect, ui.scope_id().with("start_show"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .tip(tip);
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::RADIUS, widgets::button_fill(&response, theme::RAISED));
+    painter.rect_stroke(
+        rect,
+        theme::RADIUS,
+        egui::Stroke::new(1.0, theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    let mut words = rect.shrink2(Vec2::new(4.0, 0.0));
+    if !compact {
+        let center = Pos2::new(rect.left() + 14.0, rect.center().y);
+        show_view::level_mark(painter, center, 6.5, readiness::overall(&checks));
+        words.min.x += 18.0;
+    }
+    clipped_text(
+        painter,
+        words,
+        Align2::CENTER_CENTER,
+        match (compact, started) {
+            (true, false) => "Start",
+            (true, true) => "Show",
+            (false, false) => "Start show",
+            (false, true) => "Show view",
+        },
+        if compact { theme::small() } else { theme::strong() },
+        theme::TEXT,
+    );
+    if response.clicked() {
+        show_view::start(ui.ctx(), state, model, out);
+    }
+}
+
+/// When a launched clip or scene comes in, in Live's words.
+fn quantize_menu(ui: &mut egui::Ui, area: Rect, current: LaunchQuantize, out: &mut Vec<Command>) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(area).id_salt("quantize_menu"), |ui| {
+        ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+        ui.spacing_mut().interact_size.y = area.height();
+        egui::ComboBox::from_id_salt("quantize")
+            .width(area.width())
+            .truncate()
+            .selected_text(quantize_label(current))
+            .show_ui(ui, |ui| {
+                for kind in QUANTIZES {
+                    if ui.selectable_label(kind == current, quantize_label(kind)).clicked() {
+                        out.push(Command::SetQuantize(kind));
+                    }
+                }
+            })
+            .response
+            .tip("Launch quantization: a launched clip or scene waits for the next beat, bar or four bars.");
+    });
 }
 
 /// Bar and beat as Live's transport shows them: `17.3` is the third beat of bar 17.
@@ -202,7 +298,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         .and_then(|path| path.rsplit(['/', '\\']).next())
         .unwrap_or("new show")
         .to_string();
-    if plan.compact {
+    if !plan.name {
         if modified {
             painter.circle_filled(icon.right_top() + Vec2::new(-4.0, 9.0), 3.0, theme::AMBER);
         }
@@ -238,188 +334,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     egui::Popup::menu(&response).show(|ui| {
         crate::editor::ui::app_menu(ui, state, model, out);
     });
-    response.on_hover_text(if modified {
+    response.tip(if modified {
         format!("Menu · {show_name} has unsaved changes (Ctrl+S)")
     } else {
         format!("Menu · {show_name}")
     });
-
-    // The workspaces: two ways to build a show and one to play it.
-    let tabs = Rect::from_min_size(
-        Pos2::new(x, rect.center().y - 16.0),
-        Vec2::new(plan.view(), 32.0),
-    );
-    x += plan.view() + pad;
-    let labels: [&str; 3] = if plan.compact {
-        ["Deck", "Arr", "Perf"]
-    } else {
-        ["Deck", "Timeline", "Perform"]
-    };
-    let selected = match (state.perform_mode, model.view()) {
-        (true, _) => 2,
-        (false, View::Session) => 0,
-        (false, View::Arrangement) => 1,
-    };
-    if let Some(index) = widgets::segmented(
-        ui,
-        tabs,
-        "view",
-        &labels,
-        Some(selected),
-        &[
-            "Deck: the grid of clips and scenes, with the library and the inspector (Tab)",
-            "Timeline: the show laid out in bars, with song markers (Tab)",
-            "Perform: only the scenes and a large stage, for playing live",
-        ],
-    ) {
-        let view = if index == 1 { View::Arrangement } else { View::Session };
-        state.perform_mode = index == 2;
-        if model.view() != view {
-            out.push(Command::SelectView(view));
-        }
-    }
-
-    // Show mode: what drives the stage.
-    let area = group(&mut x, plan.mode(), "STAGE FOLLOWS");
-    let labels: [&str; 3] = if plan.compact {
-        ["Arr", "Man", "Auto"]
-    } else {
-        ["Timeline", "Manual", "Auto-DJ"]
-    };
-    let modes = [ShowMode::Arrangement, ShowMode::Session, ShowMode::Autopilot];
-    if let Some(index) = widgets::segmented(
-        ui,
-        area,
-        "mode",
-        &labels,
-        modes.iter().position(|mode| *mode == project.mode),
-        &[
-            "Timeline: visuals follow the arrangement timeline (M cycles)",
-            "Manual: launch scenes and clips by hand (M cycles)",
-            "Auto-DJ: automatically switches scenes on drops and energy changes (M cycles)",
-        ],
-    ) {
-        out.push(Command::SetMode(modes[index]));
-    }
-
-    // Source: built-in Song player, Ableton Live Tap, System Loopback / Line-In, or Silent.
-    divide(x);
-    let area = group(&mut x, plan.source(), "AUDIO");
-    // Add a song: a small plus at the end of the source, where the audio comes from.
-    let song_btn_rect = Rect::from_min_size(
-        Pos2::new(area.right() - 20.0, area.center().y - 10.0),
-        Vec2::splat(20.0),
-    );
-    let song_btn_resp = ui
-        .interact(
-            song_btn_rect,
-            ui.scope_id().with("top_add_song"),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(
-            "Add / queue songs (.mp3, .wav, .flac, .ogg, .m4a) or Ableton .asd warp files.\nSibling .asd warp markers auto-lock exact BPM & beat grid.",
-        );
-    painter.rect_filled(
-        song_btn_rect,
-        theme::RADIUS,
-        if song_btn_resp.hovered() { theme::HOVER } else { theme::RAISED },
-    );
-    widgets::plus_icon(&painter, song_btn_rect, theme::TEXT);
-    if song_btn_resp.clicked() {
-        state.actions.push(UiAction::PickSongFiles);
-    }
-
-    let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
-    let (dot, label) = match status.source.0 {
-        SourceKind::Song => (theme::ACCENT, "Song"),
-        SourceKind::Plugin => (theme::ACCENT, "Live"),
-        SourceKind::Loopback if is_line_in => {
-            (theme::ACCENT, if plan.compact { "Mic" } else { "Mic/Line" })
-        }
-        SourceKind::Loopback => (theme::WARN, if plan.compact { "loop" } else { "loopback" }),
-        SourceKind::Silent => (theme::FAINT, "silent"),
-    };
-    let has_song = state.song.current.is_some();
-    let show_audio_play = has_song && plan.song <= 0.0;
-    let source_area = Rect::from_min_max(
-        area.min,
-        Pos2::new(
-            song_btn_rect.left() - if show_audio_play { 22.0 } else { 2.0 },
-            area.bottom(),
-        ),
-    );
-    painter.circle_filled(Pos2::new(source_area.left() + 4.0, source_area.center().y), 3.5, dot);
-    clipped_text(
-        &painter,
-        Rect::from_min_max(
-            Pos2::new(source_area.left() + 12.0, source_area.top()),
-            source_area.max,
-        ),
-        Align2::LEFT_CENTER,
-        label,
-        if show_audio_play { theme::small() } else { theme::body() },
-        theme::TEXT,
-    );
-    if show_audio_play {
-        let play_rect = Rect::from_min_size(
-            Pos2::new(song_btn_rect.left() - 21.0, area.center().y - 10.0),
-            Vec2::splat(20.0),
-        );
-        let play_resp = ui
-            .interact(
-                play_rect,
-                ui.scope_id().with("top_audio_song_play"),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(if state.song.playing {
-                "Pause song (Space)"
-            } else {
-                "Play song (Space)"
-            });
-        painter.rect_filled(
-            play_rect,
-            theme::RADIUS,
-            if play_resp.hovered() { theme::HOVER } else { theme::RAISED },
-        );
-        let ink = if state.song.playing { theme::ACCENT } else { theme::TEXT };
-        if state.song.playing {
-            widgets::pause_icon(&painter, play_rect, ink);
-        } else {
-            widgets::play_icon(&painter, play_rect, ink);
-        }
-        if play_resp.clicked() {
-            state.actions.push(UiAction::SongTogglePlay);
-        }
-    }
-    let source_resp = ui
-        .interact(source_area, ui.scope_id().with("source"), egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(match status.source.0 {
-            SourceKind::Song => {
-                "Built-in Song player: playing audio to speakers & driving visuals in sync (with .asd warp lock when available).\nClick to open the Songs & Queue tab."
-            }
-            SourceKind::Plugin => {
-                "Audio bridge (ilanaVisual Tap on master): audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
-            }
-            SourceKind::Loopback if is_line_in => {
-                "Line-In / Microphone audio input: listening to your selected capture device.\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
-            }
-            SourceKind::Loopback => {
-                "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
-            }
-            SourceKind::Silent => {
-                "No audio detected yet.\nClick '+' or drop an audio / .asd file, use the Tap bridge, or sync via MIDI."
-            }
-        });
-    if source_resp.clicked() {
-        state.perform_mode = false;
-        state.browser_tab = crate::editor::ui::BrowserTab::Songs;
-        if !model.panels().browser {
-            out.push(Command::SetBrowser(true));
-        }
-    }
 
     let tempo_source = if status.tempo_source != TempoSource::Audio {
         status.tempo_source
@@ -494,7 +413,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(pill_tip);
+            .tip(pill_tip);
         let hot = pill_resp.hovered();
         painter.rect_filled(
             pill_rect,
@@ -539,7 +458,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             ui.scope_id().with("tempo_source_badge"),
             egui::Sense::hover(),
         )
-        .on_hover_text(pill_tip);
+        .tip(pill_tip);
     }
 
     // Number, then one row of three cells: half, double, tap.
@@ -553,7 +472,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     let mut tempo_cell = |left: f32, width: f32, id: &str, label: &str, ink, tip: &str| -> bool {
         let cell = Rect::from_min_size(Pos2::new(left, cells.top()), Vec2::new(width, cells.height()));
         widgets::ghost_button(ui, cell, id, label, ink, false)
-            .on_hover_text(tip)
+            .tip(tip)
             .clicked()
     };
     if tempo_cell(
@@ -635,7 +554,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let bpm_resp = ui
             .interact(bpm_area, ui.scope_id().with("bpm_drag"), egui::Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-            .on_hover_text(if is_manual {
+            .tip(if is_manual {
                 "Manual BPM override active.\nDrag up/down to adjust, click to type BPM, click MANUAL × or double-click for Auto."
             } else if is_midi {
                 "Synced to external MIDI Clock.\nDrag up/down or click to type manual override, or press T / click Tap."
@@ -693,6 +612,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         }
     }
 
+    // Launch quantize, where Live has it. A narrow window has it in the status bar.
+    if !plan.compact {
+        let area = group(&mut x, QUANTIZE, "LAUNCH");
+        quantize_menu(ui, area, project.session.quantize, out);
+    }
+
     // Position, with the bar's progress under it.
     let area = group(&mut x, POSITION, "BAR");
     let beats = bar_len_at(&project.arrangement.sig_map, status.ppq);
@@ -721,6 +646,148 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         theme::ACCENT,
     );
 
+    divide(x);
+    // Show mode: what drives the stage.
+    let area = group(&mut x, plan.mode(), "STAGE FOLLOWS");
+    let labels: [&str; 3] = if plan.compact {
+        ["Arr", "Man", "Auto"]
+    } else {
+        ["Arrange", "Manual", "Autopilot"]
+    };
+    let modes = [ShowMode::Arrangement, ShowMode::Session, ShowMode::Autopilot];
+    if let Some(index) = widgets::segmented(
+        ui,
+        area,
+        "mode",
+        &labels,
+        modes.iter().position(|mode| *mode == project.mode),
+        &[
+            "Arrangement: the visuals follow Live's playhead along the Arrangement (M cycles)",
+            "Manual: launch scenes and clips by hand (M cycles)",
+            "Autopilot: changes scenes by itself on drops and energy changes (M cycles)",
+        ],
+    ) {
+        out.push(Command::SetMode(modes[index]));
+    }
+
+    // Source: built-in Song player, Ableton Live Tap, System Loopback / Line-In, or Silent.
+    let area = group(&mut x, plan.source(), "AUDIO");
+    // Add a song: a small plus at the end of the source, where the audio comes from.
+    let song_btn_rect = Rect::from_min_size(
+        Pos2::new(area.right() - 20.0, area.center().y - 10.0),
+        Vec2::splat(20.0),
+    );
+    let song_btn_resp = ui
+        .interact(
+            song_btn_rect,
+            ui.scope_id().with("top_add_song"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .tip(
+            "Add / queue songs (.mp3, .wav, .flac, .ogg, .m4a) or Ableton .asd warp files.\nSibling .asd warp markers auto-lock exact BPM & beat grid.",
+        );
+    painter.rect_filled(
+        song_btn_rect,
+        theme::RADIUS,
+        if song_btn_resp.hovered() { theme::HOVER } else { theme::RAISED },
+    );
+    widgets::plus_icon(&painter, song_btn_rect, theme::TEXT);
+    if song_btn_resp.clicked() {
+        state.actions.push(UiAction::PickSongFiles);
+    }
+
+    let is_line_in = state.settings.audio_mode == crate::settings::AudioCaptureMode::LineIn;
+    let (dot, label) = match status.source.0 {
+        SourceKind::Song => (theme::ACCENT, "Song"),
+        SourceKind::Plugin => (theme::ACCENT, "Live"),
+        SourceKind::Loopback if is_line_in => {
+            (theme::ACCENT, if plan.compact { "Mic" } else { "Mic/Line" })
+        }
+        SourceKind::Loopback => (theme::WARN, if plan.compact { "loop" } else { "loopback" }),
+        SourceKind::Silent => (theme::FAINT, "silent"),
+    };
+    let has_song = state.song.current.is_some();
+    let show_audio_play = has_song && plan.song <= 0.0;
+    let source_area = Rect::from_min_max(
+        area.min,
+        Pos2::new(
+            song_btn_rect.left() - if show_audio_play { 22.0 } else { 2.0 },
+            area.bottom(),
+        ),
+    );
+    painter.circle_filled(Pos2::new(source_area.left() + 4.0, source_area.center().y), 3.5, dot);
+    clipped_text(
+        &painter,
+        Rect::from_min_max(
+            Pos2::new(source_area.left() + 12.0, source_area.top()),
+            source_area.max,
+        ),
+        Align2::LEFT_CENTER,
+        label,
+        if show_audio_play { theme::small() } else { theme::body() },
+        theme::TEXT,
+    );
+    if show_audio_play {
+        let play_rect = Rect::from_min_size(
+            Pos2::new(song_btn_rect.left() - 21.0, area.center().y - 10.0),
+            Vec2::splat(20.0),
+        );
+        let play_resp = ui
+            .interact(
+                play_rect,
+                ui.scope_id().with("top_audio_song_play"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .tip(if state.song.playing {
+                "Pause song (Space)"
+            } else {
+                "Play song (Space)"
+            });
+        painter.rect_filled(
+            play_rect,
+            theme::RADIUS,
+            if play_resp.hovered() { theme::HOVER } else { theme::RAISED },
+        );
+        let ink = if state.song.playing { theme::ACCENT } else { theme::TEXT };
+        if state.song.playing {
+            widgets::pause_icon(&painter, play_rect, ink);
+        } else {
+            widgets::play_icon(&painter, play_rect, ink);
+        }
+        if play_resp.clicked() {
+            state.actions.push(UiAction::SongTogglePlay);
+        }
+    }
+    let source_resp = ui
+        .interact(source_area, ui.scope_id().with("source"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .tip(match status.source.0 {
+            SourceKind::Song => {
+                "Built-in Song player: playing audio to speakers & driving visuals in sync (with .asd warp lock when available).\nClick to open the Songs & Queue tab."
+            }
+            SourceKind::Plugin => {
+                "Audio bridge (ilanaVisual Tap on master): audio and transport.\nClick to open the Songs tab or load an .mp3/.wav."
+            }
+            SourceKind::Loopback if is_line_in => {
+                "Line-In / Microphone audio input: listening to your selected capture device.\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
+            }
+            SourceKind::Loopback => {
+                "System Loopback: listening to your speakers (Spotify, YouTube, DJ app).\nClick to open the Songs tab, or click '+' / drop an audio or .asd file."
+            }
+            SourceKind::Silent => {
+                "No audio detected yet.\nClick '+' or drop an audio / .asd file, use the Tap bridge, or sync via MIDI."
+            }
+        });
+    if source_resp.clicked() {
+        state.perform_mode = false;
+        state.browser_tab = crate::editor::ui::BrowserTab::Songs;
+        if !model.panels().browser {
+            out.push(Command::SetBrowser(true));
+        }
+    }
+
     if plan.song > 0.0 {
         let has_song = state.song.current.is_some();
         let song_caption = if has_song && state.song.asd_bpm.is_some() {
@@ -735,7 +802,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let play_resp = ui
                 .interact(play_r, ui.scope_id().with("top_song_play"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if playing {
+                .tip(if playing {
                     "Pause song (Space)"
                 } else {
                     "Play song (Space)"
@@ -791,7 +858,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             let info_resp = ui
                 .interact(text_area, ui.scope_id().with("top_song_info"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(tip);
+                .tip(tip);
             if info_resp.clicked() {
                 state.perform_mode = false;
                 state.browser_tab = crate::editor::ui::BrowserTab::Songs;
@@ -867,7 +934,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Automation locked (L) — click to unlock");
+            .tip("Automation locked (L) — click to unlock");
         painter.rect_filled(
             lock_rect,
             3.0,
@@ -942,7 +1009,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         line(area.top() - 1.0, "GPU", status.gpu_ms, GPU_MS_PER_FRAME);
         line(area.top() + 12.0, "CPU", status.cpu_ms, CPU_MS_PER_FRAME);
         ui.interact(area, ui.scope_id().with("frame"), egui::Sense::hover())
-            .on_hover_text("the stage's frame: GPU under 6 ms, render thread under 2 ms");
+            .tip("the stage's frame: GPU under 6 ms, render thread under 2 ms");
     }
 
     // The right end: help, the stage button, the preview.
@@ -953,7 +1020,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
             Vec2::new(HELP, control_h),
         );
         if widgets::flat_button(ui, help, "help", "?", model.panels().help)
-            .on_hover_text("shortcuts (?)")
+            .tip("Keyboard shortcuts (F1)")
             .clicked()
         {
             out.push(Command::SetHelp(!model.panels().help));
@@ -961,9 +1028,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         right = help.left() - pad;
     }
 
+    let start = Rect::from_min_size(
+        Pos2::new(right - plan.start(), rect.top() + 9.0),
+        Vec2::new(plan.start(), rect.height() - 18.0),
+    );
+    start_button(ui, start, plan.compact, state, model, out);
+    right = start.left() - pad;
+
     let stage = Rect::from_min_size(
-        Pos2::new(right - STAGE, control_top),
-        Vec2::new(STAGE, control_h),
+        Pos2::new(right - plan.stage(), control_top),
+        Vec2::new(plan.stage(), control_h),
     );
     let output_caption = caption(&painter, Pos2::new(stage.left(), top), "OUTPUT");
     let mode = state.stage.output_mode;
@@ -1051,7 +1125,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     ui.separator();
                     if ui
                         .selectable_label(test_card, "Test Card")
-                        .on_hover_text(crate::editor::ui::TEST_CARD_TIP)
+                        .tip(crate::editor::ui::TEST_CARD_TIP)
                         .clicked()
                     {
                         state.master.test_card = !test_card;
@@ -1092,7 +1166,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
                     }
                 })
                 .response
-                .on_hover_text(match mode {
+                .tip(match mode {
                     _ if test_card => {
                         "The output shows the test card instead of the show. Choose Test Card again to turn it off."
                     }
@@ -1119,6 +1193,28 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
     );
     right = stage.left() - pad;
 
+    // The two views, as in Live: `Tab` goes from one to the other.
+    let tabs = Rect::from_min_size(Pos2::new(right - plan.view(), control_top), Vec2::new(plan.view(), control_h));
+    caption(&painter, Pos2::new(tabs.left(), top), "VIEW");
+    right = tabs.left() - pad;
+    let labels: [&str; 2] = if plan.compact { ["Sess", "Arr"] } else { ["Session", "Arrange"] };
+    if let Some(index) = widgets::segmented(
+        ui,
+        tabs,
+        "view",
+        &labels,
+        Some(if model.view() == View::Session { 0 } else { 1 }),
+        &[
+            "Session: the grid of clips and scenes (Tab)",
+            "Arrangement: the show laid out in bars, with song markers (Tab)",
+        ],
+    ) {
+        let view = if index == 1 { View::Arrangement } else { View::Session };
+        if model.view() != view {
+            out.push(Command::SelectView(view));
+        }
+    }
+
     let dock_open =
         crate::editor::ui::monitor_dock_width(rect.width(), model.panels().monitor) > 0.0;
     let compact_monitor_open = !dock_open
@@ -1132,7 +1228,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut EditorUi, model: &EditorModel, out: &
         let on = state.preview_enabled();
         let response = ui
             .interact(slot, ui.scope_id().with("preview"), egui::Sense::click())
-            .on_hover_text(if on {
+            .tip(if on {
                 "what the stage shows (click or P: off)"
             } else {
                 "stage preview is off (click or P: on)"
@@ -1195,7 +1291,7 @@ mod tests {
         }
         // 800 wide: the essentials, with short labels.
         let narrow = top_bar_plan(800.0);
-        assert!(narrow.compact && !narrow.help && narrow.song == 0.0 && !narrow.frame);
+        assert!(narrow.compact && !narrow.name && !narrow.help && narrow.song == 0.0 && !narrow.frame);
         // 1280: full labels and the song; the frame times yield first.
         let laptop = top_bar_plan(1280.0);
         assert!(

@@ -1,4 +1,4 @@
-//! Context tab 2 of the inspector, in the order a layer is set up and then played:
+//! Context tab 2 of the detail panel, in the order a layer is set up and then played:
 //! which layer and what kind (with its internal resolution scale, `0.35×` to `1.0×`), how it
 //! lands on the layers below (blend mode by its full name, with what it does, and opacity), the
 //! performance switches (Mute/Solo, Crossfader Bus, Stop), and what it is playing.
@@ -6,6 +6,7 @@
 use egui::{Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::ControlEvent;
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel, MAX_LAYERS};
 use crate::editor::theme;
 use crate::editor::ui::detail::{
@@ -43,7 +44,6 @@ pub fn draw(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
     model: &EditorModel,
-    side: bool,
     out: &mut Vec<Command>,
 ) {
     let project = model.project();
@@ -55,7 +55,7 @@ pub fn draw(
     let layer = &layers[idx];
     let status = model.status();
 
-    Sections::show(ui, "detail_layer_scroll", side, |ui, sections| {
+    Sections::show(ui, "detail_layer_scroll", |ui, sections| {
 
                 // Column 1: Layer switcher + Kind + Blend
                 sections.section(ui, COL_LAYER, |ui, width| {
@@ -121,7 +121,7 @@ pub fn draw(
                                 theme::body(),
                                 theme::TEXT,
                             );
-                            if resp.on_hover_text("add a new compositing layer").clicked() {
+                            if resp.tip("add a new compositing layer").clicked() {
                                 out.push(Command::AddLayer);
                             }
                         }
@@ -198,7 +198,7 @@ pub fn draw(
                             Rect::from_min_size(grid.min + at * (cell + Vec2::splat(gap)), cell);
                         let on = layer.blend == blend;
                         if widgets::flat_button(ui, rect, ("layer_tab_blend", idx, i), name, on)
-                            .on_hover_text(BLEND_ABOUT[i])
+                            .tip(BLEND_ABOUT[i])
                             .clicked()
                             && !on
                         {
@@ -352,7 +352,7 @@ pub fn draw(
                             "Stop Layer",
                             false,
                         )
-                        .on_hover_text("stop clip playback on this layer at launch quantize")
+                        .tip("stop clip playback on this layer at launch quantize")
                         .clicked()
                         {
                             out.push(Command::StopLayer(idx));

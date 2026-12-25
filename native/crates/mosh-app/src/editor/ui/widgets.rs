@@ -2,7 +2,7 @@
 //!
 //! The bundled fonts have no play triangle, stop square or dice, so those are drawn as shapes.
 
-use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Id, Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use mosh_core::LayerKind;
 
 use crate::editor::theme;
@@ -17,6 +17,48 @@ pub fn button_fill(response: &Response, rest: Color32) -> Color32 {
     } else {
         rest
     }
+}
+
+/// Where the frame's tip and the Info View's own rectangle are kept between widgets.
+const TIP: &str = "info_view_tip";
+const INFO_VIEW: &str = "info_view_open";
+
+/// What a widget is for, said when the pointer rests on it.
+///
+/// With the Info View open the words go there, as in Live, and nothing covers what is being
+/// worked on; without it they are an ordinary tooltip.
+pub trait Tip {
+    fn tip(self, text: impl Into<String>) -> Self;
+}
+
+impl Tip for Response {
+    fn tip(self, text: impl Into<String>) -> Response {
+        let text = text.into();
+        let shown = self
+            .ctx
+            .data(|data| data.get_temp::<bool>(Id::unique(INFO_VIEW)))
+            .unwrap_or(false);
+        if !shown {
+            return self.on_hover_text(text);
+        }
+        if self.hovered() {
+            self.ctx.data_mut(|data| data.insert_temp(Id::unique(TIP), text));
+        }
+        self
+    }
+}
+
+/// Say at the start of a frame whether the Info View is there to take the tips.
+pub fn begin_tips(ctx: &egui::Context, info_view: bool) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique(INFO_VIEW), info_view);
+        data.remove::<String>(Id::unique(TIP));
+    });
+}
+
+/// The tip of what the pointer is on, once everything has been drawn.
+pub fn current_tip(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|data| data.get_temp::<String>(Id::unique(TIP)))
 }
 
 /// A clear section heading over a control group (WCAG AA readable). Returns where it was drawn.
@@ -254,7 +296,7 @@ pub fn segmented(
             .interact(cell, ui.scope_id().with((&id, index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(tip) = tips.get(index) {
-            response = response.on_hover_text(*tip);
+            response = response.tip(*tip);
         }
         let on = selected == Some(index);
         let fill = if on {

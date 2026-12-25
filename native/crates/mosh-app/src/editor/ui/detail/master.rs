@@ -1,10 +1,11 @@
-//! Context tab 3 of the inspector, the whole stage: Master Output Mix (when the stage part of the
+//! Context tab 3 of the detail panel, the whole stage: Master Output Mix (when the stage part of the
 //! right column does not show it already), the datamosh switch, Default Transition,
 //! Resolume Stage Routing, MP4 Recording, Spout2 Virtual Output, and Settings shortcut.
 
 use egui::{Align2, Pos2, Rect, Sense, Vec2};
 use mosh_core::{ControlEvent, TransitionKind};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::detail::{
@@ -17,20 +18,17 @@ pub fn draw(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
     model: &EditorModel,
-    side: bool,
-    mix: bool,
     out: &mut Vec<Command>,
 ) {
     let status = model.status();
     let project = model.project();
 
-    Sections::show(ui, "detail_master_scroll", side, |ui, sections| {
+    Sections::show(ui, "detail_master_scroll", |ui, sections| {
 
                 // Column 1: Master Mix controls
                 sections.section(ui, 268.0, |ui, width| {
-                    heading(ui, if mix { "MASTER OUTPUT MIX" } else { "DATAMOSH" });
+                    heading(ui, "MASTER OUTPUT MIX");
                     let mut changed = false;
-                    if mix {
                     let (op_rect, _) =
                         ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
                     let next_opacity = value_bar(
@@ -55,7 +53,6 @@ pub fn draw(
                     {
                         state.master.opacity = opacity;
                         changed = true;
-                    }
 
                     ui.add_space(2.0);
                     let (xf_rect, _) =
@@ -161,7 +158,6 @@ pub fn draw(
                         changed = true;
                     }
 
-                    if mix {
                     ui.add_space(2.0);
                     let (src_rect, _) =
                         ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
@@ -181,7 +177,6 @@ pub fn draw(
                     ) {
                         state.master.monitor_source = sources[i];
                         changed = true;
-                    }
                     }
 
                     if changed {
@@ -280,7 +275,7 @@ pub fn draw(
                             label,
                             active,
                         )
-                        .on_hover_text(format!("Set default transition duration to {beats} beats"))
+                        .tip(format!("Set default transition duration to {beats} beats"))
                         .clicked()
                         {
                             let kind = if def.kind == TransitionKind::Cut {
@@ -343,7 +338,7 @@ pub fn draw(
                         state.actions.push(UiAction::SetOutputMode(win_mode));
                     }
 
-                    own_scroll(ui, "master_displays_scroll", side, |ui| {
+                    own_scroll(ui, "master_displays_scroll", |ui| {
                             for display in &state.stage.displays {
                                 let target = OutputMode::Fullscreen {
                                     monitor_index: display.index,
@@ -356,7 +351,7 @@ pub fn draw(
                                     display.height
                                 );
                                 let (r, _) = ui.allocate_exact_size(
-                                    Vec2::new(btn_w - if side { 0.0 } else { 6.0 }, 24.0),
+                                    Vec2::new(btn_w - 6.0, 24.0),
                                     Sense::hover(),
                                 );
                                 if widgets::flat_button(
@@ -380,9 +375,9 @@ pub fn draw(
                     let (card, _) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::hover());
                     ui.painter().rect_filled(card, 4.0, theme::SLOT);
                     let mode_label = match project.mode {
-                        mosh_core::ShowMode::Arrangement => "Timeline",
+                        mosh_core::ShowMode::Arrangement => "Arrangement",
                         mosh_core::ShowMode::Session => "Manual",
-                        mosh_core::ShowMode::Autopilot => "Auto-DJ",
+                        mosh_core::ShowMode::Autopilot => "Autopilot",
                     };
                     widgets::clipped_text(
                         ui.painter(),
@@ -514,7 +509,7 @@ pub fn draw(
                             "Settings…",
                             state.settings_open,
                         )
-                        .on_hover_text("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
+                        .tip("Audio, MIDI, Recording, GPU & Ableton Tap Settings (Ctrl+,)")
                         .clicked()
                         {
                             state.settings_open = true;
@@ -537,7 +532,7 @@ fn transition_duration_bar(
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(
+        .tip(
             "Default transition time in beats (0..16 beats, 0.25-beat steps)\nDrag left/right · Double-click to reset to 2.0 beats",
         );
     let norm = if is_cut { 0.0 } else { beats / crate::editor::ui::monitor::MAX_TRANSITION_BEATS };

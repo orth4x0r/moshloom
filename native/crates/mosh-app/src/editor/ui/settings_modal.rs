@@ -3,6 +3,7 @@
 
 use egui::{Align2, Stroke, StrokeKind, Vec2};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::{
@@ -324,7 +325,7 @@ pub fn draw_settings(ctx: &egui::Context, state: &mut EditorUi) {
                         }
                         if ui
                             .button("Reset")
-                            .on_hover_text("Reset recording folder to Videos\\ilanaVisual")
+                            .tip("Reset recording folder to Videos\\ilanaVisual")
                             .clicked()
                         {
                             reset_record_dir = true;
@@ -776,17 +777,17 @@ pub fn draw_delete_layer_confirm(
                     layer_idx + 1
                 ),
                 (s, 0) => format!(
-                    "Remove Layer {} ({kind_name}) and its {s} clip{} in Live Deck?",
+                    "Remove Layer {} ({kind_name}) and its {s} clip{} in the Session?",
                     layer_idx + 1,
                     if s == 1 { "" } else { "s" }
                 ),
                 (0, t) => format!(
-                    "Remove Layer {} ({kind_name}) and its {t} block{} on the Timeline?",
+                    "Remove Layer {} ({kind_name}) and its {t} block{} in the Arrangement?",
                     layer_idx + 1,
                     if t == 1 { "" } else { "s" }
                 ),
                 (s, t) => format!(
-                    "Remove Layer {} ({kind_name}) with {s} Live Deck clip{} and {t} Timeline block{}?",
+                    "Remove Layer {} ({kind_name}) with {s} Session clip{} and {t} Arrangement block{}?",
                     layer_idx + 1,
                     if s == 1 { "" } else { "s" },
                     if t == 1 { "" } else { "s" }

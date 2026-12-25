@@ -9,6 +9,7 @@
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use mosh_core::{ClipId, ClipTransform, ControlEvent, LayerKind, TransitionKind};
 
+use crate::editor::ui::widgets::Tip;
 use crate::editor::model::{Command, EditorModel};
 use crate::editor::theme;
 use crate::editor::ui::widgets::{self, clipped_text};
@@ -73,7 +74,7 @@ pub fn draw_compact_strip(
     let vp_resp = ui
         .interact(vp, ui.scope_id().with("compact_monitor_preview"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if on {
+        .tip(if on {
             "Live stage preview (click or P to pause)"
         } else {
             "Stage preview paused (click or P to resume)"
@@ -289,34 +290,23 @@ pub fn draw_compact_strip(
     }
 }
 
-/// The preview's height in a column `width` wide with `height` to share with the inspector: 16:9
-/// at full width, but never so tall that there is no room left to edit under it.
-fn head_viewport(width: f32, height: f32) -> f32 {
-    let natural = ((width - 20.0) * 9.0 / 16.0).round();
-    natural.min((height * 0.5).max(112.0))
-}
-
-/// Everything in the stage part over the inspector but the preview: title, the emergency row, the
-/// two faders and the gaps.
+/// Everything in the short form but the preview: title, the emergency row, the two faders and the
+/// gaps.
 const HEAD_FIXED: f32 = 6.0 + 26.0 + 5.0 + 30.0 + 22.0 + 9.0;
+/// A column shorter than this (a low window with the detail view open) gets the short form.
+const FULL_HEIGHT: f32 = 400.0;
 
-/// The height of the stage part when the inspector is under it: title, preview, the emergency
-/// row, and the master and crossfader side by side.
-pub fn head_height(width: f32, height: f32) -> f32 {
-    HEAD_FIXED + head_viewport(width, height)
-}
-
-/// The stage: its preview and what acts on the whole picture. With `head_only` the inspector is
-/// under it, and holds the rest (transition, routing, capture, audio) on its Master tab.
+/// The stage: its preview and what acts on the whole picture. Where there is no height for all of
+/// it the rest (transition, routing, capture, audio) is on the detail view's Master tab.
 pub fn draw(
     ui: &mut egui::Ui,
     state: &mut EditorUi,
     model: &EditorModel,
-    head_only: bool,
     out: &mut Vec<Command>,
 ) {
     let outer = ui.max_rect();
     let avail_h = outer.height().max(120.0);
+    let head_only = avail_h < FULL_HEIGHT;
     let avail_w = outer.width().max(100.0);
     let pad = 10.0;
     let inner_w = (avail_w - pad * 2.0).max(80.0);
@@ -329,7 +319,7 @@ pub fn draw(
         (avail_h * 0.48).clamp(112.0, 320.0)
     };
     let vp_h = if head_only {
-        (avail_h - HEAD_FIXED).max(60.0)
+        (avail_h - HEAD_FIXED).min((inner_w * 9.0 / 16.0).round()).max(60.0)
     } else {
         (inner_w * 9.0 / 16.0).round().min(max_vp_h)
     };
@@ -368,7 +358,7 @@ pub fn draw(
                 Vec2::new(22.0, 22.0),
             );
             if widgets::ghost_icon(ui, close_rect, "close_monitor", theme::DIM, false, widgets::close_icon)
-                .on_hover_text("Hide Stage Preview dock")
+                .tip("Hide Stage Preview dock")
                 .clicked()
             {
                 out.push(Command::SetMonitor(false));
@@ -385,7 +375,7 @@ pub fn draw(
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if state.preview_expanded {
+                .tip(if state.preview_expanded {
                     "Return Stage Preview to normal width (you can also drag its left border)"
                 } else {
                     "Expand visual preview wide (you can also drag the panel's left border)"
@@ -424,7 +414,7 @@ pub fn draw(
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if on_hdr {
+                .tip(if on_hdr {
                     "Pause live preview readback to save GPU (P)"
                 } else {
                     "Resume live preview readback (P)"
@@ -504,7 +494,7 @@ pub fn draw(
                     ui.scope_id().with("monitor_viewport"),
                     Sense::click_and_drag(),
                 )
-                .on_hover_text(if on {
+                .tip(if on {
                     "Drag to move clip · Drag corners to resize · Top knob to rotate · Shift snaps · Ctrl+Scroll zooms · Right-click to reset · Double-click toggles Wide"
                 } else {
                     "Preview paused\nClick (or press P) to resume · Double-click: Wide/Normal size"
@@ -768,7 +758,7 @@ pub fn draw(
                         Sense::click(),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Reset clip stage transform to 100% centered");
+                    .tip("Reset clip stage transform to 100% centered");
                 painter.rect_filled(
                     reset_rect,
                     4.0,
@@ -963,7 +953,7 @@ pub fn draw(
             y += ctrl_h + 4.0;
 
             // 3b. Global Datamosh FX toggle (instant kill-switch across all layers & transitions).
-            // Over the inspector it is on the Master tab.
+            // In the short form it is on the Master tab.
             let mosh_h = 20.0;
             let mosh_rect =
                 Rect::from_min_size(Pos2::new(inner_left, y), Vec2::new(inner_w, mosh_h));
@@ -1243,7 +1233,7 @@ pub fn draw(
                 btn_label,
                 mode.is_active(),
             )
-            .on_hover_text(btn_tip)
+            .tip(btn_tip)
             .clicked()
             {
                 state.actions.push(UiAction::SetOutputMode(btn_action));
@@ -1300,7 +1290,7 @@ pub fn draw(
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Click to expand or collapse the 24-band audio spectrum and event lamps");
+                .tip("Click to expand or collapse the 24-band audio spectrum and event lamps");
             if audio_resp.hovered() {
                 painter.rect_filled(audio_hdr, 3.0, theme::RAISED);
             }
@@ -1409,7 +1399,7 @@ pub fn crossfader_bar(ui: &mut egui::Ui, rect: Rect, salt: &str, value: f32) -> 
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(
+        .tip(
             "A/B Crossfader — assign layers to A or B in the mixer footer or Layer tab.\nDrag left/right, click A/B ends to snap, double-click to center (50/50).",
         );
     let painter = ui.painter();
@@ -1507,7 +1497,7 @@ pub fn transition_time_fader(
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(
+        .tip(
             "Default transition time in beats (0..16 beats, 0.25-beat steps)\ndrag left/right, double-click to reset to 2.0 beats",
         );
     let painter = ui.painter();
@@ -1550,7 +1540,7 @@ pub(super) fn pill_toggle(
     let response = ui
         .interact(rect, ui.scope_id().with(salt), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip);
+        .tip(tip);
     let fill = if active {
         active_bg
     } else {
@@ -1573,11 +1563,50 @@ pub(super) fn pill_toggle(
     response.clicked()
 }
 
+/// Blackout and Freeze side by side, for the strips that show nothing else of the master.
+pub(super) fn emergency(
+    ui: &mut egui::Ui,
+    state: &mut EditorUi,
+    blackout: Rect,
+    freeze: Rect,
+    salt: &str,
+) {
+    let black = pill_toggle(
+        ui,
+        blackout,
+        &format!("{salt}_blackout"),
+        "Blackout",
+        state.master.blackout,
+        theme::DANGER,
+        theme::ON_ACCENT,
+        "Black out the stage (Shift+B)",
+    );
+    let hold = pill_toggle(
+        ui,
+        freeze,
+        &format!("{salt}_freeze"),
+        "Freeze",
+        state.master.hold,
+        theme::AMBER,
+        theme::ON_ACCENT,
+        "Hold the current frame on the stage (Shift+H)",
+    );
+    if black {
+        state.master.blackout = !state.master.blackout;
+    }
+    if hold {
+        state.master.hold = !state.master.hold;
+    }
+    if black || hold {
+        state.actions.push(UiAction::SetMasterMix(state.master));
+    }
+}
+
 fn master_fader(ui: &mut egui::Ui, rect: Rect, opacity: f32, blackout: bool) -> Option<f32> {
     let response = ui
         .interact(rect, ui.scope_id().with("master_opacity"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text(format!(
+        .tip(format!(
             "Master Opacity {:.0}%\ndrag left/right, double-click to reset to 100%",
             opacity * 100.0
         ));
