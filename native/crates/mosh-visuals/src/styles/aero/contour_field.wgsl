@@ -16,7 +16,7 @@
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
   let px = 2.0 / U.res.y;
-  let t = U.T * (0.25 + 0.35 * P(0));
+  let t = U.T * 0.425;
   let nrg = energy();
   let warp = 0.12 + 0.55 * P(3) + 0.12 * U.pulse;
 

@@ -10,7 +10,7 @@ use crate::fluid::FluidVisualizer;
 use crate::mosh::MoshPass;
 use crate::overlay::OverlayLayer;
 use crate::particles::Particles;
-use crate::scenes::Scenes;
+use crate::scenes::{SceneClock, Scenes};
 use crate::text::TextLayer;
 use crate::transitions::TransitionPass;
 
@@ -59,6 +59,9 @@ pub struct LayerSlot {
     from_state: Option<LayerState>,
     /// Lazy ping-pong effects target for non-Mosh FX on a live outgoing clip during transitions.
     from_effects: Option<LayerTarget>,
+    /// The scene clock of the clip on this layer, and of the clip a transition is leaving.
+    clock: SceneClock,
+    from_clock: SceneClock,
 }
 
 impl LayerSlot {
@@ -77,6 +80,8 @@ impl LayerSlot {
             last_state: None,
             from_state: None,
             from_effects: None,
+            clock: SceneClock::default(),
+            from_clock: SceneClock::default(),
         }
     }
 
@@ -184,6 +189,8 @@ impl Visuals {
         let carry_entry =
             entry == TransitionKind::Datamosh || (entry == TransitionKind::Melt && !active_blend);
         if state.clip != slot.last_clip {
+            // The outgoing clip keeps running from where it was; the new one picks up from there too.
+            slot.from_clock = slot.clock;
             if active_blend {
                 slot.from_state = slot.last_state.clone();
                 self.mosh.invalidate(slot.layer);
@@ -234,8 +241,9 @@ impl Visuals {
             self.particles
                 .draw(rec, slot.layer, &slot.scene, frame, &state.params, t)?;
         } else {
+            let clock = slot.clock.advance(t, state.params.p[0]);
             self.scenes
-                .draw(rec, &slot.scene, visualizer, frame, &state.params, t)?;
+                .draw_clocked(rec, &slot.scene, visualizer, frame, &state.params, t, clock)?;
         }
 
         let (mut mosh, bloom) = state
@@ -325,6 +333,7 @@ impl Visuals {
                         frame,
                         &from_st.params,
                         t,
+                        &mut slot.from_clock,
                     )?;
                     if drew_live && has_non_mosh_effects(&from_st.effects) {
                         let fx_rebuild = slot
@@ -411,6 +420,7 @@ fn draw_outgoing_visualizer(
     frame: &AnalysisFrame,
     params: &ClipParams,
     t: f32,
+    from_clock: &mut SceneClock,
 ) -> Result<bool, RenderError> {
     match from_vis {
         "fluid" => {
@@ -464,7 +474,8 @@ fn draw_outgoing_visualizer(
             Ok(true)
         }
         _ => {
-            scenes.draw(rec, from_target, from_vis, frame, params, t)?;
+            let clock = from_clock.advance(t, params.p[0]);
+            scenes.draw_clocked(rec, from_target, from_vis, frame, params, t, clock)?;
             Ok(true)
         }
     }

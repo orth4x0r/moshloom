@@ -98,6 +98,34 @@ const SWARM_TILES_X: u32 = 16;
 const SWARM_TILES_Y: u32 = 9;
 const SWARM_BUCKET_CAPACITY: u32 = 24;
 
+/// A scene's running clock: the sum of `dt * p0`, not `t * p0`.
+///
+/// `p0` is a scene's clock rate, and a show moves it all the time: the level picks its range and the
+/// beat pulse rides inside it. Multiplying the time since the app started by a rate that has just
+/// moved jumps the picture by `t * change`, so after twenty minutes a pulse of 0.1 threw every scene
+/// two minutes forward on each beat and back again before the next. Accumulating the rate makes a
+/// faster `p0` mean faster from here on. One per layer: the caller keeps it (`LayerSlot`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneClock {
+    last_t: Option<f32>,
+    /// `f64`: an evening of 16 ms steps must not stall on `f32` rounding.
+    phase: f64,
+}
+
+impl SceneClock {
+    /// Advance to `t` (seconds since the app started) at `rate` and return the scene's clock. The
+    /// first call, and a `t` that went backwards, start at `t * rate`.
+    pub fn advance(&mut self, t: f32, rate: f32) -> f32 {
+        let rate = if rate.is_finite() { f64::from(rate.max(0.0)) } else { 0.0 };
+        match self.last_t {
+            Some(last) if t >= last => self.phase += (f64::from(t) - f64::from(last)) * rate,
+            _ => self.phase = f64::from(t) * rate,
+        }
+        self.last_t = Some(t);
+        self.phase as f32
+    }
+}
+
 /// The 16 scenes plus the custom scenes registered through [`Scenes::set_custom`].
 pub struct Scenes {
     /// One pipeline per visualizer, in `VISUALIZERS` order (`fluid` excluded).
@@ -220,7 +248,9 @@ impl Scenes {
         })
     }
 
-    /// Draw scene `visualizer` ("tunnel", ..., or "custom:<name>") into `dst`.
+    /// Draw scene `visualizer` ("tunnel", ..., or "custom:<name>") into `dst`, with its clock at
+    /// `t * p0`. For a still (a thumbnail, a test); a layer that keeps playing uses
+    /// [`Scenes::draw_clocked`].
     pub fn draw(
         &mut self,
         rec: &mut FrameRecorder<'_>,
@@ -229,6 +259,21 @@ impl Scenes {
         frame: &AnalysisFrame,
         params: &ClipParams,
         t: f32,
+    ) -> Result<(), RenderError> {
+        self.draw_clocked(rec, dst, visualizer, frame, params, t, t * params.p[0].max(0.0))
+    }
+
+    /// Draw a scene whose clock is `clock` (see [`SceneClock`]) instead of `t * p0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_clocked(
+        &mut self,
+        rec: &mut FrameRecorder<'_>,
+        dst: &LayerTarget,
+        visualizer: &str,
+        frame: &AnalysisFrame,
+        params: &ClipParams,
+        t: f32,
+        clock: f32,
     ) -> Result<(), RenderError> {
         let scene = self.scene.iter().position(|(id, _)| *id == visualizer);
         let custom = match scene {
@@ -244,6 +289,7 @@ impl Scenes {
             params,
             palette_for(params, scene),
             t,
+            clock,
             res,
             is_classic,
         );
@@ -643,6 +689,7 @@ fn scene_uniforms_for(
     params: &ClipParams,
     palette: u16,
     t: f32,
+    clock: f32,
     res: [f32; 2],
     is_classic: bool,
 ) -> LayerUniforms {
@@ -654,11 +701,11 @@ fn scene_uniforms_for(
         // o[3] = fHue[f] + v * 0.137 + hueo (the native port has no analysis hue drift yet).
         adjusted.p[2] = params.p[2] + variant as f32 * 0.137;
         adjusted.p[3] = variant as f32;
-        // o[2] = fTT[f] * speed + v * 7.3: `p0` is the scene's clock rate, `t` is the app's.
-        t * params.p[0].max(0.0) + variant as f32 * 7.3
+        // o[2] = fTT[f] * speed + v * 7.3: `p0` is the scene's clock rate, already in `clock`.
+        clock + variant as f32 * 7.3
     } else {
         // Style Pack and custom WGSL shaders sample `P(3)` / `U.vari` continuously in `0.0..=1.0`.
-        t * params.p[0].max(0.0)
+        clock
     };
     let mut uniforms = layer_uniforms(frame, &adjusted, clock, res);
     // gpu.js passes the wall frame counter, not the scene clock.
@@ -674,7 +721,7 @@ fn scene_uniforms(
     t: f32,
     res: [f32; 2],
 ) -> LayerUniforms {
-    scene_uniforms_for(frame, params, palette, t, res, true)
+    scene_uniforms_for(frame, params, palette, t, t * params.p[0].max(0.0), res, true)
 }
 
 /// `fract(sin(x) * 43758.5453)` into 0..1, as gpu.js writes the kick seed. The literal is the web
@@ -720,8 +767,29 @@ mod perf;
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFPAL, remap_web_bindings, scene_source, wrap_stage_y};
+    use super::{DEFPAL, SceneClock, remap_web_bindings, scene_source, wrap_stage_y};
     use mosh_shaders::VISUALIZERS;
+
+    /// An hour into a set, the beat pulse on `p0` must change a scene's speed, not its position.
+    #[test]
+    fn a_moving_speed_never_makes_the_scene_clock_jump() {
+        const DT: f32 = 1.0 / 64.0;
+        let mut clock = SceneClock::default();
+        let start = 3_600.0f32;
+        let mut last = clock.advance(start, 0.4);
+        assert_eq!(last, start * 0.4);
+        for frame in 1..640 {
+            // A pulse that jumps to 0.9 on every beat and falls back to 0.3.
+            let rate = 0.3 + 0.6 * (1.0 - (frame % 32) as f32 / 32.0);
+            let now = clock.advance(start + frame as f32 * DT, rate);
+            let step = now - last;
+            assert!((0.0..=DT * 0.9 + 1e-3).contains(&step), "frame {frame}: clock moved {step}");
+            last = now;
+        }
+        // Speed 0 holds the picture; a clock that went backwards starts over.
+        assert_eq!(clock.advance(start + 11.0, 0.0), last);
+        assert_eq!(clock.advance(2.0, 0.5), 1.0);
+    }
 
     /// Every scene source assembles and wraps `@builtin(position)` for stage orientation.
     #[test]
@@ -828,7 +896,7 @@ mod tests {
             params.p[0] = 1.0;
             params.p[2] = 0.25;
             params.p[3] = p3;
-            super::scene_uniforms_for(&frame, &params, 1, 2.0, [160.0, 90.0], true)
+            super::scene_uniforms_for(&frame, &params, 1, 2.0, 2.0, [160.0, 90.0], true)
         };
 
         assert_eq!(super::classic_variant(0.0), 0);
@@ -858,7 +926,7 @@ mod tests {
         params.p[2] = 0.4;
         params.p[3] = 0.37;
 
-        let u = super::scene_uniforms_for(&frame, &params, 1, 2.0, [160.0, 90.0], false);
+        let u = super::scene_uniforms_for(&frame, &params, 1, 2.0, 3.0, [160.0, 90.0], false);
         assert!((u.p[3] - 0.37).abs() < 1e-6);
         assert!((u.vari - 0.37).abs() < 1e-6);
         assert!((u.hue - 0.4).abs() < 1e-6);

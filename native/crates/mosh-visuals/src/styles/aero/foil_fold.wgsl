@@ -17,7 +17,7 @@
 
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
-  let t = U.T * (0.22 + 0.34 * P(0));
+  let t = U.T * 0.390;
   let nrg = energy();
   let scale = 0.55 + 0.85 * P(1);
   let depth = 0.35 + 1.05 * P(3);

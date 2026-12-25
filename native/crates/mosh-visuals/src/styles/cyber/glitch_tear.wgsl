@@ -31,7 +31,7 @@ fn ribbons(q: vec2f, t: f32, hue: f32) -> vec3f {
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let px = 2.0 / U.res.y;
   let q = XY(pos);
-  let t = U.T * (0.35 + 0.50 * P(0));
+  let t = U.T * 0.600;
   let hue = P(2);
   let nrg = clamp(U.high, 0.0, 1.0);
 

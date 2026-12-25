@@ -31,7 +31,7 @@ fn ribbon(
 
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
-  let t = U.T * (0.30 + 0.55 * P(0));
+  let t = U.T * 0.575;
   let nrg = energy();
   let hue = P(2);
   let sheen = clamp(P(5), 0.0, 1.0);

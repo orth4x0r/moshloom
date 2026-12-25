@@ -15,7 +15,7 @@
 
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
-  let t = U.T * (0.20 + 0.30 * P(0));
+  let t = U.T * 0.350;
   let nrg = energy();
   let hue = P(2);
 

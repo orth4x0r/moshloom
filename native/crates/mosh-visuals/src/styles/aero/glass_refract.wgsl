@@ -35,7 +35,7 @@ fn backdrop(q: vec2f, t: f32, hue: f32) -> vec3f {
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
   let px = 2.0 / U.res.y;
-  let t = U.T * (0.22 + 0.36 * P(0));
+  let t = U.T * 0.400;
   let nrg = energy();
   let hue = P(2);
   let grow = 1.0 + 0.10 * U.pulse + 0.08 * clamp(nrg, 0.0, 1.3);

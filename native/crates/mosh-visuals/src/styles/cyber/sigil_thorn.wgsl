@@ -53,7 +53,7 @@ fn crest(p: vec2f, r: f32, t: f32, gate: f32, sway: f32, big: f32, grow: f32) ->
   let a = atan2(p.y, p.x);
   let r = length(p);
 
-  let t = U.T * (0.35 + 0.35 * P(0));
+  let t = U.T * 0.525;
   let grow = 0.85 + 0.50 * dens + 0.40 * P(4) + 0.28 * U.pulse;
   let sway = 0.18 * sin(t * 0.7 + P(3) * 2.0);
   let gate = clamp(P(6), 0.0, 1.0);

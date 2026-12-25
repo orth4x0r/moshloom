@@ -89,7 +89,7 @@ fn rune_stroke(p: vec2f, y0: f32, phase0: f32, phase1: f32, f: f32, freq: f32, a
     * (1.0 + 0.10 * U.pulse + 0.08 * clamp(U.bass, 0.0, 1.0));
 
   // --- the flash sheet: a grainy plate, a red shaft of light behind the glyph, a cold top light.
-  let shaft = glow(q.x * 0.72 - q.y * 0.62 - (0.25 + 0.55 * P(0) * t) * 0.10, 1.6);
+  let shaft = glow(q.x * 0.72 - q.y * 0.62 - 0.35 * sin(t * 0.16), 1.6);
   let hue_ang = TAU * P(2);
   let hue_tint = pal(cos(hue_ang), sin(hue_ang));
   var c = plate(q, hue_tint * 0.36 + vec3f(0.09, 0.07, 0.10), t, 2.6);

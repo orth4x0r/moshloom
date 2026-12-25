@@ -101,7 +101,7 @@ fn curtain(p: vec2f, cw: f32, shear: f32, grow: f32, back: f32) -> vec3f {
 
   let cols = 5.0 + floor(dens * 5.0);
   let cw = (U.res.x / U.res.y) / cols;
-  let shear = 1.0 + 0.6 * P(3) * sin(U.T * (0.20 + 0.25 * P(0)));
+  let shear = 1.0 + 0.6 * P(3) * sin(U.T * 0.325);
   let grow = 0.78 + 0.40 * P(4) + 0.20 * clamp(U.mid, 0.0, 1.0) + 0.22 * U.pulse;
   let back = 0.55 + 0.45 * P(6);
   let hit = curtain(p, cw, shear, grow, back);

@@ -37,7 +37,7 @@ fn melt(q: vec2f, t: f32, hue: f32, warp: f32, swirl: f32) -> vec4f {
 
 @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let q = XY(pos);
-  let t = U.T * (0.30 + 0.55 * P(0));
+  let t = U.T * 0.575;
   let hue = P(2);
   let dens = clamp(U.dens, 0.0, 1.0);
   let warp = 0.10 + 0.34 * P(6);
