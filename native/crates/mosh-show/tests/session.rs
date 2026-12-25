@@ -978,3 +978,25 @@ fn a_level_step_after_a_drop_keeps_the_drops_scene() {
     let after = show.update(&frame(8.0, 4, EventFlags::BAR | EventFlags::LEVEL_UP), &[]);
     assert_eq!(after.layers[0].clip, drop.layers[0].clip);
 }
+
+#[test]
+fn one_layer_takes_the_drops_mosh() {
+    let mut top = clip(9);
+    top.effects = vec![mosh_core::EffectSlot {
+        kind: mosh_core::EffectKind::Mosh,
+        amount: 0.3,
+        param: 0.0,
+    }];
+    let mut bottom = top.clone();
+    bottom.id = 8;
+    let rows: [&[Option<u32>]; 1] = [&[Some(8), Some(9)]];
+    let mut show = mosh_show::Show::new(project(
+        ShowMode::Autopilot,
+        vec![bottom, top],
+        grid(&rows, LaunchQuantize::Bar),
+    ));
+    show.update(&frame(0.0, 4, bar()), &[]);
+    let drop = show.update(&frame(4.0, 4, EventFlags::BAR | EventFlags::DROP), &[]);
+    assert!(drop.layers[0].effects[0].amount >= 0.85);
+    assert!(drop.layers[1].effects[0].amount <= 0.35);
+}

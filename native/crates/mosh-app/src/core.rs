@@ -1928,10 +1928,7 @@ pub fn default_project() -> Project {
         source: AudioModSource::Mid,
         amount: 0.22,
     };
-    default_mods[3] = ParamMod {
-        source: AudioModSource::Onset,
-        amount: 0.30,
-    };
+    // Not p3: it picks one of three variants in the classic scenes, and a hit would flip it.
     default_mods[4] = ParamMod {
         source: AudioModSource::Brightness,
         amount: 0.20,

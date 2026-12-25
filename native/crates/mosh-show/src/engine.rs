@@ -1215,14 +1215,31 @@ impl Show {
         }
     }
 
+    /// The layer that plays a drop's datamosh: the lowest one drawing a scene that has any.
+    fn drop_layer(&self) -> Option<usize> {
+        self.layers.iter().position(|state| {
+            state
+                .clip
+                .and_then(|id| self.project.clips.iter().find(|c| c.id == id))
+                .is_some_and(|clip| {
+                    !shows_a_picture(clip)
+                        && clip.effects.iter().any(|e| e.kind == EffectKind::Mosh && e.amount > 0.0)
+                })
+        })
+    }
+
     /// The datamosh Autopilot plays for a slot set to `amount`: a light one that leaves the scene
     /// readable, and a heavy one on a drop. Zero stays zero.
-    fn autopilot_mosh(&self, amount: f32, level: u8) -> f32 {
+    ///
+    /// Only one layer takes the drop's: under two heavy smears no scene is left to see.
+    fn autopilot_mosh(&self, layer: usize, amount: f32, level: u8) -> f32 {
         if amount <= 0.0 || self.resting() {
             return 0.0;
         }
         let everyday = amount.min(MOSH_EVERYDAY_MAX) * MOSH_BY_LEVEL[mapping::level_index(level)];
-        let Some(age) = self.drop_age else { return everyday };
+        let Some(age) = self.drop_age.filter(|_| self.drop_layer() == Some(layer)) else {
+            return everyday;
+        };
         let drop = 1.0 - ((age - MOSH_DROP_HOLD_BEATS) / MOSH_DROP_FADE_BEATS).clamp(0.0, 1.0);
         everyday + (amount.max(MOSH_DROP_MIN) - everyday) * drop as f32
     }
@@ -1531,7 +1548,7 @@ impl Show {
         let mut effects = clip.effects.clone();
         if self.mode == ShowMode::Autopilot && !shows_a_picture(clip) {
             for slot in effects.iter_mut().filter(|slot| slot.kind == EffectKind::Mosh) {
-                slot.amount = self.autopilot_mosh(slot.amount, level);
+                slot.amount = self.autopilot_mosh(layer, slot.amount, level);
             }
         }
         LayerState {

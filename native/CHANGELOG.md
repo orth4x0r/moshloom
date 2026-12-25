@@ -30,8 +30,8 @@
 
 - New scenes come with a light datamosh (0.15 to 0.40, was 0.35 to 0.95), so they can be told apart.
 - **In Autopilot the Mosh amount of a scene is now a ceiling for everyday playing**, never above
-  0.35, and a drop plays at least 0.85 for two bars and lets go over the next four. This also
-  applies to saved shows, except to videos, photos and the camera. A scene with Mosh at 0 stays
+  0.35, and a drop plays at least 0.85 on the lowest scene layer for two bars and lets go over the
+  next four. This also applies to saved shows, except to videos, photos and the camera. A scene with Mosh at 0 stays
   clean. Session and Arrangement play the amount as it is set.
 - Autopilot picks scenes by how energetic they are, not by how much datamosh they have.
 
